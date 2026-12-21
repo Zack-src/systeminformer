@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -47,7 +47,7 @@ typedef struct _PH_HANDLE_ITEM
             ULONG Spare : 31;
         };
     };
-    volatile LONG JustProcessed;
+    LONG JustProcessed;
 
     PPH_STRING TypeName;
     PPH_STRING ObjectName;

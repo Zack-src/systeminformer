@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2016
- *     dmex    2018-2024
+ *     dmex    2018-2026
  *
  */
 
@@ -123,31 +123,6 @@ PhGetProcessIsCetEnabled(
         *IsCetEnabled = !!policyInfo.UserShadowStackPolicy.EnableUserShadowStack;
         *IsCetStrictModeEnabled = !!policyInfo.UserShadowStackPolicy.EnableUserShadowStackStrictMode;
 #endif
-    }
-
-    return status;
-}
-
-FORCEINLINE
-NTSTATUS
-NTAPI
-PhGetSystemHypervisorSharedPageInformation(
-    _Out_ PSYSTEM_HYPERVISOR_USER_SHARED_DATA* HypervisorSharedUserVa
-    )
-{
-    NTSTATUS status;
-    SYSTEM_HYPERVISOR_SHARED_PAGE_INFORMATION HypervisorSharedPageInfo;
-
-    status = NtQuerySystemInformation(
-        SystemHypervisorSharedPageInformation,
-        &HypervisorSharedPageInfo,
-        sizeof(SYSTEM_HYPERVISOR_SHARED_PAGE_INFORMATION),
-        NULL
-        );
-
-    if (NT_SUCCESS(status))
-    {
-        *HypervisorSharedUserVa = HypervisorSharedPageInfo.HypervisorSharedUserVa;
     }
 
     return status;

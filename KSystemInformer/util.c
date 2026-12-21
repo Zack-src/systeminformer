@@ -571,14 +571,21 @@ BOOLEAN KphIsSameFile(
     first = FirstFileObject->SectionObjectPointer;
     second = SecondFileObject->SectionObjectPointer;
 
-    if (first != second)
+    if (!first || !second)
     {
         return FALSE;
     }
 
-    if (!first)
+    if (first == second)
     {
         return TRUE;
+    }
+
+    if (!first->DataSectionObject &&
+        !first->SharedCacheMap &&
+        !first->ImageSectionObject)
+    {
+        return FALSE;
     }
 
     if ((first->DataSectionObject != second->DataSectionObject) ||
@@ -592,118 +599,6 @@ BOOLEAN KphIsSameFile(
 }
 
 KPH_PAGED_FILE();
-
-/**
- * \brief Acquires a reference to a reference object.
- *
- * \details KPH_REFERENCE provides underflow and overflow guarantees. For this
- * reason, KPH_REFERENCE may not be suitable for all applications since it is
- * more expensive than a simple reference count.
- *
- * \param[in,out] Reference The reference object to acquire.
- * \param[out] PreviousCount Optionally set to the previous reference count.
- *
- * \return Successful or errant status.
- */
-_IRQL_requires_max_(APC_LEVEL)
-_Must_inspect_result_
-NTSTATUS KphAcquireReference(
-    _Inout_ PKPH_REFERENCE Reference,
-    _Out_opt_ PLONG PreviousCount
-    )
-{
-    LONG count;
-
-    KPH_PAGED_CODE();
-
-    count = ReadAcquire(&Reference->Count);
-
-    for (;;)
-    {
-        LONG expected;
-
-        if (count == LONG_MAX)
-        {
-            if (PreviousCount)
-            {
-                *PreviousCount = LONG_MAX;
-            }
-
-            return STATUS_INTEGER_OVERFLOW;
-        }
-
-        expected = count;
-
-        count = InterlockedCompareExchange(&Reference->Count,
-                                           count + 1,
-                                           expected);
-        if (count == expected)
-        {
-            if (PreviousCount)
-            {
-                *PreviousCount = count;
-            }
-
-            return STATUS_SUCCESS;
-        }
-    }
-}
-
-/**
- * \brief Releases a reference to a reference object.
- *
- * \details KPH_REFERENCE provides underflow and overflow guarantees. For this
- * reason, KPH_REFERENCE may not be suitable for all applications since it is
- * more expensive than a simple reference count.
- *
- * \param[in,out] Reference The reference object to release.
- * \param[out] PreviousCount Optionally set to the previous reference count.
- *
- * \return Successful or errant status.
- */
-_IRQL_requires_max_(APC_LEVEL)
-_Must_inspect_result_
-NTSTATUS KphReleaseReference(
-    _Inout_ PKPH_REFERENCE Reference,
-    _Out_opt_ PLONG PreviousCount
-    )
-{
-    LONG count;
-
-    KPH_PAGED_CODE();
-
-    count = ReadAcquire(&Reference->Count);
-
-    for (;;)
-    {
-        LONG expected;
-
-        if (count == 0)
-        {
-            if (PreviousCount)
-            {
-                *PreviousCount = 0;
-            }
-
-            return STATUS_INTEGER_OVERFLOW;
-        }
-
-        expected = count;
-
-        count = InterlockedCompareExchange(&Reference->Count,
-                                           count - 1,
-                                           count);
-        if (count == expected)
-        {
-            if (PreviousCount)
-            {
-                *PreviousCount = count;
-            }
-
-            return STATUS_SUCCESS;
-        }
-    }
-}
 
 /**
  * \brief Checks if an address range lies within a kernel module.
@@ -1982,6 +1877,12 @@ NTSTATUS KphGetProcessImageName(
     fileName = PsGetProcessImageFileName(Process);
 
     status = RtlStringCbLengthA((STRSAFE_PCNZCH)fileName, 15, &len);
+    if (status == STATUS_INVALID_PARAMETER)
+    {
+        len = 15;
+        status = STATUS_SUCCESS;
+    }
+
     if (NT_SUCCESS(status))
     {
         ANSI_STRING string;
@@ -2060,7 +1961,7 @@ NTSTATUS KphOpenParametersKey(
 
     InitializeObjectAttributes(&objectAttributes,
                                &parametersKeyName,
-                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               OBJ_KERNEL_HANDLE | OBJ_DONT_REPARSE,
                                NULL,
                                NULL);
 

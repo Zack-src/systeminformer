@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2013
- *     dmex    2012-2016
+ *     dmex    2012-2026
  *
  */
 
@@ -24,12 +24,16 @@
 #include "resource.h"
 
 #define PLUGIN_NAME L"OnlineChecks"
+
+#include <onlinechecksintf.h>
 #define SETTING_NAME_SCAN_ENABLED (PLUGIN_NAME L".EnableScanning")
-#define SETTING_NAME_AUTO_SCAN_ENABLED (PLUGIN_NAME L".EnableAutoScanning")
-#define SETTING_NAME_AUTO_SUBMIT_ENABLED (PLUGIN_NAME L".EnableAutoSubmit")
+#define SETTING_NAME_HYBRIDANALYSIS_LOOKUPS_ENABLED (PLUGIN_NAME L".HybridAnalysisEnableLookups")
+#define SETTING_NAME_HYBRIDANALYSIS_SUBMIT_ENABLED (PLUGIN_NAME L".HybridAnalysisEnableAutoSubmit")
+#define SETTING_NAME_VIRUSTOTAL_LOOKUPS_ENABLED (PLUGIN_NAME L".VirusTotalEnableLookups")
+#define SETTING_NAME_SCAN_EXCLUDE_LIST (PLUGIN_NAME L".ScanExcludeList")
+#define SETTING_NAME_PARTNER_PROMPT_SHOWN (PLUGIN_NAME L".PartnerPromptShown")
 #define SETTING_NAME_SCAN_MAX_FILE_SIZE (PLUGIN_NAME L".ScanMaxFileSize")
 #define SETTING_NAME_SCAN_STARTUP_DELAY (PLUGIN_NAME L".ScanStartupDelay")
-#define SETTING_NAME_SCAN_SUBMIT_TIMEOUT (PLUGIN_NAME L".ScanSubmitTimeout")
 #define SETTING_NAME_VIRUSTOTAL_DEFAULT_ACTION (PLUGIN_NAME L".VirusTotalDefaultAction")
 #define SETTING_NAME_VIRUSTOTAL_DEFAULT_PAT (PLUGIN_NAME L".VirusTotalDefaultPAT")
 #define SETTING_NAME_HYBRIDANALYSIS_DEFAULT_PAT (PLUGIN_NAME L".HybridAnalysisDefaultPAT")
@@ -43,7 +47,6 @@
 
 extern PPH_PLUGIN PluginInstance;
 extern ULONG ScanMaxFileSize;
-extern ULONG ScanSubmitTimeout;
 
 typedef struct _SERVICE_INFO
 {
@@ -109,6 +112,7 @@ typedef struct _UPLOAD_CONTEXT
 
     HWND DialogHandle;
     WNDPROC DialogWindowProc;
+    LONG WindowDpi;
 
     //HANDLE TaskbarListClass;
 
@@ -143,12 +147,62 @@ typedef struct _UPLOAD_CONTEXT
 
 // options.c
 
+extern BOOLEAN OnlineChecksPreEnableUi;
+
 INT_PTR CALLBACK OptionsDlgProc(
-    _In_ HWND hwndDlg,
-    _In_ UINT uMsg,
+    _In_ HWND WindowHandle,
+    _In_ UINT WindowMessage,
     _In_ WPARAM wParam,
     _In_ LPARAM lParam
     );
+
+_Function_class_(PH_CALLBACK_FUNCTION)
+VOID NTAPI OptionsSettingsUpdatedCallback(
+    _In_ PVOID Parameter,
+    _In_ PVOID Context
+    );
+
+// exclude.c
+
+VOID ScanNoteVirusTotalHttpStatus(
+    _In_ ULONG HttpStatus
+    );
+
+VOID ScanNoteHybridAnalysisHttpStatus(
+    _In_ ULONG HttpStatus
+    );
+
+VOID ScanLoadExclusions(
+    VOID
+    );
+
+BOOLEAN ScanIsFileExcluded(
+    _In_opt_ PPH_STRING FileName
+    );
+
+VOID ScanExclusionsPopulateListBox(
+    _In_ HWND ListBoxHandle
+    );
+
+VOID ScanExclusionsAddFromEdit(
+    _In_ HWND WindowHandle,
+    _In_ HWND ListBoxHandle,
+    _In_ HWND EditHandle
+    );
+
+VOID ScanExclusionsSaveListBox(
+    _In_ HWND ListBoxHandle
+    );
+
+// partner.c
+
+_Function_class_(PH_CALLBACK_FUNCTION)
+VOID NTAPI MainWindowShowingCallback(
+    _In_ PVOID Parameter,
+    _In_ PVOID Context
+    );
+
+// upload.c
 
 _Function_class_(USER_THREAD_START_ROUTINE)
 NTSTATUS UploadFileThreadStart(
@@ -291,6 +345,31 @@ VOID VirusTotalFreeFileReport(
     _In_ PVIRUSTOTAL_FILE_REPORT FileReport
     );
 
+typedef struct _VIRUSTOTAL_FILE_REPORT_ENTRY
+{
+    PPH_STRING Sha256;
+    ULONG HttpStatus;
+    ULONG64 Malicious;
+    ULONG64 Undetected;
+} VIRUSTOTAL_FILE_REPORT_ENTRY, *PVIRUSTOTAL_FILE_REPORT_ENTRY;
+
+typedef struct _VIRUSTOTAL_FILE_REPORT_BATCH
+{
+    ULONG HttpStatus;
+    ULONG Count;
+    PVIRUSTOTAL_FILE_REPORT_ENTRY Entries;
+} VIRUSTOTAL_FILE_REPORT_BATCH, *PVIRUSTOTAL_FILE_REPORT_BATCH;
+
+NTSTATUS VirusTotalRequestFileReportBatch(
+    _In_reads_(Count) PPH_STRING* FileHashes,
+    _In_ ULONG Count,
+    _Out_ PVIRUSTOTAL_FILE_REPORT_BATCH* Batch
+    );
+
+VOID VirusTotalFreeFileReportBatch(
+    _In_ PVIRUSTOTAL_FILE_REPORT_BATCH Batch
+    );
+
 PVIRUSTOTAL_API_RESPONSE VirusTotalRequestFileReScan(
     _In_ PPH_STRING FileHash,
     _In_ PPH_STRING FilePat
@@ -319,6 +398,33 @@ VOID HybridAnalysisFreeFileReport(
     _In_ PHYBRIDANALYSIS_FILE_REPORT FileReport
     );
 
+typedef struct _HYBRIDANALYSIS_FILE_REPORT_ENTRY
+{
+    PPH_STRING Sha256;
+    ULONG HttpStatus;
+    ULONG64 MultiscanResult;
+    PPH_STRING VxFamily;
+    ULONG64 ThreatScore;
+    PPH_STRING Verdict;
+} HYBRIDANALYSIS_FILE_REPORT_ENTRY, *PHYBRIDANALYSIS_FILE_REPORT_ENTRY;
+
+typedef struct _HYBRIDANALYSIS_FILE_REPORT_BATCH
+{
+    ULONG HttpStatus;
+    ULONG Count;
+    PHYBRIDANALYSIS_FILE_REPORT_ENTRY Entries;
+} HYBRIDANALYSIS_FILE_REPORT_BATCH, *PHYBRIDANALYSIS_FILE_REPORT_BATCH;
+
+NTSTATUS HybridAnalysisRequestFileReportBatch(
+    _In_reads_(Count) PPH_STRING* FileHashes,
+    _In_ ULONG Count,
+    _Out_ PHYBRIDANALYSIS_FILE_REPORT_BATCH* Batch
+    );
+
+VOID HybridAnalysisFreeFileReportBatch(
+    _In_ PHYBRIDANALYSIS_FILE_REPORT_BATCH Batch
+    );
+
 NTSTATUS HybridAnalysisSubmitFile(
     _In_ PPH_STRING FileName,
     _In_opt_ PPH_STRING ApiKey,
@@ -341,6 +447,38 @@ NTSTATUS HybridAnalysisSubmitFinished(
 #define MENUITEM_VIRUSTOTAL_SCAN_SERVICE 204
 #define MENUITEM_HYBRIDANALYSIS_SCAN_SERVICE 205
 
+BOOLEAN QueryDBVirusTotal(
+    _In_ PPH_STRING Hash,
+    _Out_ PULONG HttpStatus,
+    _Out_ PLARGE_INTEGER Expiry,
+    _Out_ PULONG64 Malicious,
+    _Out_ PULONG64 Undetected
+    );
+
+BOOLEAN QueryDBHybridAnalysis(
+    _In_ PPH_STRING Hash,
+    _Out_ PULONG HttpStatus,
+    _Out_ PLARGE_INTEGER Expiry,
+    _Out_ PULONG64 MultiscanResult,
+    _Out_ PPH_STRING* VxFamily
+    );
+
+VOID CacheVirusTotalReport(
+    _In_ PPH_STRING Hash,
+    _In_ ULONG HttpStatus,
+    _In_ ULONG64 Malicious,
+    _In_ ULONG64 Undetected
+    );
+
+VOID CacheHybridAnalysisReport(
+    _In_ PPH_STRING Hash,
+    _In_ ULONG HttpStatus,
+    _In_ ULONG64 MultiscanResult,
+    _In_opt_ PPH_STRING VxFamily,
+    _In_ ULONG64 ThreatScore,
+    _In_opt_ PPH_STRING Verdict
+    );
+
 BOOLEAN InitializeScanning(
     VOID
     );
@@ -360,6 +498,7 @@ VOID InitializeScanContext(
 #define SCAN_FLAG_RESCAN        0x00000001
 #define SCAN_FLAG_LOCAL_ONLY    0x00000002
 #define SCAN_FLAG_SUBMIT        0x00000004
+#define SCAN_FLAG_SUBMITTED     0x00000008
 
 typedef
 _Function_class_(SCAN_COMPLETE_CALLBACK)
@@ -390,7 +529,7 @@ VOID EvaluateScanContext(
     _In_ PLARGE_INTEGER SystemTime,
     _Inout_ PSCAN_CONTEXT Context,
     _In_ PPH_STRING FileName,
-    _In_ ULONG Flags
+    _In_reads_(SCAN_TYPE_MAX) PULONG Flags
     );
 
 VOID DeleteScanContext(

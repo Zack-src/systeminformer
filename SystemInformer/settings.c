@@ -6,15 +6,17 @@
  * Authors:
  *
  *     wj32    2010-2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *     jxy-s   2021
  *
  */
 
 #include <phapp.h>
+#include <sysinfo.h>
 #include <settings.h>
 #define PH_SETTINGS_PRIVATE
 #include <phsettings.h>
+#include <graphstyles.h>
 
 VOID PhAddDefaultSettings(
     VOID
@@ -68,6 +70,7 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerSetting(SETTING_ENABLE_STREAMER_MODE, L"0");
     PhpAddIntegerSetting(SETTING_ENABLE_START_AS_ADMIN, L"0");
     PhpAddIntegerSetting(SETTING_ENABLE_START_AS_ADMIN_ALWAYS_ON_TOP, L"0");
+    PhpAddIntegerSetting(SETTING_ENABLE_START_AS_ADMIN_ISOLATED, L"0");
     PhpAddIntegerSetting(SETTING_ENABLE_DEFAULT_SAFE_PLUGINS, L"1");
     PhpAddIntegerSetting(SETTING_ENABLE_SECURITY_ADVANCED_DIALOG, L"1");
     PhpAddIntegerSetting(SETTING_ENABLE_SHORT_RELATIVE_START_TIME, L"1");
@@ -75,12 +78,16 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerSetting(SETTING_ENABLE_SHUTDOWN_BOOT_MENU, L"1");
     PhpAddIntegerSetting(SETTING_ENABLE_SILENT_CRASH_NOTIFY, L"0");
     PhpAddIntegerSetting(SETTING_ENABLE_THEME_SUPPORT, L"0");
+    PhpAddIntegerSetting(SETTING_THEME_MODE, L"0"); // PhThemeModeAutomatic
     PhpAddIntegerSetting(SETTING_ENABLE_THEME_ACRYLIC_SUPPORT, L"0");
     PhpAddIntegerSetting(SETTING_ENABLE_THEME_ACRYLIC_WINDOW_SUPPORT, L"0");
     PhpAddIntegerSetting(SETTING_ENABLE_THEME_ANIMATION, L"1");
     PhpAddIntegerSetting(SETTING_ENABLE_THEME_NATIVE_BUTTONS, L"0");
+    PhpAddIntegerSetting(SETTING_ENABLE_WINDOW_BORDER_COLOR, L"1");
+    PhpAddIntegerSetting(SETTING_ENABLE_THREAD_STACK_SYMBOLS, L"1");
     PhpAddIntegerSetting(SETTING_ENABLE_THREAD_STACK_INLINE_SYMBOLS, L"1");
     PhpAddIntegerSetting(SETTING_ENABLE_THREAD_STACK_LINE_INFORMATION, L"1");
+    PhpAddIntegerSetting(SETTING_ENABLE_THREAD_STACK_DEFERRED_SYMBOLS, L"1");
     PhpAddIntegerSetting(SETTING_ENABLE_TOKEN_REMOVED_PRIVILEGES, L"0");
     PhpAddIntegerSetting(SETTING_ENABLE_TOOLTIP_SUPPORT, L"1");
     PhpAddIntegerSetting(SETTING_ENABLE_UPDATE_DEFAULT_FIRMWARE_BOOT_ENTRY, L"1");
@@ -91,8 +98,46 @@ VOID PhAddDefaultSettings(
     PhpAddStringSetting(SETTING_ENVIRONMENT_TREE_LIST_COLUMNS, L"");
     PhpAddStringSetting(SETTING_ENVIRONMENT_TREE_LIST_SORT, L"0,0"); // 0, NoSortOrder
     PhpAddIntegerSetting(SETTING_ENVIRONMENT_TREE_LIST_FLAGS, L"0");
+    PhpAddIntegerPairSetting(SETTING_ENVIRONMENT_VARIABLES_WINDOW_POSITION, L"0,0");
+    PhpAddScalableIntegerPairSetting(SETTING_ENVIRONMENT_VARIABLES_WINDOW_SIZE, L"@96|400,250");
+    PhpAddStringSetting(SETTING_ENVIRONMENT_VARIABLES_LIST_VIEW_COLUMNS, L"");
+    PhpAddIntegerSetting(SETTING_SEARCH_THREADS_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_THREADS_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_THREAD_STACKS_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_THREAD_STACKS_CASE_SENSITIVE, L"0");
     PhpAddIntegerSetting(SETTING_SEARCH_CONTROL_REGEX, L"0");
     PhpAddIntegerSetting(SETTING_SEARCH_CONTROL_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_COLUMNS_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_COLUMNS_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_FIND_OBJECTS_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_FIND_OBJECTS_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_MONITOR_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_MONITOR_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_MEMORY_STRINGS_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_MEMORY_STRINGS_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_OPTIONS_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_OPTIONS_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_CONTROL_FUZZY, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_ENVIRONMENT_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_ENVIRONMENT_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_HANDLES_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_HANDLES_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_MEMORY_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_MEMORY_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_MEMORY_STRINGS_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_MEMORY_STRINGS_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_MODULES_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_MODULES_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_THREADS_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_THREADS_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_WMI_PROVIDERS_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_WMI_PROVIDERS_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_PACKAGES_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_PACKAGES_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_USERS_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_USERS_CASE_SENSITIVE, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_WMI_PROVIDERS_REGEX, L"0");
+    PhpAddIntegerSetting(SETTING_SEARCH_WMI_PROVIDERS_CASE_SENSITIVE, L"0");
     PhpAddStringSetting(SETTING_FIND_OBJ_TREE_LIST_COLUMNS, L"");
     PhpAddIntegerPairSetting(SETTING_FIND_OBJ_WINDOW_POSITION, L"0,0");
     PhpAddScalableIntegerPairSetting(SETTING_FIND_OBJ_WINDOW_SIZE, L"@96|550,420");
@@ -103,7 +148,7 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerSetting(SETTING_FIRST_RUN, L"1");
     PhpAddStringSetting(SETTING_FONT, L""); // null
     PhpAddStringSetting(SETTING_FONT_MONOSPACE, L""); // null
-    PhpAddIntegerSetting(SETTING_FONT_QUALITY, L"0");
+    PhpAddIntegerSetting(SETTING_FONT_QUALITY, L"6"); // CLEARTYPE_NATURAL_QUALITY
     PhpAddIntegerSetting(SETTING_FORCE_NO_PARENT, L"1");
     PhpAddStringSetting(SETTING_HANDLE_TREE_LIST_COLUMNS, L"");
     PhpAddStringSetting(SETTING_HANDLE_TREE_LIST_SORT, L"0,1"); // 0, AscendingSortOrder
@@ -151,7 +196,9 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerPairSetting(SETTING_MAIN_WINDOW_POSITION, L"100,100");
     PhpAddScalableIntegerPairSetting(SETTING_MAIN_WINDOW_SIZE, L"@96|800,600");
     PhpAddIntegerSetting(SETTING_MAIN_WINDOW_STATE, L"1");
+    PhpAddStringSetting(SETTING_MAIN_WINDOW_TAB_LAYOUT, L"");
     PhpAddIntegerSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_ENABLED, L"0");
+    PhpAddStringSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_NAME, L"");
     PhpAddIntegerSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_INDEX, L"0");
     PhpAddIntegerSetting(SETTING_MAX_SIZE_UNIT, L"6");
     PhpAddIntegerSetting(SETTING_MAX_PRECISION_UNIT, L"2");
@@ -172,6 +219,10 @@ VOID PhAddDefaultSettings(
     PhpAddScalableIntegerPairSetting(SETTING_MEMORY_MODIFIED_WINDOW_SIZE, L"@96|450,500");
     PhpAddStringSetting(SETTING_MEMORY_MODIFIED_LIST_VIEW_COLUMNS, L"");
     PhpAddStringSetting(SETTING_MEMORY_MODIFIED_LIST_VIEW_SORT, L"0,0"); // 0, NoSortOrder
+    PhpAddIntegerPairSetting(SETTING_MEMORY_CFG_WINDOW_POSITION, L"0,0");
+    PhpAddScalableIntegerPairSetting(SETTING_MEMORY_CFG_WINDOW_SIZE, L"@96|550,520");
+    PhpAddStringSetting(SETTING_MEMORY_CFG_LIST_VIEW_COLUMNS, L"");
+    PhpAddStringSetting(SETTING_MEMORY_CFG_LIST_VIEW_SORT, L"0,0"); // 0, NoSortOrder
     PhpAddStringSetting(SETTING_MEM_STRINGS_TREE_LIST_COLUMNS, L"");
     PhpAddStringSetting(SETTING_MEM_STRINGS_TREE_LIST_SORT, L"0,1"); // 0, AscendingSortOrder
     PhpAddIntegerSetting(SETTING_MEM_STRINGS_TREE_LIST_FLAGS, L"b"); // ANSI, Unicode, Private
@@ -179,12 +230,14 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerPairSetting(SETTING_MEM_STRINGS_WINDOW_POSITION, L"0,0");
     PhpAddScalableIntegerPairSetting(SETTING_MEM_STRINGS_WINDOW_SIZE, L"@96|550,420");
     PhpAddStringSetting(SETTING_MINI_INFO_CONTAINER_CLASS_NAME, L"MiniInfoContainerClassName");
+    PhpAddIntegerSetting(SETTING_MINI_INFO_GRAPH_CLICK_SWITCHES_SECTION, L"1");
+    PhpAddIntegerSetting(SETTING_MINI_INFO_SHOW_GRAPHS_DEFAULT, L"1");
     PhpAddStringSetting(SETTING_MINI_INFO_WINDOW_CLASS_NAME, L"MiniInfoWindowClassName");
     PhpAddIntegerSetting(SETTING_MINI_INFO_WINDOW_ENABLED, L"1");
     PhpAddIntegerSetting(SETTING_MINI_INFO_WINDOW_OPACITY, L"0"); // means 100%
     PhpAddIntegerSetting(SETTING_MINI_INFO_WINDOW_PINNED, L"0");
     PhpAddIntegerPairSetting(SETTING_MINI_INFO_WINDOW_POSITION, L"200,200");
-    PhpAddIntegerSetting(SETTING_MINI_INFO_WINDOW_REFRESH_AUTOMATICALLY, L"3");
+    PhpAddIntegerSetting(SETTING_MINI_INFO_WINDOW_REFRESH_AUTOMATICALLY, L"0");
     PhpAddScalableIntegerPairSetting(SETTING_MINI_INFO_WINDOW_SIZE, L"@96|10,200");
     PhpAddIntegerSetting(SETTING_MODULE_TREE_LIST_FLAGS, L"1");
     PhpAddStringSetting(SETTING_MODULE_TREE_LIST_COLUMNS, L"");
@@ -207,6 +260,7 @@ VOID PhAddDefaultSettings(
     PhpAddStringSetting(SETTING_PAGE_FILE_LIST_VIEW_COLUMNS, L"");
     PhpAddStringSetting(SETTING_PLUGIN_MANAGER_TREE_LIST_COLUMNS, L"");
     PhpAddStringSetting(SETTING_PROCESS_SERVICE_LIST_VIEW_COLUMNS, L"");
+    PhpAddIntegerSetting(SETTING_PROCESS_TREE_COLLAPSE_ON_START, L"0");
     PhpAddStringSetting(SETTING_PROCESS_TREE_COLUMN_SET_CONFIG, L"");
     PhpAddStringSetting(SETTING_PROCESS_TREE_LIST_COLUMNS, L"");
     PhpAddStringSetting(SETTING_PROCESS_TREE_LIST_SORT, L"0,0"); // 0, NoSortOrder
@@ -228,6 +282,7 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerPairSetting(SETTING_RUN_AS_PACKAGE_WINDOW_POSITION, L"0,0");
     PhpAddScalableIntegerPairSetting(SETTING_RUN_AS_PACKAGE_WINDOW_SIZE, L"@96|500,300");
     PhpAddIntegerSetting(SETTING_RUN_FILE_DLG_STATE, L"0");
+    PhpAddScalableIntegerPairSetting(SETTING_RUN_FILE_DLG_SIZE, L"@96|0,0");
     PhpAddIntegerSetting(SETTING_SAMPLE_COUNT, L"200"); // 512
     PhpAddIntegerSetting(SETTING_SAMPLE_COUNT_AUTOMATIC, L"1");
     PhpAddIntegerSetting(SETTING_SCROLL_TO_NEW_PROCESSES, L"0");
@@ -242,9 +297,12 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerPairSetting(SETTING_SEGMENT_LOCKS_WINDOW_POSITION, L"0,0");
     PhpAddScalableIntegerPairSetting(SETTING_SEGMENT_LOCKS_WINDOW_SIZE, L"@96|450,500");
     PhpAddIntegerPairSetting(SETTING_SERVICE_WINDOW_POSITION, L"0,0");
+    PhpAddScalableIntegerPairSetting(SETTING_SERVICE_WINDOW_SIZE, L"@96|420,500");
+    PhpAddStringSetting(SETTING_SERVICE_WINDOW_PAGE, L"");
     PhpAddStringSetting(SETTING_SERVICE_LIST_VIEW_COLUMNS, L"");
     PhpAddStringSetting(SETTING_SERVICE_TREE_LIST_COLUMNS, L"");
     PhpAddStringSetting(SETTING_SERVICE_TREE_LIST_SORT, L"0,1"); // 0, AscendingSortOrder
+    PhpAddIntegerSetting(SETTING_SERVICE_TREE_LIST_GROUP_MODE, L"0");
     PhpAddIntegerPairSetting(SETTING_SESSION_SHADOW_HOTKEY, L"106,2"); // VK_MULTIPLY,KBDCTRL
     PhpAddIntegerSetting(SETTING_SHOW_PLUGIN_LOAD_ERRORS, L"1");
     PhpAddIntegerSetting(SETTING_SHOW_COMMIT_IN_SUMMARY, L"1");
@@ -254,13 +312,14 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerSetting(SETTING_SORT_ROOT_PROCESSES, L"0");
     PhpAddIntegerSetting(SETTING_START_HIDDEN, L"0");
     PhpAddIntegerSetting(SETTING_SYSINFO_MINIMUM_GRAPH_HEIGHT, L"96"); // 150
-    PhpAddIntegerSetting(SETTING_SYSINFO_WINDOW_SCROLL_ENABLED, L"1");
+    PhpAddIntegerSetting(SETTING_SYSINFO_WINDOW_SCROLL_ENABLED, L"0");
     PhpAddIntegerSetting(SETTING_SYSINFO_SHOW_CPU_SPEED_MHZ, L"0");
-    PhpAddIntegerSetting(SETTING_SYSINFO_SHOW_CPU_SPEED_PER_CPU, L"0");
+    PhpAddIntegerSetting(SETTING_SYSINFO_SHOW_CPU_SPEED_PER_CPU, L"1");
     PhpAddIntegerSetting(SETTING_SYSINFO_WINDOW_ALWAYS_ON_TOP, L"0");
     PhpAddIntegerSetting(SETTING_SYSINFO_WINDOW_ONE_GRAPH_PER_CPU, L"0");
     PhpAddIntegerPairSetting(SETTING_SYSINFO_WINDOW_POSITION, L"200,200");
     PhpAddStringSetting(SETTING_SYSINFO_WINDOW_SECTION, L"");
+    PhpAddStringSetting(SETTING_SYSINFO_SECTION_ORDER, L"");
     PhpAddScalableIntegerPairSetting(SETTING_SYSINFO_WINDOW_SIZE, L"@96|900,590");
     PhpAddIntegerSetting(SETTING_SYSINFO_WINDOW_STATE, L"1");
     PhpAddIntegerSetting(SETTING_TASKMGR_WINDOW_STATE, L"0");
@@ -270,6 +329,7 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerSetting(SETTING_THEME_WINDOW_HIGHLIGHT_COLOR, L"808080"); // RGB(128, 128, 128)
     PhpAddIntegerSetting(SETTING_THEME_WINDOW_HIGHLIGHT2_COLOR, L"8f8f8f"); // RGB(143, 143, 143)
     PhpAddIntegerSetting(SETTING_THEME_WINDOW_TEXT_COLOR, L"ffffff"); // RGB(255, 255, 255)
+    PhpAddIntegerSetting(SETTING_THIN_TABS, L"0");
     PhpAddIntegerSetting(SETTING_THIN_ROWS, L"0");
     PhpAddStringSetting(SETTING_THREAD_TREE_LIST_COLUMNS, L"");
     PhpAddStringSetting(SETTING_THREAD_TREE_LIST_SORT, L"1,2"); // 1, DescendingSortOrder
@@ -279,6 +339,11 @@ VOID PhAddDefaultSettings(
     PhpAddScalableIntegerPairSetting(SETTING_THREAD_STACK_WINDOW_SIZE, L"@96|420,400");
     PhpAddIntegerPairSetting(SETTING_TOKEN_WINDOW_POSITION, L"0,0");
     PhpAddScalableIntegerPairSetting(SETTING_TOKEN_WINDOW_SIZE, L"@96|0,0");
+    PhpAddIntegerPairSetting(SETTING_TOKEN_ADVANCED_WINDOW_POSITION, L"0,0");
+    PhpAddScalableIntegerPairSetting(SETTING_TOKEN_ADVANCED_WINDOW_SIZE, L"@96|0,0");
+    PhpAddStringSetting(SETTING_TOKEN_ADVANCED_LIST_VIEW_COLUMNS, L"");
+    PhpAddStringSetting(SETTING_TOKEN_CONTAINER_LIST_VIEW_COLUMNS, L"");
+    PhpAddStringSetting(SETTING_TOKEN_POLICY_TREE_LIST_COLUMNS, L"");
     PhpAddStringSetting(SETTING_TOKEN_GROUPS_LIST_VIEW_COLUMNS, L"");
     PhpAddStringSetting(SETTING_TOKEN_GROUPS_LIST_VIEW_STATES, L"");
     PhpAddStringSetting(SETTING_TOKEN_GROUPS_LIST_VIEW_SORT, L"1,2");
@@ -369,6 +434,8 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerSetting(SETTING_COLOR_TOKEN_DISABLED, L"f0e0e0");
     PhpAddIntegerSetting(SETTING_USE_COLOR_TOKEN_REMOVED, L"1");
     PhpAddIntegerSetting(SETTING_COLOR_TOKEN_REMOVED, L"c0c0c0");
+    PhpAddIntegerSetting(SETTING_USE_COLOR_TOKEN_ELEVATED, L"1");
+    PhpAddIntegerSetting(SETTING_COLOR_TOKEN_ELEVATED, L"00aaff");
     PhpAddIntegerSetting(SETTING_USE_COLOR_TOKEN_DANGEROUS_FLAG, L"1");
     PhpAddIntegerSetting(SETTING_COLOR_TOKEN_DANGEROUS_FLAG, L"c0f0c0");
     PhpAddIntegerSetting(SETTING_USE_COLOR_TOKEN_NORMAL_FLAG, L"1");
@@ -407,6 +474,8 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerSetting(SETTING_COLOR_MEMORY_CFG_PAGES, L"ff8080");
     PhpAddIntegerSetting(SETTING_USE_COLOR_MEMORY_EXECUTE_PAGES, L"0");
     PhpAddIntegerSetting(SETTING_COLOR_MEMORY_EXECUTE_PAGES, L"9314ff");
+    PhpAddIntegerSetting(SETTING_USE_COLOR_MEMORY_MODIFIED_PAGES, L"1");
+    PhpAddIntegerSetting(SETTING_COLOR_MEMORY_MODIFIED_PAGES, L"ffcc00");
     PhpAddIntegerSetting(SETTING_USE_COLOR_RELOCATED_MODULES, L"1");
     PhpAddIntegerSetting(SETTING_COLOR_RELOCATED_MODULES, L"80c0ff");
     PhpAddIntegerSetting(SETTING_USE_COLOR_PROTECTED_HANDLES, L"1");
@@ -435,6 +504,9 @@ VOID PhAddDefaultSettings(
 
     PhpAddIntegerSetting(SETTING_GRAPH_SHOW_TEXT, L"1");
     PhpAddIntegerSetting(SETTING_GRAPH_COLOR_MODE, L"0");
+    PhpAddStringSetting(SETTING_GRAPH_STYLES, L"");
+    PhpAddStringSetting(SETTING_GRAPH_STYLE_LIGHT, L"");
+    PhpAddStringSetting(SETTING_GRAPH_STYLE_DARK, L"");
     PhpAddIntegerSetting(SETTING_COLOR_CPU_KERNEL, L"00ff00");
     PhpAddIntegerSetting(SETTING_COLOR_CPU_USER, L"0000ff");
     PhpAddIntegerSetting(SETTING_COLOR_IO_READ_OTHER, L"00ffff");
@@ -460,7 +532,6 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerSetting(SETTING_KSI_UNLOAD_ON_EXIT, L"0");
     PhpAddIntegerSetting(SETTING_KSI_RANDOMIZED_POOL_TAG, L"0");
     PhpAddIntegerSetting(SETTING_KSI_ENABLE_UNLOAD_PROTECTION, L"1");
-    PhpAddIntegerSetting(SETTING_KSI_DYN_DATA_NO_EMBEDDED, L"0");
     PhpAddIntegerSetting(SETTING_KSI_DISABLE_SYSTEM_PROCESS, L"0");
     PhpAddIntegerSetting(SETTING_KSI_DISABLE_THREAD_NAMES, L"0");
     PhpAddIntegerSetting(SETTING_KSI_CLIENT_PROCESS_PROTECTION_LEVEL, L"0");
@@ -470,6 +541,8 @@ VOID PhAddDefaultSettings(
     PhpAddIntegerSetting(SETTING_KSI_ENABLE_FS_FEATURE_QUERY_OPEN, L"1");    // SUPPORTED_FS_FEATURES_QUERY_OPEN
     PhpAddIntegerSetting(SETTING_KSI_ENABLE_FS_FEATURE_BYPASS_IO, L"1");     // SUPPORTED_FS_FEATURES_BYPASS_IO
     PhpAddIntegerSetting(SETTING_KSI_RING_BUFFER_LENGTH, L"10000000"); // bytes
+    PhpAddIntegerSetting(SETTING_KSI_ENABLE_DYN_DATA_DOWNLOAD, L"1");
+    PhpAddIntegerSetting(SETTING_KSI_DYN_DATA_DOWNLOAD_TIME, L"0");
 
     PhpAddIntegerSetting(SETTING_ENABLE_PROCESS_MONITOR, L"0");
     PhpAddIntegerSetting(SETTING_PROCESS_MONITOR_LOOKBACK, L"1e");
@@ -558,6 +631,8 @@ VOID PhUpdateCachedSettings(
     PH_GET_INTEGER_CACHED_SETTING(ColorTokenDisabled);
     PH_GET_INTEGER_CACHED_SETTING(UseColorTokenRemoved);
     PH_GET_INTEGER_CACHED_SETTING(ColorTokenRemoved);
+    PH_GET_INTEGER_CACHED_SETTING(UseColorTokenElevated);
+    PH_GET_INTEGER_CACHED_SETTING(ColorTokenElevated);
     PH_GET_INTEGER_CACHED_SETTING(UseColorTokenDangerousFlag);
     PH_GET_INTEGER_CACHED_SETTING(ColorTokenDangerousFlag);
     PH_GET_INTEGER_CACHED_SETTING(UseColorTokenNormalFlag);
@@ -600,6 +675,8 @@ VOID PhUpdateCachedSettings(
     PH_GET_INTEGER_CACHED_SETTING(ColorMemoryCfgPages);
     PH_GET_INTEGER_CACHED_SETTING(UseColorMemoryExecutePages);
     PH_GET_INTEGER_CACHED_SETTING(ColorMemoryExecutePages);
+    PH_GET_INTEGER_CACHED_SETTING(UseColorMemoryModifiedPages);
+    PH_GET_INTEGER_CACHED_SETTING(ColorMemoryModifiedPages);
     PH_GET_INTEGER_CACHED_SETTING(UseColorRelocatedModules);
     PH_GET_INTEGER_CACHED_SETTING(ColorRelocatedModules);
     PH_GET_INTEGER_CACHED_SETTING(UseColorProtectedHandles);
@@ -620,7 +697,6 @@ VOID PhUpdateCachedSettings(
     PH_GET_INTEGER_CACHED_SETTING(ColorUnknown);
 
     PH_GET_INTEGER_CACHED_SETTING(GraphShowText);
-    PH_GET_INTEGER_CACHED_SETTING(GraphColorMode);
     PH_GET_INTEGER_CACHED_SETTING(ColorCpuKernel);
     PH_GET_INTEGER_CACHED_SETTING(ColorCpuUser);
     PH_GET_INTEGER_CACHED_SETTING(ColorIoReadOther);
@@ -631,6 +707,9 @@ VOID PhUpdateCachedSettings(
     PH_GET_INTEGER_CACHED_SETTING(ColorPowerUsage);
     PH_GET_INTEGER_CACHED_SETTING(ColorTemperature);
     PH_GET_INTEGER_CACHED_SETTING(ColorFanRpm);
+
+    // The active graph style overrides GraphShowText and the Color* caches.
+    PhGsInvalidateActiveStyle();
 
     PH_GET_INTEGER_CACHED_SETTING(ImageCoherencyScanLevel);
 

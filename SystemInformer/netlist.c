@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2011-2015
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -79,7 +79,6 @@ static ULONG64 NextUniqueId = 0;
 
 BOOLEAN PhNetworkTreeListStateHighlighting = TRUE;
 static PPH_POINTER_LIST NetworkNodeStateList = NULL; // list of nodes which need to be processed
-
 static PH_TN_FILTER_SUPPORT FilterSupport;
 
 VOID PhNetworkTreeListInitialization(
@@ -552,7 +551,23 @@ END_SORT_FUNCTION
 
 BEGIN_SORT_FUNCTION(State)
 {
-    sortResult = uintcmp(networkItem1->State, networkItem2->State);
+    // For TCP, treat "Bound" state (listening sockets) specially - always sort them last
+    BOOLEAN isBound1 = (FlagOn(networkItem1->ProtocolType, PH_PROTOCOL_TYPE_TCP) && networkItem1->State == MIB_TCP_STATE_RESERVED);
+    BOOLEAN isBound2 = (FlagOn(networkItem2->ProtocolType, PH_PROTOCOL_TYPE_TCP) && networkItem2->State == MIB_TCP_STATE_RESERVED);
+
+    if (isBound1 && !isBound2)
+    {
+        sortResult = 1; // item1 is bound, sorts after item2
+    }
+    else if (!isBound1 && isBound2)
+    {
+        sortResult = -1; // item2 is bound, sorts after item1
+    }
+    else
+    {
+        // Both bound or both not bound - normal comparison
+        sortResult = uintcmp(networkItem1->State, networkItem2->State);
+    }
 }
 END_SORT_FUNCTION
 
@@ -677,7 +692,7 @@ BOOLEAN NTAPI PhpNetworkTreeNewCallback(
                     if (networkItem->LocalHostnameResolved)
                         getCellText->Text = PhGetStringRef(networkItem->LocalHostString);
                     else
-                        PhInitializeStringRef(&getCellText->Text, L"Resolving....");
+                        PhInitializeStringRef(&getCellText->Text, L"Resolving...");
                 }
                 break;
             case PHNETLC_LOCALPORT:
@@ -695,7 +710,7 @@ BOOLEAN NTAPI PhpNetworkTreeNewCallback(
                     if (networkItem->RemoteHostnameResolved)
                         getCellText->Text = PhGetStringRef(networkItem->RemoteHostString);
                     else
-                        PhInitializeStringRef(&getCellText->Text, L"Resolving....");
+                        PhInitializeStringRef(&getCellText->Text, L"Resolving...");
                 }
                 break;
             case PHNETLC_REMOTEPORT:
@@ -862,7 +877,7 @@ BOOLEAN NTAPI PhpNetworkTreeNewCallback(
             switch (keyEvent->VirtualKey)
             {
             case 'C':
-                if (GetKeyState(VK_CONTROL) < 0)
+                if (PhGetKeyState(VK_CONTROL))
                     SendMessage(PhMainWndHandle, WM_COMMAND, ID_NETWORK_COPY, 0);
                 break;
             case VK_RETURN:
@@ -930,6 +945,14 @@ BOOLEAN NTAPI PhpNetworkTreeNewCallback(
             else if (!node->NetworkItem->ProcessId)
             {
                 NOTHING;
+            }
+            else if (
+                PhCsUseColorNetworkSubsystemProcess &&
+                FlagOn(node->NetworkItem->ProtocolType, PH_PROTOCOL_TYPE_UDP) &&
+                PhIsUdpExemptPort(node->NetworkItem->LocalEndpoint.Port)
+                )
+            {
+                getNodeColor->BackColor = PhCsColorNetworkSubsystemProcess;
             }
             else if (PhCsUseColorNetworkUnknownProcess && node->NetworkItem->UnknownProcess)
             {
@@ -1090,7 +1113,7 @@ VOID PhInvalidateAllNetworkNodes(
         PhInvalidateTreeNewNode(&node->Node, TN_CACHE_COLOR);
     }
 
-    InvalidateRect(NetworkTreeListHandle, NULL, FALSE);
+    PhInvalidateRect(NetworkTreeListHandle, NULL, FALSE);
 }
 
 VOID PhInvalidateAllNetworkNodesHostnames(

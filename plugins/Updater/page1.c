@@ -5,12 +5,22 @@
  *
  * Authors:
  *
- *     dmex    2016-2019
+ *     dmex    2016-2026
  *
  */
 
 #include "updater.h"
 
+/**
+ * Callback procedure for the Check for Updates task dialog page.
+ *
+ * \param WindowHandle Handle to the dialog window.
+ * \param WindowMessage The window message.
+ * \param wParam Additional message-specific information.
+ * \param lParam Additional message-specific information.
+ * \param dwRefData The updater context.
+ * \return HRESULT Successful or errant status.
+ */
 HRESULT CALLBACK CheckForUpdatesCallbackProc(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
@@ -28,7 +38,7 @@ HRESULT CALLBACK CheckForUpdatesCallbackProc(
         break;
     case TDN_BUTTON_CLICKED:
         {
-            if ((INT)wParam == IDOK)
+            if ((LONG)wParam == IDOK)
             {
                 ShowCheckingForUpdatesDialog(context);
                 return S_FALSE;
@@ -39,7 +49,7 @@ HRESULT CALLBACK CheckForUpdatesCallbackProc(
         {
             PH_RELEASE_CHANNEL channel;
 
-            switch ((INT)wParam)
+            switch ((LONG)wParam)
             {
             default:
             case IDOK:
@@ -50,12 +60,14 @@ HRESULT CALLBACK CheckForUpdatesCallbackProc(
                 break;
             }
 
-            if (PhGetBuildReleaseChannel() != channel)
+            if (context->Channel != channel)
             {
                 context->Channel = channel;
-                context->SwitchingChannel = TRUE;
-                PhSetIntegerSetting(SETTING_RELEASE_CHANNEL, channel);
+                context->HaveData = FALSE; // drop update data cached for the previous channel
             }
+
+            context->SwitchingChannel = (PhGetBuildReleaseChannel() != channel);
+            PhSetIntegerSetting(SETTING_RELEASE_CHANNEL, channel);
         }
         break;
     }
@@ -63,6 +75,11 @@ HRESULT CALLBACK CheckForUpdatesCallbackProc(
     return S_OK;
 }
 
+/**
+ * Shows the initial Check for Updates dialog page.
+ *
+ * \param Context The updater context.
+ */
 VOID ShowCheckForUpdatesDialog(
     _In_ PPH_UPDATER_CONTEXT Context
     )

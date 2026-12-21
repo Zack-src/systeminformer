@@ -6,16 +6,18 @@
  * Authors:
  *
  *     wj32    2009-2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
 #include <phapp.h>
 #include <mainwnd.h>
+#include <sysinfo.h>
 #include <procprv.h>
 
 #include <cpysave.h>
 #include <emenu.h>
+#include <tabnew.h>
 #include <hndlinfo.h>
 #include <kphuser.h>
 #include <lsasup.h>
@@ -70,7 +72,6 @@ static RECT LayoutPadding = { 0, 0, 0, 0 };
 static BOOLEAN LayoutPaddingValid = TRUE;
 static LONG LayoutWindowDpi = 96;
 static LONG LayoutBorderSize = 0;
-
 static HWND TabControlHandle = NULL;
 static PPH_LIST PageList = NULL;
 static PPH_MAIN_TAB_PAGE CurrentPage = NULL;
@@ -120,7 +121,7 @@ BOOLEAN PhMainWndInitialization(
     PhMainWndHandle = CreateWindow(
         MAKEINTATOM(windowAtom),
         NULL,
-        WS_OVERLAPPEDWINDOW | (PhEnableDeferredLayout ? 0 : WS_CLIPCHILDREN),
+        WS_OVERLAPPEDWINDOW | (PhEnableDeferredLayout ? WS_CLIPCHILDREN : 0),
         windowRectangle.Left,
         windowRectangle.Top,
         windowRectangle.Width,
@@ -134,35 +135,7 @@ BOOLEAN PhMainWndInitialization(
     if (!PhMainWndHandle)
         return FALSE;
 
-    // Initialize window metrics.
-    PhMwpInitializeMetrics(PhMainWndHandle, PhGetWindowDpi(PhMainWndHandle));
-
-    // Initialize window controls.
-    PhMwpInitializeControls(PhMainWndHandle);
-
-    // Initialize window fonts.
-    PhMwpOnSettingChange(PhMainWndHandle, 0, NULL);
-
-    // Initialize window settings.
-    PhMwpLoadSettings(PhMainWndHandle);
-
-    // Initialize window theme.
-    PhInitializeWindowTheme(PhMainWndHandle, PhEnableThemeSupport);
-
-    // Initialize window menu.
-    PhMwpInitializeMainMenu(PhMainWndHandle);
-
-    // Initialize providers.
-    PhMwpInitializeProviders();
-
-    // Perform window layout.
-    PhMwpSelectionChangedTabControl(INT_ERROR);
-
-    // Perform main window showing.
-    PhMwpShowWindow(ShowCommand);
-
-    // Queue delayed init functions.
-    PhQueueItemWorkQueue(PhGetGlobalWorkQueue(), PhMwpLoadStage1Worker, PhMainWndHandle);
+    PhMwpShowWindow(PhMainWndHandle, SW_SHOWDEFAULT);
 
     return TRUE;
 }
@@ -185,6 +158,38 @@ LRESULT CALLBACK PhMwpWndProc(
 {
     switch (WindowMessage)
     {
+    case WM_CREATE:
+        {
+            PhMainWndHandle = WindowHandle;
+
+            // Initialize window metrics.
+            PhMwpInitializeMetrics(WindowHandle, PhGetWindowDpi(WindowHandle));
+
+            // Initialize window controls.
+            PhMwpInitializeControls(WindowHandle);
+
+            // Initialize window fonts.
+            PhMwpOnSettingChange(WindowHandle, 0, NULL);
+
+            // Initialize window settings.
+            PhMwpLoadSettings(WindowHandle);
+
+            // Initialize window theme.
+            PhInitializeWindowTheme(WindowHandle, PhEnableThemeSupport);
+
+            // Initialize window menu.
+            PhMwpInitializeMainMenu(WindowHandle);
+
+            // Initialize providers.
+            PhMwpInitializeProviders();
+
+            // Perform window layout.
+            PhMwpSelectionChangedTabControl(INT_ERROR);
+
+            // Queue delayed init functions.
+            PhQueueItemWorkQueue(PhGetGlobalWorkQueue(), PhMwpLoadStage1Worker, WindowHandle);
+        }
+        break;
     case WM_DESTROY:
         {
             PhMwpOnDestroy(WindowHandle);
@@ -261,12 +266,20 @@ LRESULT CALLBACK PhMwpWndProc(
         break;
     case WM_DPICHANGED:
         {
-            PhMwpOnDpiChanged(WindowHandle, LOWORD(wParam));
+            PhMwpOnDpiChanged(WindowHandle, LOWORD(wParam), (PRECT)lParam);
         }
         break;
     case WM_NCPAINT:
     case WM_NCACTIVATE:
         {
+            if (WindowMessage == WM_NCACTIVATE)
+            {
+                COLORREF borderColor = PhGetWindowActiveBorderColor(!!wParam);
+
+                if (borderColor)
+                    PhSetWindowBorderColor(WindowHandle, borderColor);
+            }
+
             if (WindowsVersion >= WINDOWS_10 && !PhEnableThemeSupport)
             {
                 LRESULT result = DefWindowProc(WindowHandle, WindowMessage, wParam, lParam);
@@ -299,10 +312,12 @@ RTL_ATOM PhMwpInitializeWindowClass(
 
     memset(&wcex, 0, sizeof(WNDCLASSEX));
     wcex.cbSize = sizeof(WNDCLASSEX);
+    wcex.style = CS_DBLCLKS | CS_GLOBALCLASS;
     wcex.lpfnWndProc = PhMainWndProc;
     wcex.hInstance = NtCurrentImageBase();
     className = PhaGetStringSetting(SETTING_MAIN_WINDOW_CLASS_NAME);
     wcex.lpszClassName = PhGetStringOrDefault(className, SETTING_MAIN_WINDOW_CLASS_NAME);
+    wcex.hbrBackground = PhGetThemeWindowBackgroundBrush();
     wcex.hCursor = PhLoadCursor(NULL, IDC_ARROW);
 
     if (PhEnableWindowText)
@@ -414,6 +429,7 @@ VOID PhMwpInitializeProviders(
  * \param ShowCommand The show command (e.g., SW_SHOW, SW_HIDE, SW_MAXIMIZE).
  */
 VOID PhMwpShowWindow(
+    _In_ HWND WindowHandle,
     _In_ LONG ShowCommand
     )
 {
@@ -440,6 +456,11 @@ VOID PhMwpShowWindow(
         PhInvokeCallback(PhGetGeneralCallback(GeneralCallbackMainWindowShowing), LongToPtr(ShowCommand));
     }
 
+    if (PhGetIntegerSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_ENABLED))
+    {
+        PhMwpRestoreTabLayout();
+    }
+
     if (PhStartupParameters.SelectTab)
     {
         PPH_MAIN_TAB_PAGE page;
@@ -453,7 +474,24 @@ VOID PhMwpShowWindow(
     {
         if (PhGetIntegerSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_ENABLED))
         {
-            PhMwpSelectPage(PhGetIntegerSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_INDEX));
+            PPH_STRING selectedName;
+            PPH_MAIN_TAB_PAGE page = NULL;
+            LONG selectedIndex;
+
+            selectedName = PhaGetStringSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_NAME);
+            if (selectedName->Length != 0)
+                page = PhMwpFindPage(&selectedName->sr);
+
+            if (page)
+            {
+                PhMwpSelectPage(page->Index);
+            }
+            else
+            {
+                selectedIndex = (LONG)PhGetIntegerSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_INDEX);
+                if (selectedIndex >= 0 && selectedIndex < (LONG)PageList->Count)
+                    PhMwpSelectPage((ULONG)selectedIndex);
+            }
         }
     }
 
@@ -493,6 +531,23 @@ VOID PhMwpApplyUpdateInterval(
     PhSetIntervalProviderThread(&PhTertiaryProviderThread, Interval);
 }
 
+VOID PhMwpSetUpdateAutomatically(
+    _In_ BOOLEAN UpdateAutomatically
+    )
+{
+    if (UpdateAutomatically == PhMwpUpdateAutomatically)
+        return;
+
+    PhMwpUpdateAutomatically = UpdateAutomatically;
+
+    PhMwpNotifyAllPages(MainTabPageUpdateAutomaticallyChanged, UlongToPtr(PhMwpUpdateAutomatically), NULL);
+
+    if (PhPluginsEnabled)
+    {
+        PhInvokeCallback(PhGetGeneralCallback(GeneralCallbackUpdateAutomatically), UlongToPtr(PhMwpUpdateAutomatically));
+    }
+}
+
 /**
  * Initializes window metrics such as DPI and border size.
  *
@@ -522,6 +577,11 @@ VOID PhMwpInitializeControls(
     _In_ HWND WindowHandle
     )
 {
+    RECT rect;
+    LONG x;
+    LONG y;
+    LONG width;
+    LONG height;
     ULONG thinRows;
     ULONG treelistBorder;
     ULONG treelistCustomColors;
@@ -530,7 +590,7 @@ VOID PhMwpInitializeControls(
     PH_TREENEW_CREATEPARAMS treelistCreateParams = { sizeof(PH_TREENEW_CREATEPARAMS) };
 
     thinRows = PhGetIntegerSetting(SETTING_THIN_ROWS) ? TN_STYLE_THIN_ROWS : 0;
-    treelistBorder = (PhGetIntegerSetting(SETTING_TREE_LIST_BORDER_ENABLE) && !PhEnableThemeSupport) ? WS_BORDER : 0;
+    treelistBorder = PhGetIntegerSetting(SETTING_TREE_LIST_BORDER_ENABLE) ? WS_BORDER : 0;
     treelistCustomColors = PhGetIntegerSetting(SETTING_TREE_LIST_CUSTOM_COLORS_ENABLE) ? TN_STYLE_CUSTOM_COLORS : 0;
     treelistCustomHeaderDraw = PhGetIntegerSetting(SETTING_TREE_LIST_ENABLE_HEADER_TOTALS) ? TN_STYLE_CUSTOM_HEADERDRAW : 0;
     treelistCustomDragReorder = PhGetIntegerSetting(SETTING_TREE_LIST_ENABLE_DRAG_REORDER) ? TN_STYLE_DRAG_REORDER_ROWS : 0;
@@ -547,14 +607,43 @@ VOID PhMwpInitializeControls(
         treelistCreateParams.RowHeight = PhGetIntegerSetting(SETTING_TREE_LIST_CUSTOM_ROW_SIZE);
     }
 
+    // Create the controls with their initial client geometry. Some controls
+    // perform sizing-dependent initialization during WM_CREATE, so leaving
+    // them at 0x0 until the first layout pass can produce an invalid first
+    // paint/layout.
+
+    if (PhGetClientRect(WindowHandle, &rect))
+    {
+        if (!LayoutPaddingValid)
+        {
+            PhMwpUpdateLayoutPadding();
+            LayoutPaddingValid = TRUE;
+        }
+
+        PhMwpApplyLayoutPadding(&rect, &LayoutPadding);
+        x = rect.left;
+        y = rect.top;
+        width = rect.right - rect.left;
+        height = rect.bottom - rect.top;
+    }
+    else
+    {
+        x = 0;
+        y = 0;
+        width = 3;
+        height = 3;
+    }
+
+    // Create controls for the main window
+
     TabControlHandle = PhCreateWindow(
-        WC_TABCONTROL,
+        MAKEINTATOM(PhTabNewWindowAtom),
         NULL,
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_MULTILINE,
-        0,
-        0,
-        0,
-        0,
+        WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VISIBLE | TNS_TOP | TNS_MULTILINE | TNS_FIXEDWIDTH | TNS_REORDER,
+        x,
+        y,
+        width,
+        height,
         WindowHandle,
         NULL,
         NULL,
@@ -566,10 +655,10 @@ VOID PhMwpInitializeControls(
         NULL,
         WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | TN_STYLE_ICONS | TN_STYLE_DOUBLE_BUFFERED | TN_STYLE_ANIMATE_DIVIDER |
         thinRows | treelistBorder | treelistCustomColors | treelistCustomHeaderDraw | treelistCustomDragReorder,
-        0,
-        0,
-        0,
-        0,
+        x,
+        y,
+        width,
+        height,
         WindowHandle,
         NULL,
         NULL,
@@ -579,11 +668,11 @@ VOID PhMwpInitializeControls(
     PhMwpServiceTreeNewHandle = PhCreateWindow(
         MAKEINTATOM(PhTreeWindowAtom),
         NULL,
-        WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | TN_STYLE_ICONS | TN_STYLE_DOUBLE_BUFFERED | thinRows | treelistBorder | treelistCustomColors,
-        0,
-        0,
-        0,
-        0,
+        WS_CHILD | WS_CLIPSIBLINGS | TN_STYLE_ICONS | TN_STYLE_DOUBLE_BUFFERED | thinRows | treelistBorder | treelistCustomColors,
+        x,
+        y,
+        width,
+        height,
         WindowHandle,
         NULL,
         NULL,
@@ -593,11 +682,11 @@ VOID PhMwpInitializeControls(
     PhMwpNetworkTreeNewHandle = PhCreateWindow(
         MAKEINTATOM(PhTreeWindowAtom),
         NULL,
-        WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | TN_STYLE_ICONS | TN_STYLE_DOUBLE_BUFFERED | thinRows | treelistBorder | treelistCustomColors,
-        0,
-        0,
-        0,
-        0,
+        WS_CHILD | WS_CLIPSIBLINGS | TN_STYLE_ICONS | TN_STYLE_DOUBLE_BUFFERED | thinRows | treelistBorder | treelistCustomColors,
+        x,
+        y,
+        width,
+        height,
         WindowHandle,
         NULL,
         NULL,
@@ -777,14 +866,15 @@ VOID PhMwpOnSettingChange(
         if (oldFont) DeleteFont(oldFont);
     }
 
-    if (Action == 0 && Metric)
+    if (Action == 0 && Metric && PhEqualStringZ(Metric, L"ImmersiveColorSet", TRUE))
     {
-        // Reload dark theme metrics
-
-        //if (PhEqualStringZ(Metric, L"ImmersiveColorSet", TRUE))
-        //{
-        //    NOTHING;
-        //}
+        // The user toggled the Windows light/dark preference. In Automatic mode
+        // re-theme all open windows live to match.
+        if (PhEnableThemeSupport && PhGetIntegerSetting(SETTING_THEME_MODE) == PhThemeModeAutomatic)
+        {
+            PhApplyThemeMode(PhThemeModeAutomatic, WindowHandle);
+            PhSiNotifyChangeSettings();
+        }
     }
 
     //if (Action == SPI_SETNONCLIENTMETRICS && Metric && PhEqualStringZ(Metric, L"WindowMetrics", TRUE))
@@ -1282,7 +1372,7 @@ VOID PhMwpOnCommand(
         break;
     case ID_HACKER_OPTIONS:
         {
-            PhShowOptionsDialog(WindowHandle);
+            PhShowOptionsDialog(WindowHandle, NULL);
         }
         break;
     case ID_COMPUTER_LOCK:
@@ -1344,6 +1434,14 @@ VOID PhMwpOnCommand(
             PhExpandAllProcessNodes(TRUE);
         }
         break;
+    case ID_VIEW_COLLAPSEALLONSTART:
+        {
+            PhSetIntegerSetting(
+                SETTING_PROCESS_TREE_COLLAPSE_ON_START,
+                !PhGetIntegerSetting(SETTING_PROCESS_TREE_COLLAPSE_ON_START)
+                );
+        }
+        break;
     case ID_VIEW_HIDEPROCESSESFROMOTHERUSERS:
         {
             PhMwpToggleCurrentUserProcessTreeFilter();
@@ -1398,8 +1496,7 @@ VOID PhMwpOnCommand(
     case ID_VIEW_ALWAYSONTOP:
         {
             AlwaysOnTop = !AlwaysOnTop;
-            SetWindowPos(WindowHandle, AlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
-                0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            PhSetWindowAlwaysOnTop(WindowHandle, AlwaysOnTop);
             PhSetIntegerSetting(SETTING_MAIN_WINDOW_ALWAYS_ON_TOP, AlwaysOnTop);
 
             PhWindowNotifyTopMostEvent(AlwaysOnTop);
@@ -1471,14 +1568,7 @@ VOID PhMwpOnCommand(
         break;
     case ID_VIEW_UPDATEAUTOMATICALLY:
         {
-            PhMwpUpdateAutomatically = !PhMwpUpdateAutomatically;
-
-            PhMwpNotifyAllPages(MainTabPageUpdateAutomaticallyChanged, UlongToPtr(PhMwpUpdateAutomatically), NULL);
-
-            if (PhPluginsEnabled)
-            {
-                PhInvokeCallback(PhGetGeneralCallback(GeneralCallbackUpdateAutomatically), UlongToPtr(PhMwpUpdateAutomatically));
-            }
+            PhMwpSetUpdateAutomatically(!PhMwpUpdateAutomatically);
         }
         break;
     case ID_TOOLS_USER_LIST:
@@ -1530,6 +1620,11 @@ VOID PhMwpOnCommand(
     case ID_TOOLS_PAGEFILES:
         {
             PhShowPagefilesDialog(WindowHandle);
+        }
+        break;
+    case ID_TOOLS_ENVIRONMENT_VARIABLES:
+        {
+            PhShowEnvironmentVariablesDialog(WindowHandle);
         }
         break;
     case ID_TOOLS_LIVEDUMP:
@@ -2655,7 +2750,7 @@ VOID PhMwpOnCommand(
         break;
     case ID_TAB_NEXT:
         {
-            ULONG selectedIndex = TabCtrl_GetCurSel(TabControlHandle);
+            ULONG selectedIndex = PhTabNew_GetCurSel(TabControlHandle);
 
             if (selectedIndex != PageList->Count - 1)
                 selectedIndex++;
@@ -2667,7 +2762,7 @@ VOID PhMwpOnCommand(
         break;
     case ID_TAB_PREV:
         {
-            ULONG selectedIndex = TabCtrl_GetCurSel(TabControlHandle);
+            ULONG selectedIndex = PhTabNew_GetCurSel(TabControlHandle);
 
             if (selectedIndex != 0)
                 selectedIndex--;
@@ -2697,6 +2792,13 @@ VOID PhMwpOnShowWindow(
     {
         ShowWindow(WindowHandle, SW_MAXIMIZE);
         NeedsMaximize = FALSE;
+    }
+
+    if (Showing && AlwaysOnTop)
+    {
+        // Establish the topmost band now that the window is visible and has foreground rights.
+        // Applying it earlier (during creation, while hidden) does not reliably stick. (#2687)
+        PhSetWindowAlwaysOnTop(WindowHandle, TRUE);
     }
 }
 
@@ -3009,11 +3111,14 @@ VOID PhMwpOnDeviceChanged(
  * Handles the DPI change event for the specified window.
  *
  * \param WindowHandle Handle to the window whose DPI has changed.
- * \param WindowDpi The new DPI value for the window.
+ * \param WindowDpi The new DPI value for the window, or zero to query the current DPI.
+ * \param SuggestedRect The suggested window rectangle, or NULL when the message was sent
+ * to refresh the window metrics (e.g. by a plugin) rather than by the system.
  */
 VOID PhMwpOnDpiChanged(
     _In_ HWND WindowHandle,
-    _In_ LONG WindowDpi
+    _In_ LONG WindowDpi,
+    _In_opt_ PRECT SuggestedRect
     )
 {
     PhMwpInitializeMetrics(WindowHandle, WindowDpi);
@@ -3043,7 +3148,20 @@ VOID PhMwpOnDpiChanged(
         PhInvokeCallback(PhGetGeneralCallback(GeneralCallbackWindowNotifyEvent), &message);
     }
 
-    InvalidateRect(WindowHandle, NULL, TRUE);
+    if (SuggestedRect)
+    {
+        SetWindowPos(
+            WindowHandle,
+            NULL,
+            SuggestedRect->left,
+            SuggestedRect->top,
+            SuggestedRect->right - SuggestedRect->left,
+            SuggestedRect->bottom - SuggestedRect->top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW
+            );
+    }
+
+    RedrawWindow(WindowHandle, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 /**
@@ -3119,6 +3237,11 @@ LRESULT PhMwpOnUserMessage(
             PhMwpShowProcessProperties((PPH_PROCESS_ITEM)LParam);
         }
         break;
+    case WM_PH_SHOW_OPTIONS:
+        {
+            PhShowOptionsDialog(PhMainWndHandle, (PCWSTR)LParam);
+        }
+        break;
     case WM_PH_ACTIVATE_WINDOW:
         {
             BOOLEAN visibility = (BOOLEAN)(ULONG_PTR)LParam;
@@ -3181,8 +3304,8 @@ LRESULT PhMwpOnUserMessage(
         break;
     case WM_PH_INVOKE:
         {
-            PhProcessInvokeQueue();
             InterlockedExchange(&PhMainThreadInvokePending, 0);
+            PhProcessInvokeQueue();
         }
         break;
     case WM_PH_UPDATE_FONT:
@@ -3224,9 +3347,10 @@ VOID PhMwpLoadSettings(
 
     if (PhGetIntegerSetting(SETTING_MAIN_WINDOW_ALWAYS_ON_TOP))
     {
+        // Defer applying the topmost band until the window is actually shown (WM_SHOWWINDOW).
+        // Applying it here while the window is still hidden (e.g. launched hidden as the Task
+        // Manager replacement) does not reliably stick. (#2687)
         AlwaysOnTop = TRUE;
-        SetWindowPos(WindowHandle, HWND_TOPMOST, 0, 0, 0, 0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOREDRAW | SWP_NOSIZE);
     }
 
     if (opacity != 0)
@@ -3258,6 +3382,7 @@ VOID PhMwpSaveSettings(
     NTSTATUS status;
 
     PhMwpNotifyAllPages(MainTabPageSaveSettings, NULL, NULL);
+    PhMwpSaveTabLayoutSetting();
 
     PhSaveWindowPlacementToSetting(SETTING_MAIN_WINDOW_POSITION, SETTING_MAIN_WINDOW_SIZE, WindowHandle);
     PhMwpSaveWindowState(WindowHandle);
@@ -3363,7 +3488,7 @@ VOID PhMwpLayout(
             rect.top,
             rect.right - rect.left,
             rect.bottom - rect.top,
-            SWP_NOACTIVATE | SWP_NOZORDER
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER
             );
     }
     else
@@ -3375,7 +3500,7 @@ VOID PhMwpLayout(
             rect.top,
             rect.right - rect.left,
             rect.bottom - rect.top,
-            SWP_NOACTIVATE | SWP_NOZORDER
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER
             );
         UpdateWindow(TabControlHandle);
     }
@@ -3480,42 +3605,6 @@ BOOLEAN PhMwpExecuteComputerCommand(
 }
 
 /**
- * Determines whether the specified window is overlapped by other windows.
- *
- * \param WindowHandle Handle to the window to check for overlap.
- * \return TRUE if the window is overlapped by other windows; FALSE otherwise.
- */
-BOOLEAN PhMwpIsWindowOverlapped(
-    _In_ HWND WindowHandle
-    )
-{
-    RECT rectThisWindow = { 0 };
-    RECT rectOtherWindow = { 0 };
-    RECT rectIntersection = { 0 };
-    HWND windowHandle = WindowHandle;
-
-    if (!PhGetWindowRect(WindowHandle, &rectThisWindow))
-        return FALSE;
-
-    while ((windowHandle = GetWindow(windowHandle, GW_HWNDPREV)) && windowHandle != WindowHandle)
-    {
-        if (!(PhGetWindowStyle(windowHandle) & WS_VISIBLE))
-            continue;
-
-        if (!PhGetWindowRect(windowHandle, &rectOtherWindow))
-            continue;
-
-        if (!(PhGetWindowStyleEx(windowHandle) & WS_EX_TOPMOST) &&
-            IntersectRect(&rectIntersection, &rectThisWindow, &rectOtherWindow))
-        {
-            return TRUE;
-        }
-    }
-
-    return FALSE;
-}
-
-/**
  * Activates the specified window.
  *
  * \param WindowHandle Handle to the window to be activated.
@@ -3533,7 +3622,7 @@ VOID PhMwpActivateWindow(
     }
     else if (IsWindowVisible(WindowHandle))
     {
-        if (Toggle && !PhMwpIsWindowOverlapped(WindowHandle))
+        if (Toggle && !PhIsWindowOverlapped(WindowHandle))
             ShowWindow(WindowHandle, SW_HIDE);
         else
             SetForegroundWindow(WindowHandle);
@@ -3688,6 +3777,7 @@ PPH_EMENU PhpCreateToolsMenu(
     PhInsertEMenuItem(ToolsMenu, PhCreateEMenuItem(0, ID_TOOLS_THREADSTACKS, L"&Search thread stacks", NULL, NULL), ULONG_MAX);
     PhInsertEMenuItem(ToolsMenu, PhCreateEMenuItem(0, ID_TOOLS_ZOMBIEPROCESSES, L"&Zombie processes", NULL, NULL), ULONG_MAX);
     PhInsertEMenuItem(ToolsMenu, PhCreateEMenuItem(0, ID_TOOLS_PAGEFILES, L"&Pagefiles", NULL, NULL), ULONG_MAX);
+    PhInsertEMenuItem(ToolsMenu, PhCreateEMenuItem(0, ID_TOOLS_ENVIRONMENT_VARIABLES, L"&Environment variables", NULL, NULL), ULONG_MAX);
     PhInsertEMenuItem(ToolsMenu, PhCreateEMenuItem(
         (PhCsEnableProcessMonitor && KsiLevel() >= KphLevelMed) ? 0 : PH_EMENU_DISABLED,
         ID_TOOLS_INFORMER, L"&Process monitor", NULL, NULL), ULONG_MAX);
@@ -4457,6 +4547,113 @@ VOID PhMwpInitializeSectionMenuItems(
 }
 
 /**
+ * Supplies the persistent identifier for a tab item during layout save/restore.
+ *
+ * \param WindowHandle Handle to the tab control.
+ * \param ItemParam The application-defined value associated with the item.
+ * \param Identifier Receives the identifier of the item.
+ * \param Context Unused.
+ * \return TRUE if an identifier was returned, otherwise FALSE.
+ */
+_Success_(return)
+BOOLEAN NTAPI PhMwpTabLayoutCallback(
+    _In_ HWND WindowHandle,
+    _In_ LPARAM ItemParam,
+    _Out_ PPH_STRINGREF Identifier,
+    _In_opt_ PVOID Context
+    )
+{
+    PPH_MAIN_TAB_PAGE page = (PPH_MAIN_TAB_PAGE)ItemParam;
+
+    if (!page)
+        return FALSE;
+
+    *Identifier = page->Name;
+    return TRUE;
+}
+
+VOID PhMwpSaveTabLayoutSetting(
+    VOID
+    )
+{
+    PPH_STRING layout;
+
+    if (!TabControlHandle)
+        return;
+
+    if (layout = PhTabNew_SaveLayout(TabControlHandle, PhMwpTabLayoutCallback, NULL))
+    {
+        PhSetStringSetting2(SETTING_MAIN_WINDOW_TAB_LAYOUT, &layout->sr);
+        PhDereferenceObject(layout);
+    }
+}
+
+VOID PhMwpSyncTabPageIndexes(
+    VOID
+    )
+{
+    LONG i;
+    LONG count;
+
+    if (!TabControlHandle || !PageList)
+        return;
+
+    count = PhTabNew_GetItemCount(TabControlHandle);
+    for (i = 0; i < count; i++)
+    {
+        PPH_MAIN_TAB_PAGE page = (PPH_MAIN_TAB_PAGE)PhTabNew_GetItemParam(TabControlHandle, i);
+
+        if (page)
+            page->Index = i;
+    }
+}
+
+VOID PhMwpUpdateTabRestoreState(
+    VOID
+    )
+{
+    LONG selectedIndex;
+    PPH_MAIN_TAB_PAGE page;
+
+    if (!TabControlHandle || !IsWindowVisible(TabControlHandle) || !PhGetIntegerSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_ENABLED))
+        return;
+
+    selectedIndex = PhTabNew_GetCurSel(TabControlHandle);
+    if (selectedIndex < 0)
+        return;
+
+    page = (PPH_MAIN_TAB_PAGE)PhTabNew_GetItemParam(TabControlHandle, selectedIndex);
+    if (!page)
+        return;
+
+    PhSetIntegerSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_INDEX, (ULONG)selectedIndex);
+    PhSetStringSetting2(SETTING_MAIN_WINDOW_TAB_RESTORE_NAME, &page->Name);
+}
+
+VOID PhMwpRestoreTabLayout(
+    VOID
+    )
+{
+    PPH_STRING layout;
+
+    if (!TabControlHandle)
+        return;
+
+    layout = PhaGetStringSetting(SETTING_MAIN_WINDOW_TAB_LAYOUT);
+
+    if (PhIsNullOrEmptyString(layout))
+        return;
+
+    if (PhTabNew_RestoreLayout(TabControlHandle, &layout->sr, PhMwpTabLayoutCallback, NULL))
+    {
+        // The strip order changed, so every cached page index is stale.
+        PhMwpSyncTabPageIndexes();
+
+        OldTabIndex = PhTabNew_GetCurSel(TabControlHandle);
+    }
+}
+
+/**
  * Adjusts the layout of the tab control in the main window by updating the deferred window positioning handle.
  * \param DeferHandle Pointer to a handle used for deferred window positioning (HDWP).
  */
@@ -4464,21 +4661,16 @@ VOID PhMwpLayoutTabControl(
     _Inout_ HDWP *DeferHandle
     )
 {
-    RECT clientRect;
     RECT tabRect;
 
-    if (!LayoutPaddingValid)
-    {
-        PhMwpUpdateLayoutPadding();
-        LayoutPaddingValid = TRUE;
-    }
-
-    if (!PhGetClientRect(PhMainWndHandle, &clientRect))
+    if (!TabControlHandle)
         return;
 
-    PhMwpApplyLayoutPadding(&clientRect, &LayoutPadding);
-    tabRect = clientRect;
-    TabCtrl_AdjustRect(TabControlHandle, FALSE, &tabRect);
+    // The tab control returns the page rectangle already mapped to the parent
+    // (main window) client coordinates.
+
+    if (!PhTabNew_GetPageRect(TabControlHandle, &tabRect))
+        return;
 
     if (CurrentPage && CurrentPage->WindowHandle)
     {
@@ -4487,11 +4679,11 @@ VOID PhMwpLayoutTabControl(
             *DeferHandle,
             CurrentPage->WindowHandle,
             HWND_TOP,
-            clientRect.left,
+            tabRect.left,
             tabRect.top - LayoutBorderSize,
-            clientRect.right - clientRect.left,
-            (tabRect.bottom - tabRect.top) + (clientRect.bottom - tabRect.bottom),
-            SWP_NOACTIVATE | SWP_NOZORDER
+            tabRect.right - tabRect.left,
+            tabRect.bottom - tabRect.top,
+            SWP_NOACTIVATE | SWP_NOZORDER //| SWP_NOOWNERZORDER
             );
     }
 }
@@ -4504,13 +4696,33 @@ VOID PhMwpNotifyTabControl(
     _In_ NMHDR *Header
     )
 {
-    if (Header->code == TCN_SELCHANGING)
+    if (Header->code == PHTNN_SELCHANGING)
     {
-        OldTabIndex = TabCtrl_GetCurSel(TabControlHandle);
+        OldTabIndex = PhTabNew_GetCurSel(TabControlHandle);
     }
-    else if (Header->code == TCN_SELCHANGE)
+    else if (Header->code == PHTNN_SELCHANGED)
     {
         PhMwpSelectionChangedTabControl(OldTabIndex);
+        OldTabIndex = PhTabNew_GetCurSel(TabControlHandle);
+    }
+    else if (Header->code == PHTNN_REORDERED)
+    {
+        PhMwpSyncTabPageIndexes();
+        OldTabIndex = PhTabNew_GetCurSel(TabControlHandle);
+
+        // Persist immediately so a reorder survives an abnormal termination.
+        PhMwpSaveTabLayoutSetting();
+    }
+    else if (Header->code == PHTNN_LAYOUT)
+    {
+        HDWP deferHandle;
+
+        // The strip may have gained or lost a row, so the page rectangle changed.
+
+        deferHandle = BeginDeferWindowPos(1);
+        PhMwpLayoutTabControl(&deferHandle);
+        EndDeferWindowPos(deferHandle);
+
     }
 }
 
@@ -4526,10 +4738,18 @@ VOID PhMwpSelectionChangedTabControl(
     HDWP deferHandle;
     ULONG i;
 
-    selectedIndex = TabCtrl_GetCurSel(TabControlHandle);
+    selectedIndex = PhTabNew_GetCurSel(TabControlHandle);
 
     if (selectedIndex == OldIndex)
         return;
+
+    // Refresh each page's cached Index from the live tab order. After a drag
+    // reorder the strip order changes but the cached page->Index is only
+    // updated via the PHTNN_REORDERED notification; syncing here guarantees the
+    // index-to-page match below reflects the current strip regardless of how
+    // the order was last changed. (Otherwise clicking a moved tab selects the
+    // page that previously occupied that index.)
+    PhMwpSyncTabPageIndexes();
 
     deferHandle = BeginDeferWindowPos(3);
 
@@ -4560,7 +4780,14 @@ VOID PhMwpSelectionChangedTabControl(
             if (page->WindowHandle)
             {
                 deferHandle = DeferWindowPos(deferHandle, page->WindowHandle, NULL, 0, 0, 0, 0, SWP_SHOWWINDOW_ONLY);
-                SetFocus(page->WindowHandle);
+
+                // SetFocus on a child activates its top-level parent, and a newly started
+                // process has foreground rights, so focusing the page while the main window
+                // is still hidden (startup runs this before PhMwpShowWindow) steals foreground
+                // from the user. Skip updating the page focus here while hidden; PhMwpOnSetFocus 
+                // forwards focus to CurrentPage when the window is actually activated. (#2989) (dmex)
+                if (IsWindowVisible(PhMainWndHandle))
+                    SetFocus(page->WindowHandle);
             }
         }
         else if (page->Index == OldIndex)
@@ -4578,10 +4805,8 @@ VOID PhMwpSelectionChangedTabControl(
 
     EndDeferWindowPos(deferHandle);
 
-    if (OldIndex != INT_ERROR && PhGetIntegerSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_ENABLED) && IsWindowVisible(TabControlHandle))
-    {
-        PhSetIntegerSetting(SETTING_MAIN_WINDOW_TAB_RESTORE_INDEX, selectedIndex);
-    }
+    if (OldIndex != INT_ERROR)
+        PhMwpUpdateTabRestoreState();
 
     if (PhPluginsEnabled)
     {
@@ -4601,6 +4826,7 @@ PPH_MAIN_TAB_PAGE PhMwpCreatePage(
 {
     PPH_MAIN_TAB_PAGE page;
     PPH_STRING name;
+    PH_TABNEW_INSERTITEM item;
     //HDWP deferHandle;
 
     page = PhAllocateZero(sizeof(PH_MAIN_TAB_PAGE));
@@ -4612,8 +4838,18 @@ PPH_MAIN_TAB_PAGE PhMwpCreatePage(
     PhAddItemList(PageList, page);
 
     name = PhCreateString2(&page->Name);
-    page->Index = PhAddTabControlTab(TabControlHandle, MAXINT, name->Buffer);
+    item.Text = name->Buffer;
+    item.ImageIndex = INT_ERROR;
+    item.Param = (LPARAM)page;
+
+    page->Index = PhTabNew_InsertItem(TabControlHandle, MAXINT, &item);
     PhDereferenceObject(name);
+    if (page->Index < 0)
+    {
+        PhRemoveItemList(PageList, PageList->Count - 1);
+        PhFree(page);
+        return NULL;
+    }
 
     page->Callback(page, MainTabPageCreate, NULL, NULL);
 
@@ -4635,9 +4871,15 @@ VOID PhMwpSelectPage(
 {
     LONG oldIndex;
 
-    oldIndex = TabCtrl_GetCurSel(TabControlHandle);
-    TabCtrl_SetCurSel(TabControlHandle, Index);
-    PhMwpSelectionChangedTabControl(oldIndex);
+    oldIndex = PhTabNew_GetCurSel(TabControlHandle);
+
+    if (oldIndex == (LONG)Index)
+        return;
+
+    // Unlike the stock tab control, PHTNM_SETCURSEL sends PHTNN_SELCHANGING and
+    // PHTNN_SELCHANGED, so PhMwpNotifyTabControl performs the page switch. (dmex)
+
+    PhTabNew_SetCurSel(TabControlHandle, Index);
 }
 
 /**
@@ -4920,6 +5162,7 @@ VOID PhMwpAddIconProcesses(
     _In_ ULONG NumberOfProcesses
     )
 {
+    LONG taskbarDpi;
     ULONG i;
     PPH_PROCESS_ITEM *processItems;
     ULONG numberOfProcessItems;
@@ -4973,6 +5216,8 @@ VOID PhMwpAddIconProcesses(
 
     // Add the processes.
 
+    taskbarDpi = PhGetTaskbarDpi();
+
     for (i = 0; i < processList->Count; i++)
     {
         PPH_EMENU_ITEM subMenu;
@@ -5002,7 +5247,7 @@ VOID PhMwpAddIconProcesses(
 
         if (icon = PhGetImageListIcon(processItem->SmallIconIndex, FALSE))
         {
-            iconBitmap = PhIconToBitmap(icon, PhGetSystemMetrics(SM_CXSMICON, PhProcessImageListWindowDpi), PhGetSystemMetrics(SM_CYSMICON, PhProcessImageListWindowDpi));
+            iconBitmap = PhIconToBitmap(icon, PhScaleToDisplay(16, taskbarDpi), PhScaleToDisplay(16, taskbarDpi));
             DestroyIcon(icon);
         }
 
@@ -5433,7 +5678,7 @@ volatile LONG PhMainThreadInvokePending = 0;
  * \return NTSTATUS status code (always STATUS_SUCCESS on queueing).
  */
 NTSTATUS PhInvokeOnMainThread(
-    _In_opt_ PVOID Command,
+    _In_opt_ PINVOKE_START_ROUTINE Command,
     _In_opt_ PVOID Parameter
     )
 {
@@ -5460,7 +5705,8 @@ NTSTATUS PhInvokeOnMainThread(
     // still ensuring the queue is processed (one message drains all items).
     if (InterlockedCompareExchange(&PhMainThreadInvokePending, 1, 0) == 0)
     {
-        PostMessage(PhMainWndHandle, WM_PH_INVOKE, 0, 0);
+        if (!PostMessage(PhMainWndHandle, WM_PH_INVOKE, 0, 0))
+            InterlockedExchange(&PhMainThreadInvokePending, 0);
     }
 
     return STATUS_SUCCESS;
@@ -5477,15 +5723,28 @@ VOID PhProcessInvokeQueue(
     )
 {
     PSLIST_ENTRY listEntry;
+    PSLIST_ENTRY nextEntry;
+    PSLIST_ENTRY orderedEntries = NULL;
     PPH_INVOKE_ENTRY entry;
 
     listEntry = RtlInterlockedFlushSList(&PhMainThreadInvokeQueue);
 
     while (listEntry)
     {
+        nextEntry = listEntry->Next;
+        listEntry->Next = orderedEntries;
+        orderedEntries = listEntry;
+        listEntry = nextEntry;
+    }
+
+    listEntry = orderedEntries;
+
+    while (listEntry)
+    {
         entry = CONTAINING_RECORD(listEntry, PH_INVOKE_ENTRY, ListEntry);
         listEntry = listEntry->Next;
 
+        if (!PhMainWndEarlyExit && !PhMainWndExiting)
         {
             PINVOKE_START_ROUTINE function;
 
@@ -5525,12 +5784,19 @@ PVOID PhPluginInvokeWindowCallback(
     {
     case PH_MAINWINDOW_CALLBACK_TYPE_DESTROY:
         {
-            SendMessage(PhMainWndHandle, WM_PH_DESTROY, 0, 0);
+            // Posted so callers running inside a child window's callback (e.g. the process
+            // treenew context menu) unwind before DestroyWindow frees that window's state.
+            PostMessage(PhMainWndHandle, WM_PH_DESTROY, 0, 0);
         }
         break;
     case PH_MAINWINDOW_CALLBACK_TYPE_SHOW_PROPERTIES:
         {
             SendMessage(PhMainWndHandle, WM_PH_SHOW_PROPERTIES, 0, (LPARAM)lparam);
+        }
+        break;
+    case PH_MAINWINDOW_CALLBACK_TYPE_SHOW_OPTIONS:
+        {
+            SendMessage(PhMainWndHandle, WM_PH_SHOW_OPTIONS, 0, (LPARAM)lparam);
         }
         break;
     case PH_MAINWINDOW_CALLBACK_TYPE_SAVE_ALL_SETTINGS:
@@ -5618,7 +5884,7 @@ PVOID PhPluginInvokeWindowCallback(
         break;
     case PH_MAINWINDOW_CALLBACK_TYPE_INVOKE:
         {
-            PhInvokeOnMainThread((PVOID)(ULONG_PTR)lparam, (PVOID)wparam);
+            PhInvokeOnMainThread((PINVOKE_START_ROUTINE)(ULONG_PTR)lparam, (PVOID)wparam);
         }
         break;
     case PH_MAINWINDOW_CALLBACK_TYPE_REFRESH:

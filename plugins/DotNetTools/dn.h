@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2011-2015
- *     dmex    2015-2024
+ *     dmex    2015-2026
  *
  */
 
@@ -18,6 +18,8 @@
 #include <settings.h>
 
 #include "resource.h"
+
+#include <dotnettoolsintf.h>
 
 #define PLUGIN_NAME L"DotNetTools"
 #define SETTING_NAME_ASM_TREE_LIST_COLUMNS (PLUGIN_NAME L".AsmTreeListColumns")

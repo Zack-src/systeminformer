@@ -13,15 +13,20 @@ set "IsCI=false"
 set "SuppressPause=false"
 set "TLG=auto"
 set "VSINSTALLPATH="
+set "VS_ARM64_SUPPORT=false"
+set "VCVARS_ARCH=amd64"
 set "CustomBuildTool=tools\CustomBuildTool\bin\Release\%PROCESSOR_ARCHITECTURE%\CustomBuildTool.exe"
-set "BUILD_CONFIGURATION=Debug"
+set "BUILD_CONFIGURATION=Debug;Release"
+set "BUILD_PLATFORMS=x64;ARM64"
 set "BUILD_TARGET=Build"
 set "PREFAST_ANALYSIS="
+set "MSBUILD_EXTRA_ARGS="
 
 REM Parse environment and command-line options before running the build.
 call :DetectCi
 call :ConfigureTerminalLogger
 call :ParseArgs %*
+call :ConfigureMsBuildOptions
 if errorlevel 1 (
     set "ExitCode=%errorlevel%"
     goto end
@@ -46,19 +51,38 @@ if errorlevel 1 exit /b %errorlevel%
 call :FindVisualStudio
 if errorlevel 1 exit /b %errorlevel%
 
-call :SetupVcVars "amd64_arm64"
+REM Detect if ARM64 toolchain is available in the current Visual Studio installation.
+call :DetectArm64Support
 if errorlevel 1 exit /b %errorlevel%
 
-echo [+] Building... [WIN64] %BUILD_CONFIGURATION% %BUILD_TARGET% %PREFAST_ANALYSIS%
-msbuild KSystemInformer\KSystemInformer.sln -t:%BUILD_TARGET% -p:Configuration=%BUILD_CONFIGURATION%;Platform=x64 -maxCpuCount -terminalLogger:%TLG% -consoleLoggerParameters:Summary;Verbosity=minimal %PREFAST_ANALYSIS%
+REM Target ARM64 when supported; the host toolset is picked from the machine arch.
+if /i "%VS_ARM64_SUPPORT%"=="true" (call :ResolveVcVarsArch arm64) else (call :ResolveVcVarsArch x64)
+
+REM Set up the Visual C++ compiler environment for the target architecture.
+REM Configures PATH, INCLUDE, and LIB variables needed by the compiler and MSBuild.
+call :SetupVcVars "%VCVARS_ARCH%"
 if errorlevel 1 exit /b %errorlevel%
 
-echo [+] Building... [ARM64] %BUILD_CONFIGURATION% %BUILD_TARGET% %PREFAST_ANALYSIS%
-msbuild KSystemInformer\KSystemInformer.sln -t:%BUILD_TARGET% -p:Configuration=%BUILD_CONFIGURATION%;Platform=ARM64 -maxCpuCount -terminalLogger:%TLG% -consoleLoggerParameters:Summary;Verbosity=minimal %PREFAST_ANALYSIS%
+REM Execute the kernel driver build across all configured platforms and configurations.
+REM Logs build parameters, invokes MSBuild with multiprocessor support, and validates success.
+echo [+] Building... [%BUILD_PLATFORMS%] (%BUILD_CONFIGURATION%) %BUILD_TARGET% %PREFAST_ANALYSIS%
+call :RunDriverBuild "%BUILD_PLATFORMS%" %BUILD_TARGET%
 if errorlevel 1 exit /b %errorlevel%
 
+REM Report successful completion and return success code.
 echo [+] Build Complete! %BUILD_CONFIGURATION% %BUILD_TARGET% %PREFAST_ANALYSIS%
 exit /b 0
+
+REM -----------------------------------------------------------------------------
+REM Function: RunDriverBuild
+REM Description: Builds KSystemInformer across the selected configuration/platform matrix.
+REM Parameters:
+REM   %~1 - Semicolon-separated platform list (e.g. "x64" or "x64;ARM64").
+REM   %~2 - BuildAll target such as Clean, Build, or Rebuild.
+REM -----------------------------------------------------------------------------
+:RunDriverBuild
+msbuild -mt -p:UseClStructuredOutput=false -t:All -p:BuildAllTarget=%~2 -p:TargetConfigurations="%BUILD_CONFIGURATION%" -p:TargetPlatforms="%~1" -p:RestoreUseStaticGraphEvaluation=true -p:ContinueOnError=False -p:ContinuousIntegrationBuild=%IsCI% -p:CopyRetryCount=10 -p:CopyRetryDelayMilliseconds=500 -terminalLogger:%TLG% -consoleLoggerParameters:Summary;Verbosity=minimal %PREFAST_ANALYSIS% %MSBUILD_EXTRA_ARGS% /m /graph KSystemInformer\KSystemInformer.sln
+exit /b %errorlevel%
 
 REM -----------------------------------------------------------------------------
 REM Function: ParseArgs
@@ -73,7 +97,10 @@ if /i "%~1"=="release" set "BUILD_CONFIGURATION=Release" & shift & goto parseArg
 if /i "%~1"=="build" set "BUILD_TARGET=Build" & shift & goto parseArgs
 if /i "%~1"=="rebuild" set "BUILD_TARGET=Rebuild" & shift & goto parseArgs
 if /i "%~1"=="clean" set "BUILD_TARGET=Clean" & shift & goto parseArgs
-if /i "%~1"=="prefast" set "PREFAST_ANALYSIS=-p:RunCodeAnalysis=true -p:CodeAnalysisTreatWarningsAsErrors=true" & shift & goto parseArgs
+if /i "%~1"=="prefast" set "BUILD_CONFIGURATION=Debug" & set "PREFAST_ANALYSIS=-p:RunCodeAnalysis=true -p:CodeAnalysisTreatWarningsAsErrors=true" & shift & goto parseArgs
+if /i "%~1"=="low" set "SI_MSBUILD_LOW_PRIORITY=true" & shift & goto parseArgs
+if /i "%~1"=="lowpriority" set "SI_MSBUILD_LOW_PRIORITY=true" & shift & goto parseArgs
+if /i "%~1"=="binlog" set "SI_MSBUILD_BINLOG=artifacts\msbuild-zdriver.binlog" & shift & goto parseArgs
 if /i "%~1"=="nopause" set "SuppressPause=true" & shift & goto parseArgs
 shift
 goto parseArgs
@@ -107,6 +134,37 @@ echo [-] Visual Studio not found
 exit /b 1
 
 REM -----------------------------------------------------------------------------
+REM Function: ResolveVcVarsArch
+REM Description: Resolves the vcvarsall argument for the requested target, using
+REM              the native host toolset (amd64 or arm64) when it is installed.
+REM Parameters:
+REM   %~1 - Target architecture (x86, x64, arm64).
+REM Sets:
+REM   VCVARS_HOST - Host toolset selected for vcvarsall (amd64 or arm64).
+REM   VCVARS_ARCH - vcvarsall architecture argument (e.g. amd64, arm64_x64).
+REM -----------------------------------------------------------------------------
+:ResolveVcVarsArch
+set "VCVARS_HOST=amd64"
+set "VCVARS_TARGET=%~1"
+if /i "%VCVARS_TARGET%"=="amd64" set "VCVARS_TARGET=x64"
+if /i "%VCVARS_TARGET%"=="win32" set "VCVARS_TARGET=x86"
+REM PROCESSOR_ARCHITEW6432 reports the real machine arch when the shell is emulated.
+set "VCVARS_MACHINE=%PROCESSOR_ARCHITECTURE%"
+if defined PROCESSOR_ARCHITEW6432 set "VCVARS_MACHINE=%PROCESSOR_ARCHITEW6432%"
+if /i "%VCVARS_MACHINE%"=="ARM64" (
+    REM Only select the ARM64-hosted toolset when Visual Studio has it installed.
+    for /d %%D in ("%VSINSTALLPATH%\VC\Tools\MSVC\*") do (
+        if exist "%%~D\bin\Hostarm64\" set "VCVARS_HOST=arm64"
+    )
+)
+if /i "%VCVARS_HOST%"=="arm64" (
+    if /i "%VCVARS_TARGET%"=="arm64" (set "VCVARS_ARCH=arm64") else (set "VCVARS_ARCH=arm64_%VCVARS_TARGET%")
+) else (
+    if /i "%VCVARS_TARGET%"=="x64" (set "VCVARS_ARCH=amd64") else (set "VCVARS_ARCH=amd64_%VCVARS_TARGET%")
+)
+exit /b 0
+
+REM -----------------------------------------------------------------------------
 REM Function: SetupVcVars
 REM Description: Initializes the Visual C++ build environment for the requested arch.
 REM Parameters:
@@ -137,6 +195,23 @@ REM ----------------------------------------------------------------------------
 :DetectCi
 if /i "%GITHUB_ACTIONS%"=="true" set "IsCI=true"
 if /i "%TF_BUILD%"=="true" set "IsCI=true"
+if /i "%GITLAB_CI%"=="true" set "IsCI=true"
+exit /b 0
+
+REM -----------------------------------------------------------------------------
+REM Function: DetectArm64Support
+REM Description: Checks whether the detected Visual Studio install has ARM64 VC tools.
+REM -----------------------------------------------------------------------------
+:DetectArm64Support
+if /i "%EnterpriseWDK%"=="true" (
+    REM EWDK shells are single-arch; the launched arch is exposed via Platform.
+    if /i "%Platform%"=="arm64" set "VS_ARM64_SUPPORT=true"
+    exit /b 0
+)
+if not exist "%VSWHERE%" exit /b 0
+for /f "usebackq tokens=*" %%a in (`call "%VSWHERE%" -latest -prerelease -products * -requires "Microsoft.VisualStudio.Component.VC.Tools.ARM64" -property installationPath`) do (
+   set "VS_ARM64_SUPPORT=true"
+)
 exit /b 0
 
 REM -----------------------------------------------------------------------------
@@ -145,6 +220,11 @@ REM Description: Disables the terminal logger when running under CI.
 REM -----------------------------------------------------------------------------
 :ConfigureTerminalLogger
 if /i "%IsCI%"=="true" set "TLG=off"
+exit /b 0
+
+:ConfigureMsBuildOptions
+if /i "%SI_MSBUILD_LOW_PRIORITY%"=="true" if /i "%IsCI%"=="false" set "MSBUILD_EXTRA_ARGS=%MSBUILD_EXTRA_ARGS% -lowPriority"
+if defined SI_MSBUILD_BINLOG set "MSBUILD_EXTRA_ARGS=%MSBUILD_EXTRA_ARGS% /bl:%SI_MSBUILD_BINLOG%"
 exit /b 0
 
 REM -----------------------------------------------------------------------------
@@ -156,3 +236,4 @@ set "STDIN_REDIRECTED=False"
 for /f %%i in ('powershell -NoProfile -Command "[Console]::IsInputRedirected"') do set "STDIN_REDIRECTED=%%i"
 if /i not "%STDIN_REDIRECTED%"=="True" pause
 exit /b 0
+

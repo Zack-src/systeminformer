@@ -5,19 +5,11 @@
  *
  * Authors:
  *
- *     dmex    2011-2024
+ *     dmex    2011-2026
  *
  */
 
 #include "updater.h"
-
-#include <kphdyn.h>
-
-typedef struct _UPDATER_PLATFORM_SUPPORT_ENTRY
-{
-    USHORT Class;
-    PH_STRINGREF FileName;
-} UPDATER_PLATFORM_SUPPORT_ENTRY, *PUPDATER_PLATFORM_SUPPORT_ENTRY;
 
 HWND UpdateDialogHandle = NULL;
 HANDLE UpdateDialogThreadHandle = NULL;
@@ -25,6 +17,12 @@ PH_EVENT InitializedEvent = PH_EVENT_INIT;
 PPH_OBJECT_TYPE UpdateContextType = NULL;
 PH_INITONCE UpdateContextTypeInitOnce = PH_INITONCE_INIT;
 
+/**
+ * Deletes the updater context object.
+ *
+ * \param Object The updater context object to delete.
+ * \param Flags Unused.
+ */
 _Function_class_(PH_TYPE_DELETE_PROCEDURE)
 VOID UpdateContextDeleteProcedure(
     _In_ PVOID Object,
@@ -32,6 +30,9 @@ VOID UpdateContextDeleteProcedure(
     )
 {
     PPH_UPDATER_CONTEXT context = Object;
+
+    if (context->SetupFileHandle)
+        NtClose(context->SetupFileHandle);
 
     if (context->SetupFilePath)
     {
@@ -42,9 +43,6 @@ VOID UpdateContextDeleteProcedure(
 
         PhDereferenceObject(context->SetupFilePath);
     }
-
-    if (context->SetupFileHandle)
-        NtClose(context->SetupFileHandle);
 
     if (context->Version)
         PhDereferenceObject(context->Version);
@@ -62,6 +60,12 @@ VOID UpdateContextDeleteProcedure(
         PhDereferenceObject(context->SetupFileSignature);
 }
 
+/**
+ * Creates a new updater context object.
+ *
+ * \param StartupCheck TRUE if this is a startup check, FALSE otherwise.
+ * \return A pointer to the created updater context object.
+ */
 PPH_UPDATER_CONTEXT CreateUpdateContext(
     _In_ BOOLEAN StartupCheck
     )
@@ -80,108 +84,11 @@ PPH_UPDATER_CONTEXT CreateUpdateContext(
     context->WindowDpi = USER_DEFAULT_SCREEN_DPI;
     context->PortableMode = !!SystemInformer_IsPortableMode();
     context->Channel = PhGetBuildReleaseChannel();
+    context->CryptoBackend = UpdaterCryptoBackendSymCrypt;
 
     return context;
 }
 
-NTSTATUS UpdateShellExecute(
-    _In_ PPH_UPDATER_CONTEXT Context,
-    _In_opt_ HWND WindowHandle
-    )
-{
-    NTSTATUS status;
-    PPH_STRING parameters;
-
-    // Reset the cache so we don't prompt again after the update.
-    PhSetStringSetting(SETTING_NAME_UPDATE_DATA, L"");
-
-    if (PhIsNullOrEmptyString(Context->SetupFilePath))
-        return STATUS_FAIL_CHECK;
-
-    parameters = PH_AUTO(PhCreateKsiSettingsBlob());
-    parameters = PH_AUTO(PhConcatStrings(3, L"-update \"", PhGetStringOrEmpty(parameters), L"\""));
-
-    SystemInformer_PrepareForEarlyShutdown();
-
-    status = PhShellExecuteEx(
-        WindowHandle,
-        PhGetString(Context->SetupFilePath),
-        PhGetString(parameters),
-        NULL,
-        SW_SHOW,
-        Context->ElevationRequired ? PH_SHELL_EXECUTE_ADMIN : PH_SHELL_EXECUTE_DEFAULT,
-        0,
-        NULL
-        );
-
-    if (NT_SUCCESS(status))
-    {
-        Context->Cleanup = FALSE;
-
-        SystemInformer_Destroy();
-    }
-    else
-    {
-        SystemInformer_CancelEarlyShutdown();
-
-        if (status != STATUS_CANCELLED) // Ignore UAC decline.
-        {
-            PhShowStatus(WindowHandle, L"Unable to execute the setup.", status, 0);
-
-            if (Context->StartupCheck)
-                ShowAvailableDialog(Context);
-            else
-                ShowCheckForUpdatesDialog(Context);
-        }
-    }
-
-    return status;
-}
-
-BOOLEAN UpdateCheckDirectoryElevationRequired(
-    VOID
-    )
-{
-    static const PH_STRINGREF checkFileName = PH_STRINGREF_INIT(L"elevation_check");
-    HANDLE fileHandle;
-    PPH_STRING fileName;
-
-    fileName = PhGetApplicationDirectoryFileName(&checkFileName, TRUE);
-
-    if (PhIsNullOrEmptyString(fileName))
-        return TRUE;
-
-    if (NT_SUCCESS(PhCreateFile(
-        &fileHandle,
-        &fileName->sr,
-        FILE_GENERIC_WRITE | DELETE,
-        FILE_ATTRIBUTE_NORMAL,
-        FILE_SHARE_READ | FILE_SHARE_DELETE,
-        FILE_OPEN_IF,
-        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_DELETE_ON_CLOSE
-        )))
-    {
-        PhDereferenceObject(fileName);
-        NtClose(fileHandle);
-        return FALSE;
-    }
-
-    PhDereferenceObject(fileName);
-    return TRUE;
-}
-
-VOID TaskDialogLinkClicked(
-    _In_ PPH_UPDATER_CONTEXT Context
-    )
-{
-    PhDialogBox(
-        NtCurrentImageBase(),
-        MAKEINTRESOURCE(IDD_TEXT),
-        Context->DialogHandle,
-        TextDlgProc,
-        Context
-        );
-}
 
 //BOOLEAN UpdaterInstalledUsingSetup(
 //    VOID
@@ -220,79 +127,12 @@ VOID TaskDialogLinkClicked(
 //    return FALSE;
 //}
 
-BOOLEAN LastUpdateCheckExpired(
-    VOID
-    )
-{
-    ULONG lastTimeUpdateSeconds;
-    LARGE_INTEGER lastTimeUpdateTicks;
-    LARGE_INTEGER currentTimeUpdateTicks;
-    LONG updateInterval;
 
-    PhQuerySystemTime(&currentTimeUpdateTicks);
-    lastTimeUpdateSeconds = PhGetIntegerSetting(SETTING_NAME_LAST_CHECK);
-
-    if (lastTimeUpdateSeconds == 0)
-    {
-        PhTimeToSecondsSince1970(&currentTimeUpdateTicks, &lastTimeUpdateSeconds);
-        PhSetIntegerSetting(SETTING_NAME_LAST_CHECK, lastTimeUpdateSeconds);
-        return FALSE; // FirstRun
-    }
-
-    PhSecondsSince1970ToTime(lastTimeUpdateSeconds, &lastTimeUpdateTicks);
-
-    updateInterval = PhGetIntegerSetting(SETTING_NAME_UPDATE_INTERVAL);
-    updateInterval = __max(updateInterval, 1);
-    updateInterval = __min(updateInterval, 90);
-
-    if (currentTimeUpdateTicks.QuadPart - lastTimeUpdateTicks.QuadPart >= updateInterval * PH_TICKS_PER_DAY)
-    {
-        PhTimeToSecondsSince1970(&currentTimeUpdateTicks, &lastTimeUpdateSeconds);
-        PhSetIntegerSetting(SETTING_NAME_LAST_CHECK, lastTimeUpdateSeconds);
-        return TRUE;
-    }
-
-    return FALSE;
-}
-
-PPH_STRING UpdateVersionString(
-    VOID
-    )
-{
-    static const PH_STRINGREF versionHeader = PH_STRINGREF_INIT(L"SystemInformer-Build: ");
-    ULONG majorVersion;
-    ULONG minorVersion;
-    ULONG buildVersion;
-    ULONG revisionVersion;
-    SIZE_T returnLength;
-    PH_FORMAT format[8];
-    WCHAR formatBuffer[260];
-
-    PhGetBuildVersionNumbers(&majorVersion, &minorVersion, &buildVersion, &revisionVersion);
-    PhInitFormatSR(&format[0], versionHeader);
-    PhInitFormatU(&format[1], majorVersion);
-    PhInitFormatC(&format[2], L'.');
-    PhInitFormatU(&format[3], minorVersion);
-    PhInitFormatC(&format[4], L'.');
-    PhInitFormatU(&format[5], buildVersion);
-    PhInitFormatC(&format[6], L'.');
-    PhInitFormatU(&format[7], revisionVersion);
-
-    if (PhFormatToBuffer(format, RTL_NUMBER_OF(format), formatBuffer, sizeof(formatBuffer), &returnLength))
-    {
-        PH_STRINGREF stringFormat;
-
-        stringFormat.Buffer = formatBuffer;
-        stringFormat.Length = returnLength - sizeof(UNICODE_NULL);
-
-        return PhCreateString2(&stringFormat);
-    }
-    else
-    {
-        return PhFormat(format, RTL_NUMBER_OF(format), 0);
-    }
-}
-
+/**
+ * Gets the client ID string for the update request.
+ *
+ * \return A pointer to the client ID string.
+ */
 PPH_STRING UpdateClientIdString(
     VOID
     )
@@ -303,294 +143,198 @@ PPH_STRING UpdateClientIdString(
     return clientId;
 }
 
-NTSTATUS UpdatePlatformSupportInformation(
-    _In_ PCPH_STRINGREF FileName,
-    _Out_ PUSHORT ImageMachine,
-    _Out_ PULONG TimeDateStamp,
-    _Out_ PULONG SizeOfImage,
-    _Out_ PPH_STRING* HashString
-    )
-{
-    NTSTATUS status;
-    HANDLE fileHandle;
-    USHORT imageMachine;
-    ULONG imageDateStamp;
-    ULONG imageSizeOfImage;
-    PPH_STRING imageHashString = NULL;
-    PH_MAPPED_IMAGE mappedImage;
-    LARGE_INTEGER fileSize;
-    PH_HASH_CONTEXT hashContext;
-    ULONG64 bytesRemaining;
-    ULONG numberOfBytesRead;
-    ULONG bufferLength;
-    PBYTE buffer;
-
-    status = PhCreateFile(
-        &fileHandle,
-        FileName,
-        FILE_GENERIC_READ,
-        FILE_ATTRIBUTE_NORMAL,
-        FILE_SHARE_READ | FILE_SHARE_DELETE,
-        FILE_OPEN,
-        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
-        );
-
-    if (!NT_SUCCESS(status))
-        return status;
-
-    status = PhGetFileSize(fileHandle, &fileSize);
-
-    if (!NT_SUCCESS(status))
-        goto CleanupExit;
-
-    status = PhInitializeHash(&hashContext, Sha256HashAlgorithm);
-
-    if (!NT_SUCCESS(status))
-        goto CleanupExit;
-
-    bufferLength = PAGE_SIZE * 2;
-    buffer = PhAllocateSafe(bufferLength);
-
-    if (!buffer)
-    {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto CleanupExit;
-    }
-
-    bytesRemaining = (ULONG64)fileSize.QuadPart;
-
-    while (bytesRemaining)
-    {
-        status = PhReadFile(
-            fileHandle,
-            buffer,
-            bufferLength,
-            NULL,
-            &numberOfBytesRead
-            );
-
-        if (!NT_SUCCESS(status))
-            break;
-
-        status = PhUpdateHash(
-            &hashContext,
-            buffer,
-            numberOfBytesRead
-            );
-
-        if (!NT_SUCCESS(status))
-            break;
-
-        bytesRemaining -= numberOfBytesRead;
-    }
-
-    PhFree(buffer);
-
-    status = PhFinalHashString(
-        &hashContext,
-        &imageHashString
-        );
-
-    if (!NT_SUCCESS(status))
-        goto CleanupExit;
-
-    status = PhLoadMappedImageHeaderPageSize(
-        NULL,
-        fileHandle,
-        &mappedImage
-        );
-
-    if (!NT_SUCCESS(status))
-        goto CleanupExit;
-
-    __try
-    {
-        imageMachine = mappedImage.NtHeaders->FileHeader.Machine;
-        imageDateStamp = mappedImage.NtHeaders->FileHeader.TimeDateStamp;
-        imageSizeOfImage = mappedImage.NtHeaders->OptionalHeader.SizeOfImage;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        status = GetExceptionCode();
-    }
-
-    PhUnloadMappedImage(&mappedImage);
-
-    if (!NT_SUCCESS(status))
-        goto CleanupExit;
-
-    if (NT_SUCCESS(status))
-    {
-        *ImageMachine = imageMachine;
-        *TimeDateStamp = imageDateStamp;
-        *SizeOfImage = imageSizeOfImage;
-        *HashString = imageHashString;
-
-        NtClose(fileHandle);
-        return STATUS_SUCCESS;
-    }
-
-CleanupExit:
-    NtClose(fileHandle);
-    PhClearReference(&imageHashString);
-    return status;
-}
-
+/**
+ * Gets the platform support string for the update request.
+ *
+ * \return A pointer to the platform support string.
+ */
 PPH_STRING UpdatePlatformSupportString(
     VOID
     )
 {
     static CONST PH_STRINGREF platformHeader = PH_STRINGREF_INIT(L"SystemInformer-PlatformSupport: ");
-    static CONST UPDATER_PLATFORM_SUPPORT_ENTRY platformFiles[] =
-    {
-        { KPH_DYN_CLASS_NTOSKRNL, PH_STRINGREF_INIT(L"\\SystemRoot\\System32\\ntoskrnl.exe") },
-        { KPH_DYN_CLASS_NTKRLA57, PH_STRINGREF_INIT(L"\\SystemRoot\\System32\\ntkrla57.exe") },
-        { KPH_DYN_CLASS_LXCORE,   PH_STRINGREF_INIT(L"\\SystemRoot\\System32\\drivers\\lxcore.sys") },
-    };
+    PPH_STRING platformString;
 
-    PH_STRING_BUILDER stringBuilder;
+    platformString = PhCreateKsiPlatformSupportString();
+    PhMoveReference(&platformString, PhConcatStringRef2(&platformHeader, &platformString->sr));
 
-    PhInitializeStringBuilder(&stringBuilder, 30);
-    PhAppendStringBuilder(&stringBuilder, &platformHeader);
-    PhAppendStringBuilder2(&stringBuilder, L"{\"version\":1,");
-    PhAppendStringBuilder2(&stringBuilder, L"\"files\":[");
-
-    for (ULONG i = 0; i < RTL_NUMBER_OF(platformFiles); i++)
-    {
-        USHORT imageMachine;
-        ULONG timeDateStamp;
-        ULONG sizeOfImage;
-        PPH_STRING hashString;
-
-        if (NT_SUCCESS(UpdatePlatformSupportInformation(
-            &platformFiles[i].FileName,
-            &imageMachine,
-            &timeDateStamp,
-            &sizeOfImage,
-            &hashString
-            )))
-        {
-            PH_FORMAT format[11];
-            PPH_STRING string;
-
-            PhInitFormatS(&format[0], L"{\"hash\":\"");
-            PhInitFormatSR(&format[1], hashString->sr);
-            PhInitFormatS(&format[2], L"\",\"file\":");
-            PhInitFormatU(&format[3], platformFiles[i].Class);
-            PhInitFormatS(&format[4], L",\"machine\":");
-            PhInitFormatU(&format[5], imageMachine);
-            PhInitFormatS(&format[6], L",\"timestamp\":");
-            PhInitFormatU(&format[7], timeDateStamp);
-            PhInitFormatS(&format[8], L",\"size\":");
-            PhInitFormatU(&format[9], sizeOfImage);
-            PhInitFormatS(&format[10], L"},");
-
-            string = PhFormat(format, RTL_NUMBER_OF(format), 10);
-
-            PhAppendStringBuilder(&stringBuilder, &string->sr);
-
-            PhDereferenceObject(string);
-            PhDereferenceObject(hashString);
-        }
-    }
-
-    if (PhEndsWithString2(stringBuilder.String, L",", FALSE))
-        PhRemoveEndStringBuilder(&stringBuilder, 1);
-
-    PhAppendStringBuilder2(&stringBuilder, L"]}");
-
-    return PhFinalStringBuilderString(&stringBuilder);
+    return platformString;
 }
 
-PPH_STRING UpdateWindowsString(
-    VOID
-    )
-{
-    PPH_STRING buildString = NULL;
-    PPH_STRING fileName;
-    PVOID imageBase;
-    ULONG imageSize;
-    PVOID versionInfo;
+//
+//typedef struct _UPDATER_HTTP_CALLBACK_CONTEXT
+//{
+//    PPH_UPDATER_CONTEXT UpdaterContext;
+//    HANDLE FileHandle;
+//    PUPDATER_HASH_CONTEXT HashContext;
+//    BOOLEAN DownloadSuccess;
+//    BOOLEAN HashSuccess;
+//    BOOLEAN SignatureSuccess;
+//} UPDATER_HTTP_CALLBACK_CONTEXT, * PUPDATER_HTTP_CALLBACK_CONTEXT;
+//
+//static NTSTATUS NTAPI UpdateHttpEventCallback(
+//    _In_ PHHTTP_EVENT_TYPE Event,
+//    _In_opt_ PVOID Parameter,
+//    _In_opt_ PVOID Context
+//)
+//{
+//    PUPDATER_HTTP_CALLBACK_CONTEXT downloadContext = Context;
+//    PPH_UPDATER_CONTEXT updater = downloadContext->UpdaterContext;
+//
+//    if (updater->Cancel)
+//        return STATUS_CANCELLED;
+//
+//    switch (Event)
+//    {
+//    case PHHTTP_EVENT_INITIALIZING:
+//        SendMessage(updater->DialogHandle, TDM_UPDATE_ELEMENT_TEXT, TDE_MAIN_INSTRUCTION, (LPARAM)L"Initializing download request...");
+//        break;
+//    case PHHTTP_EVENT_CONNECTING:
+//        SendMessage(updater->DialogHandle, TDM_UPDATE_ELEMENT_TEXT, TDE_MAIN_INSTRUCTION, (LPARAM)L"Connecting...");
+//        break;
+//    case PHHTTP_EVENT_SENDING_REQUEST:
+//        SendMessage(updater->DialogHandle, TDM_UPDATE_ELEMENT_TEXT, TDE_MAIN_INSTRUCTION, (LPARAM)L"Sending download request...");
+//        break;
+//    case PHHTTP_EVENT_RECEIVING_RESPONSE:
+//        SendMessage(updater->DialogHandle, TDM_UPDATE_ELEMENT_TEXT, TDE_MAIN_INSTRUCTION, (LPARAM)L"Waiting for response...");
+//        break;
+//    }
+//
+//    return STATUS_SUCCESS;
+//}
+//
+//static NTSTATUS NTAPI UpdateHttpDownloadCallback(
+//    _In_ PH_HTTPDOWNLOAD_EVENT_TYPE Event,
+//    _In_ PPH_HTTPDOWNLOAD_CALLBACK_CONTEXT Parameter,
+//    _In_opt_ PVOID Context
+//    )
+//{
+//    PUPDATER_HTTP_CALLBACK_CONTEXT downloadContext = Context;
+//    PPH_UPDATER_CONTEXT updater = downloadContext->UpdaterContext;
+//    NTSTATUS status = STATUS_SUCCESS;
+//
+//    if (updater->Cancel)
+//        return STATUS_CANCELLED;
+//
+//    switch (Event)
+//    {
+//    case PH_HTTPDOWNLOAD_EVENT_BEGIN:
+//        {
+//            LARGE_INTEGER allocationSize;
+//            PPH_STRING string;
+//
+//            string = PhFormatString(L"Downloading release %s...", PhGetStringOrEmpty(updater->Version));
+//            SendMessage(updater->DialogHandle, TDM_UPDATE_ELEMENT_TEXT, TDE_MAIN_INSTRUCTION, (LPARAM)string->Buffer);
+//            SendMessage(updater->DialogHandle, TDM_UPDATE_ELEMENT_TEXT, TDE_CONTENT, (LPARAM)L"Downloaded: ~ of ~ (0%)\r\nSpeed: ~ KB/s");
+//            PhDereferenceObject(string);
+//
+//            allocationSize.QuadPart = Parameter->TotalLength;
+//
+//            status = PhCreateFileWin32Ex(
+//                &downloadContext->FileHandle,
+//                PhGetString(updater->SetupFilePath),
+//                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+//                Parameter->TotalLength ? &allocationSize : NULL,
+//                FILE_ATTRIBUTE_NORMAL,
+//                FILE_SHARE_READ,
+//                FILE_OVERWRITE_IF,
+//                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+//                NULL
+//                );
+//
+//            if (!NT_SUCCESS(status))
+//                return status;
+//
+//            status = UpdaterInitializeHash(
+//                &downloadContext->HashContext,
+//                updater->Channel
+//                );
+//
+//            if (!NT_SUCCESS(status))
+//                return status;
+//        }
+//        break;
+//    case PH_HTTPDOWNLOAD_EVENT_DATA:
+//        {
+//            ULONG bytesWritten = 0;
+//
+//            status = UpdaterHashData(
+//                downloadContext->HashContext,
+//                Parameter->Buffer,
+//                Parameter->BufferLength
+//                );
+//
+//            if (!NT_SUCCESS(status))
+//                return status;
+//
+//            status = PhWriteFile(
+//                downloadContext->FileHandle,
+//                Parameter->Buffer,
+//                Parameter->BufferLength,
+//                NULL,
+//                &bytesWritten
+//                );
+//
+//            if (!NT_SUCCESS(status))
+//                return status;
+//
+//            if (bytesWritten != Parameter->BufferLength)
+//                return STATUS_DATA_CHECKSUM_ERROR;
+//        }
+//        break;
+//    case PH_HTTPDOWNLOAD_EVENT_PROGRESS:
+//        InterlockedExchange64(&updater->ProgressTotal, Parameter->TotalLength);
+//        InterlockedExchange64(&updater->ProgressDownloaded, Parameter->ReadLength);
+//        InterlockedExchange64(&updater->ProgressBitsPerSecond, Parameter->BitsPerSecond);
+//        break;
+//    case PH_HTTPDOWNLOAD_EVENT_END:
+//        {
+//            if (Parameter->TotalLength && Parameter->ReadLength != Parameter->TotalLength)
+//                return STATUS_DATA_ERROR;
+//
+//            if (NT_SUCCESS(status = UpdaterVerifyHash(downloadContext->HashContext, updater->SetupFileHash)))
+//            {
+//                downloadContext->HashSuccess = TRUE;
+//            }
+//
+//            if (NT_SUCCESS(status = UpdaterVerifySignature(downloadContext->HashContext, updater->SetupFileSignature)))
+//            {
+//                downloadContext->SignatureSuccess = TRUE;
+//            }
+//
+//            if (downloadContext->HashSuccess && downloadContext->SignatureSuccess)
+//            {
+//                HANDLE setupFileHandle;
+//
+//                status = PhReOpenFile(
+//                    &setupFileHandle,
+//                    downloadContext->FileHandle,
+//                    FILE_GENERIC_READ,
+//                    FILE_SHARE_READ,
+//                    FILE_NON_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT
+//                    );
+//
+//                if (!NT_SUCCESS(status))
+//                    return status;
+//
+//                updater->SetupFileHandle = setupFileHandle;
+//                downloadContext->DownloadSuccess = TRUE;
+//            }
+//        }
+//        break;
+//    }
+//
+//    return status;
+//}
 
-    if (NT_SUCCESS(PhGetKernelFileNameEx(&fileName, &imageBase, &imageSize)))
-    {
-        if (NT_SUCCESS(PhGetFileVersionInfoEx(&fileName->sr, &versionInfo)))
-        {
-            VS_FIXEDFILEINFO* rootBlock;
-
-            if (rootBlock = PhGetFileVersionFixedInfo(versionInfo))
-            {
-                PH_FORMAT format[5];
-
-                PhInitFormatS(&format[0], L"SystemInformer-OsBuild: ");
-                PhInitFormatU(&format[1], HIWORD(rootBlock->dwFileVersionLS));
-                PhInitFormatC(&format[2], '.');
-                PhInitFormatU(&format[3], LOWORD(rootBlock->dwFileVersionLS));
-                PhInitFormatS(&format[4], PhIsExecutingInWow64() ? L"_32" : L"_64");
-
-                buildString = PhFormat(format, RTL_NUMBER_OF(format), 0);
-            }
-
-            PhFree(versionInfo);
-        }
-
-        PhDereferenceObject(fileName);
-    }
-
-    return buildString;
-}
-
-ULONG64 ParseVersionString(
-    _In_ PPH_STRING VersionString
-    )
-{
-    PH_STRINGREF remaining;
-    PH_STRINGREF majorPart;
-    PH_STRINGREF minorPart;
-    PH_STRINGREF buildPart;
-    PH_STRINGREF revisionPart;
-    ULONG64 majorInteger = 0;
-    ULONG64 minorInteger = 0;
-    ULONG64 buildInteger = 0;
-    ULONG64 revisionInteger = 0;
-
-    if (PhIsNullOrEmptyString(VersionString))
-        return 0;
-
-    remaining = PhGetStringRef(VersionString);
-    PhSplitStringRefAtChar(&remaining, L'.', &majorPart, &remaining);
-    PhSplitStringRefAtChar(&remaining, L'.', &minorPart, &remaining);
-    PhSplitStringRefAtChar(&remaining, L'.', &buildPart, &remaining);
-    PhSplitStringRefAtChar(&remaining, L'.', &revisionPart, &remaining);
-
-    if (majorPart.Length)
-    {
-        PhStringToUInt64(&majorPart, 10, &majorInteger);
-    }
-
-    if (minorPart.Length)
-    {
-        PhStringToUInt64(&minorPart, 10, &minorInteger);
-    }
-
-    if (buildPart.Length)
-    {
-        PhStringToUInt64(&buildPart, 10, &buildInteger);
-    }
-
-    if (revisionPart.Length)
-    {
-        PhStringToUInt64(&revisionPart, 10, &revisionInteger);
-    }
-
-    return MAKE_VERSION_ULONGLONG(
-        (ULONG)majorInteger,
-        (ULONG)minorInteger,
-        (ULONG)buildInteger,
-        (ULONG)revisionInteger
-        );
-}
-
+/**
+ * Queries update data from a server.
+ *
+ * \param Context The updater context.
+ * \param ServerName The name of the server to query.
+ * \param Port The port to use for the query.
+ * \return TRUE if the query was successful, FALSE otherwise.
+ */
 BOOLEAN QueryUpdateData(
     _Inout_ PPH_UPDATER_CONTEXT Context,
     _In_ PCWSTR ServerName,
@@ -751,6 +495,12 @@ CleanupExit:
     return success;
 }
 
+/**
+ * Queries update data from multiple servers with failover.
+ *
+ * \param Context The updater context.
+ * \return TRUE if the query was successful, FALSE otherwise.
+ */
 BOOLEAN QueryUpdateDataWithFailover(
     _Inout_ PPH_UPDATER_CONTEXT Context
     )
@@ -779,6 +529,12 @@ BOOLEAN QueryUpdateDataWithFailover(
     return FALSE;
 }
 
+/**
+ * The thread routine for a silent update check.
+ *
+ * \param Parameter Unused.
+ * \return NTSTATUS Successful or errant status.
+ */
 _Function_class_(USER_THREAD_START_ROUTINE)
 NTSTATUS UpdateCheckSilentThread(
     _In_ PVOID Parameter
@@ -797,11 +553,17 @@ NTSTATUS UpdateCheckSilentThread(
 
     PhClearCacheDirectory(!!context->PortableMode);
 
+    //
     // Query latest update information from the server.
+    //
+
     if (!QueryUpdateDataWithFailover(context))
         goto CleanupExit;
 
+    //
     // Compare the current version against the latest available version
+    //
+
     if (context->CurrentVersion < context->LatestVersion)
     {
         if (PhGetIntegerSetting(SETTING_NAME_UPDATE_MODE))
@@ -810,31 +572,41 @@ NTSTATUS UpdateCheckSilentThread(
         }
         else
         {
-            // Check if the user hasn't already opened the dialog.
-            if (!UpdateDialogHandle)
+            if (PhGetIntegerSetting(SETTING_NAME_SHOW_NOTIFICATION))
             {
-                if (PhGetIntegerSetting(SETTING_NAME_SHOW_NOTIFICATION))
+                if (!HR_SUCCESS(PhShowIconNotificationEx(
+                    L"New version of System Informer available",
+                    L"Help menu > Check for updates",
+                    5000,
+                    NULL,
+                    NULL
+                    )))
                 {
-                    if (!HR_SUCCESS(PhShowIconNotificationEx(
-                        L"New version of System Informer available",
-                        L"Help menu > Check for updates",
-                        5000,
-                        NULL,
-                        NULL
-                        )))
-                    {
-                        // We have data we're going to cache and pass into the dialog
-                        context->HaveData = TRUE;
-                        ShowUpdateDialog(context);
-                    }
-                }
-                else
-                {
-                    // We have data we're going to cache and pass into the dialog
+                    // Keep the update data alive for the notification or dialog path.
                     context->HaveData = TRUE;
-                    // Show the dialog asynchronously on a new thread.
+
+                    if (PhGetIntegerSetting(SETTING_NAME_TOAST_NOTIFICATIONS) && UpdaterShowAvailableToast(context))
+                    {
+                        PhDereferenceObject(context);
+                        goto CleanupExit;
+                    }
+
                     ShowUpdateDialog(context);
                 }
+            }
+            else
+            {
+                // Keep the update data alive for the notification or dialog path.
+                context->HaveData = TRUE;
+
+                if (PhGetIntegerSetting(SETTING_NAME_TOAST_NOTIFICATIONS) && UpdaterShowAvailableToast(context))
+                {
+                    PhDereferenceObject(context);
+                    goto CleanupExit;
+                }
+
+                // Show the dialog asynchronously on a new thread.
+                ShowUpdateDialog(context);
             }
         }
     }
@@ -847,6 +619,12 @@ CleanupExit:
     return STATUS_SUCCESS;
 }
 
+/**
+ * The thread routine for checking updates.
+ *
+ * \param Parameter The updater context.
+ * \return NTSTATUS Successful or errant status.
+ */
 _Function_class_(USER_THREAD_START_ROUTINE)
 NTSTATUS UpdateCheckThread(
     _In_ PVOID Parameter
@@ -859,6 +637,29 @@ NTSTATUS UpdateCheckThread(
     context->UpdateStatus = STATUS_SUCCESS;
 
     PhInitializeAutoPool(&autoPool);
+
+#if defined(PH_BUILD_MSIX)
+    {
+        // MSIX builds delegate check/download/install to the platform
+        // (Microsoft Store / AppInstaller) rather than the HTTP pipeline.
+        BOOLEAN updateAvailable = FALSE;
+
+        if (!NT_SUCCESS(UpdaterMsixCheckForUpdates(context, &updateAvailable)))
+        {
+            PostMessage(context->DialogHandle, PH_SHOWERROR, FALSE, FALSE);
+            goto CleanupExit;
+        }
+
+        context->HaveData = TRUE;
+
+        if (updateAvailable)
+            PostMessage(context->DialogHandle, PH_SHOWUPDATE, 0, 0);
+        else
+            PostMessage(context->DialogHandle, PH_SHOWLATEST, 0, 0);
+
+        goto CleanupExit;
+    }
+#endif
 
     // Check if we have cached update data
     if (!context->HaveData)
@@ -900,6 +701,13 @@ CleanupExit:
     return STATUS_SUCCESS;
 }
 
+/**
+ * Parses a download URL to get a local file name.
+ *
+ * \param Context The updater context.
+ * \param DownloadUrlPath The download URL path.
+ * \return A pointer to the local file name string.
+ */
 PPH_STRING UpdateParseDownloadFileName(
     _In_ PPH_UPDATER_CONTEXT Context,
     _In_ PPH_STRING DownloadUrlPath
@@ -914,12 +722,25 @@ PPH_STRING UpdateParseDownloadFileName(
         return NULL;
 
     downloadFileName = PhCreateString2(&namePart);
+
+    if (!UpdateValidateFileName(downloadFileName))
+    {
+        PhDereferenceObject(downloadFileName);
+        return NULL;
+    }
+
     localFileName = PhCreateCacheFile(!!Context->PortableMode, downloadFileName, FALSE);
     PhDereferenceObject(downloadFileName);
 
     return localFileName;
 }
 
+/**
+ * The thread routine for downloading the update.
+ *
+ * \param Parameter The updater context.
+ * \return NTSTATUS Successful or errant status.
+ */
 _Function_class_(USER_THREAD_START_ROUTINE)
 NTSTATUS UpdateDownloadThread(
     _In_ PVOID Parameter
@@ -1025,13 +846,13 @@ NTSTATUS UpdateDownloadThread(
     }
 
     // Initialize hash algorithm.
-    status = UpdaterInitializeHash(&hashContext, context->Channel);
+    status = UpdaterInitializeHashForContext(&hashContext, context);
 
     if (!NT_SUCCESS(status))
         goto CleanupExit;
 
     // Start the clock.
-    PhQuerySystemTime(&timeStart);
+    PhQueryUnbiasedInterruptTime(&timeStart);
 
     while (TRUE)
     {
@@ -1046,11 +867,19 @@ NTSTATUS UpdateDownloadThread(
             break;
 
         // Update was cancelled, cleanup and exit.
-        if (context->Cancel)
+        if (ReadBooleanAcquire(&context->Cancel))
             goto CleanupExit;
 
+        // A server that ignores its own Content-Length must not be able to keep
+        // streaming into the cache file. (dmex)
+        if (totalDownloaded + bytesDownloaded > UpdaterGetMaxDownloadLength(context))
+        {
+            status = STATUS_FILE_TOO_LARGE;
+            goto CleanupExit;
+        }
+
         // Update the hash of bytes we downloaded.
-        status = UpdaterHashData(hashContext, httpBuffer, bytesDownloaded);
+        status = UpdaterHashDataForContext(hashContext, httpBuffer, bytesDownloaded);
 
         if (!NT_SUCCESS(status))
             goto CleanupExit;
@@ -1078,12 +907,13 @@ NTSTATUS UpdateDownloadThread(
         PhDelayExecution(1);
 #endif
         // Query the current time
-        PhQuerySystemTime(&timeNow);
+        PhQueryUnbiasedInterruptTime(&timeNow);
 
         // Calculate the number of ticks
         totalDownloaded += bytesWritten;
-        timeTicks = (timeNow.QuadPart - timeStart.QuadPart) / PH_TICKS_PER_SEC;
-        timeBitsPerSecond = timeTicks ? totalDownloaded / timeTicks : 0;
+        timeTicks = (ULONG64)(timeNow.QuadPart - timeStart.QuadPart);
+        timeBitsPerSecond = 0;
+        PhMultiplyDivide128(totalDownloaded, PH_TICKS_PER_SEC, timeTicks, 0, &timeBitsPerSecond);
 
 #ifdef FORCE_NO_STATUS_TIMER
         LONG percent = PhMultiplyDivide((LONG64)totalDownloaded, 100, (LONG64)contentLength);
@@ -1122,11 +952,11 @@ NTSTATUS UpdateDownloadThread(
 #endif
     }
 
-    if (NT_SUCCESS(status = UpdaterVerifyHash(hashContext, context->SetupFileHash)))
+    if (NT_SUCCESS(status = UpdaterVerifyHashForContext(hashContext, context->SetupFileHash)))
     {
         hashSuccess = TRUE;
 
-        if (NT_SUCCESS(status = UpdaterVerifySignature(hashContext, context->SetupFileSignature)))
+        if (NT_SUCCESS(status = UpdaterVerifySignatureForContext(hashContext, context->SetupFileSignature)))
         {
             signatureSuccess = TRUE;
         }
@@ -1147,7 +977,7 @@ CleanupExit:
     if (httpContext)
         PhHttpDestroy(httpContext);
     if (hashContext)
-        UpdaterDestroyHash(hashContext);
+        UpdaterDestroyHashForContext(hashContext);
     if (tempFileHandle)
         NtClose(tempFileHandle);
     if (downloadHostPath)
@@ -1180,6 +1010,15 @@ CleanupExit:
     return STATUS_SUCCESS;
 }
 
+/**
+ * The subclass procedure for the task dialog.
+ *
+ * \param WindowHandle The handle to the task dialog.
+ * \param WindowMessage The window message.
+ * \param wParam The first message parameter.
+ * \param lParam The second message parameter.
+ * \return LRESULT The result of message processing.
+ */
 LRESULT CALLBACK TaskDialogSubclassProc(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
@@ -1199,7 +1038,7 @@ LRESULT CALLBACK TaskDialogSubclassProc(
     {
     case WM_DESTROY:
         {
-            context->Cancel = TRUE;
+            WriteBooleanRelease(&context->Cancel, TRUE);
 
             PhSetWindowProcedure(WindowHandle, oldWndProc);
             PhRemoveWindowContext(WindowHandle, UCHAR_MAX);
@@ -1213,6 +1052,7 @@ LRESULT CALLBACK TaskDialogSubclassProc(
                 ShowWindow(WindowHandle, SW_RESTORE);
             else
                 ShowWindow(WindowHandle, SW_SHOW);
+            PhUpdateWindow(WindowHandle);
 
             SetForegroundWindow(WindowHandle);
         }
@@ -1248,7 +1088,7 @@ LRESULT CALLBACK TaskDialogSubclassProc(
             {
                 if (context->ProgressDownloaded && context->ProgressTotal)
                 {
-                    LONG64 percent = PhMultiplyDivide((ULONG)context->ProgressDownloaded, 100, (ULONG)context->ProgressTotal);
+                    LONG64 percent = (context->ProgressDownloaded * 100) / context->ProgressTotal;
                     PH_FORMAT format[9];
                     WCHAR string[MAX_PATH];
 
@@ -1332,6 +1172,16 @@ LRESULT CALLBACK TaskDialogSubclassProc(
     return CallWindowProc(oldWndProc, WindowHandle, WindowMessage, wParam, lParam);
 }
 
+/**
+ * The callback for task dialog bootstrap.
+ *
+ * \param WindowHandle The handle to the task dialog.
+ * \param WindowMessage The window message.
+ * \param wParam The first message parameter.
+ * \param lParam The second message parameter.
+ * \param dwRefData The reference data.
+ * \return HRESULT Successful or errant status.
+ */
 HRESULT CALLBACK TaskDialogBootstrapCallback(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
@@ -1347,6 +1197,8 @@ HRESULT CALLBACK TaskDialogBootstrapCallback(
     case TDN_DIALOG_CONSTRUCTED:
         {
             UpdateDialogHandle = context->DialogHandle = WindowHandle;
+
+            PhSetApplicationWindowIcon(WindowHandle);
 
             // Center the update window on PH if it's visible else we center on the desktop.
             PhCenterWindow(WindowHandle, SystemInformer_GetWindowHandle());
@@ -1380,6 +1232,12 @@ HRESULT CALLBACK TaskDialogBootstrapCallback(
     return S_OK;
 }
 
+/**
+ * The thread routine for showing the update dialog.
+ *
+ * \param Parameter The updater context.
+ * \return NTSTATUS Successful or errant status.
+ */
 _Function_class_(USER_THREAD_START_ROUTINE)
 NTSTATUS ShowUpdateDialogThread(
     _In_ PVOID Parameter
@@ -1418,6 +1276,11 @@ NTSTATUS ShowUpdateDialogThread(
     return STATUS_SUCCESS;
 }
 
+/**
+ * Shows the update dialog.
+ *
+ * \param Context The updater context.
+ */
 VOID ShowUpdateDialog(
     _In_opt_ PPH_UPDATER_CONTEXT Context
     )
@@ -1436,6 +1299,9 @@ VOID ShowUpdateDialog(
     PostMessage(UpdateDialogHandle, PH_SHOWDIALOG, 0, 0);
 }
 
+/**
+ * Starts the initial update check.
+ */
 VOID StartInitialCheck(
     VOID
     )
@@ -1443,6 +1309,11 @@ VOID StartInitialCheck(
     PhQueueItemWorkQueue(PhGetGlobalWorkQueue(), UpdateCheckSilentThread, NULL);
 }
 
+/**
+ * Shows the update dialog at startup if data is cached.
+ *
+ * \param CacheString The cached update data.
+ */
 VOID ShowStartupUpdateDialog(
     _In_ PPH_STRING CacheString
     )
@@ -1471,7 +1342,7 @@ VOID ShowStartupUpdateDialog(
     {
         PVOID jsonObject;
 
-        if (NT_SUCCESS(PhCreateJsonParserEx(&jsonObject, jsonString, TRUE)))
+        if (NT_SUCCESS(PhCreateJsonParserEx(&jsonObject, jsonString, FALSE)))
         {
             ULONG majorVersion;
             ULONG minorVersion;
@@ -1523,6 +1394,12 @@ VOID ShowStartupUpdateDialog(
         {
             goto CleanupExit;
         }
+    }
+
+    if (PhGetIntegerSetting(SETTING_NAME_TOAST_NOTIFICATIONS))
+    {
+        if (UpdaterShowAvailableToast(context))
+            goto CleanupExit;
     }
 
     {

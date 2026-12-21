@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -778,12 +778,11 @@ PPH_STRING PhGetPackageAppDataPath(
 
                     if (PhEqualStringRef(&valueAttributeName, &attributeName, FALSE))
                     {
-                        PPH_STRING attributeValue;
+                        PH_STRINGREF attributeValue;
 
-                        attributeValue = PhCreateStringFromUnicodeString(&attribute->Values.String[2]);
-                        packageAppDataPath = PhConcatStringRef2(&localAppDataPath->sr, &attributeValue->sr);
+                        PhUnicodeStringToStringRef(&attribute->Values.String[2], &attributeValue);
+                        packageAppDataPath = PhConcatStringRef2(&localAppDataPath->sr, &attributeValue);
 
-                        PhDereferenceObject(attributeValue);
                         break;
                     }
                 }
@@ -1363,7 +1362,7 @@ BOOLEAN PhAppResolverGetPackageIcon(
 
         if (bitmap = PhLoadImageFromFile(imagePath, width, height))
         {
-            iconLarge = PhGdiplusConvertBitmapToIcon(bitmap, width, height, propertyColorValue.ulVal);
+            iconLarge = PhConvertBitmapToIcon(bitmap, width, height, propertyColorValue.ulVal);
             DeleteBitmap(bitmap);
         }
     }
@@ -1379,7 +1378,7 @@ BOOLEAN PhAppResolverGetPackageIcon(
 
         if (bitmap = PhLoadImageFromFile(imagePath, width, height))
         {
-            iconSmall = PhGdiplusConvertBitmapToIcon(bitmap, width, height, propertyColorValue.ulVal);
+            iconSmall = PhConvertBitmapToIcon(bitmap, width, height, propertyColorValue.ulVal);
             DeleteBitmap(bitmap);
         }
     }

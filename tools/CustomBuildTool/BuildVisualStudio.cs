@@ -24,7 +24,7 @@ namespace CustomBuildTool
         /// <summary>
         /// The selected Visual Studio instance, typically the latest version with required dependencies.
         /// </summary>
-        private static VisualStudioInstance VisualStudioInstance = null;
+        private static VisualStudioInstance VisualStudioInstance;
 
         /// <summary>
         /// Static constructor. Discovers all Visual Studio instances using the native setup configuration API and populates <see cref="VisualStudioInstanceList"/>.
@@ -44,6 +44,8 @@ namespace CustomBuildTool
                     IntPtr SetupInstancePtr;
                     IntPtr SetupInstance2Ptr;
                     uint instancesFetched;
+                    Guid iidSetupConfiguration2 = IID_ISetupConfiguration2;
+                    Guid iidSetupInstance2 = IID_ISetupInstance2;
 
                     if (GetSetupConfiguration_I(
                         &SetupConfigurationInterfacePtr,
@@ -54,7 +56,7 @@ namespace CustomBuildTool
 
                         if (setupInterface->QueryInterface(
                             SetupConfigurationInterfacePtr,
-                            IID_ISetupConfiguration2,
+                            &iidSetupConfiguration2,
                             &SetupConfiguration2InterfacePtr
                             ).Succeeded)
                         {
@@ -78,7 +80,7 @@ namespace CustomBuildTool
 
                                     if (setupInstance->QueryInterface(
                                         SetupInstancePtr,
-                                        IID_ISetupInstance2,
+                                        &iidSetupInstance2,
                                         &SetupInstance2Ptr
                                         ).Succeeded)
                                     {
@@ -216,9 +218,16 @@ namespace CustomBuildTool
 
             if (Win32.GetEnvironmentVariable("ProgramData", out string programData))
             {
-                string directory = Environment.Is64BitProcess ? "x64" : "x86";
+                // ARM64 hosts ship only arm64ec and x86 builds; arm64ec loads into native ARM64 and emulated x64 processes.
+                string[] directories = Environment.Is64BitProcess ? ["x64", "arm64ec"] : ["x86"];
 
-                path = Path.Join([programData, @"\Microsoft\VisualStudio\Setup\", directory, @"\Microsoft.VisualStudio.Setup.Configuration.Native.dll"]);
+                foreach (string directory in directories)
+                {
+                    path = Path.Join([programData, @"\Microsoft\VisualStudio\Setup\", directory, @"\Microsoft.VisualStudio.Setup.Configuration.Native.dll"]);
+
+                    if (File.Exists(path))
+                        break;
+                }
             }
 
             //if (!File.Exists(path))
@@ -274,8 +283,7 @@ namespace CustomBuildTool
             "Microsoft.VisualStudio.Component.VC.ATLMFC",
             "Microsoft.VisualStudio.Component.VC.Redist.14.Latest",
             "Microsoft.VisualStudio.Component.VC.Runtimes.x86.x64.Spectre",
-            "Microsoft.VisualStudio.Component.VC.Runtimes.ARM64.Spectre",
-            "Microsoft.VisualStudio.Component.VC.Runtimes.ARM64EC.Spectre",
+            "Microsoft.VisualStudio.Component.VC.Runtimes.ARM64.Spectre", // ARM64EC
             "Microsoft.VisualStudio.Component.NuGet",
             "Microsoft.VisualStudio.Component.Git"
         }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
@@ -286,17 +294,17 @@ namespace CustomBuildTool
         private static readonly FrozenSet<string> RecommendedComponents = new[]
         {
             "Microsoft.VisualStudio.Component.VC.CMake.Project",
-            "Microsoft.VisualStudio.Component.VC.14.45.17.12.CLI.Support"
+            "Microsoft.VisualStudio.Component.VC.CLI.Support"
         }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// Checks whether all required build dependencies are installed and available on the system.
         /// </summary>
-        /// <param name="quiet">Specifies whether to suppress console output during the check.</param>
+        /// <param name="Quiet">Specifies whether to suppress console output during the check.</param>
         /// <returns>
         /// <c>true</c> if all dependencies are found; otherwise, <c>false</c>.
         /// </returns>
-        public static bool CheckBuildDependencies(bool quiet = false)
+        public static bool CheckBuildDependencies(bool Quiet = false)
         {
             bool result = true;
 
@@ -304,25 +312,25 @@ namespace CustomBuildTool
             {
                 if (GetVisualStudioInstance() != null)
                 {
-                    if (!quiet)
+                    if (!Quiet)
                         Program.PrintColorMessage($"\u2705 - {VisualStudioInstance.DisplayName} - {VisualStudioInstance.InstallationVersion}", ConsoleColor.Green);
                 }
                 else
                 {
                     result = false;
-                    if (!quiet)
+                    if (!Quiet)
                         Program.PrintColorMessage("\u274C - Visual Studio - Not found", ConsoleColor.Yellow);
                 }
 
                 if (Win32.IsGitInstalled())
                 {
-                    if (!quiet)
+                    if (!Quiet)
                         Program.PrintColorMessage("\u2705 - Git - Installed", ConsoleColor.Green);
                 }
                 else
                 {
                     result = false;
-                    if (!quiet)
+                    if (!Quiet)
                         Program.PrintColorMessage("\u274C - Git - Not found", ConsoleColor.Yellow);
                 }
 
@@ -330,18 +338,18 @@ namespace CustomBuildTool
                 if (!string.IsNullOrWhiteSpace(dotnet))
                 {
                     string version = Win32.GetDotNetVersion();
-                    if (!quiet)
+                    if (!Quiet)
                         Program.PrintColorMessage($"\u2705 - DotNET - {version.Trim()}", ConsoleColor.Green);
                 }
                 else
                 {
-                    if (!quiet)
+                    if (!Quiet)
                         Program.PrintColorMessage("\u274C - DotNET - Not found", ConsoleColor.Yellow);
                 }
             }
             catch
             {
-                if (!quiet)
+                if (!Quiet)
                     Program.PrintColorMessage("\u274C - DotNET - Not found", ConsoleColor.Yellow);
             }
 
@@ -351,40 +359,45 @@ namespace CustomBuildTool
         /// <summary>
         /// Installs required Visual Studio build dependencies and components for the current environment.
         /// </summary>
-        /// <remarks>The method downloads the Visual Studio Community installer if it is not already
-        /// present, then installs required workloads and components. A restart may be required to complete
+        /// <remarks>The method downloads the Visual Studio 2026 installer (Enterprise when running under CI,
+        /// otherwise Community) if it is not already present, then installs required workloads and components. A restart may be required to complete
         /// installation. The method returns <see langword="false"/> if the installer download or installation
         /// fails.</remarks>
-        /// <param name="minimal">Specifies whether to install only the minimal set of required components. If <see langword="true"/>,
+        /// <param name="Minimal">Specifies whether to install only the minimal set of required components. If <see langword="true"/>,
         /// recommended components are excluded; otherwise, all recommended components are installed.</param>
         /// <returns>A task that represents the asynchronous operation. The task result is <see langword="true"/> if the
         /// installation completes successfully; otherwise, <see langword="false"/>.</returns>
-        public static async Task<bool> InstallBuildDependencies(bool minimal = false)
+        public static async Task<bool> InstallBuildDependencies(bool Minimal = false)
         {
-            string installerPath = Path.Combine(Path.GetTempPath(), "vs_community.exe");
+            bool integration =
+                (Win32.GetEnvironmentVariable("CI", out string ci) && ci.Trim().Equals("true", StringComparison.OrdinalIgnoreCase)) ||
+                Win32.HasEnvironmentVariable("TF_BUILD") ||
+                Win32.HasEnvironmentVariable("GITHUB_ACTIONS");
+            string edition = integration ? "enterprise" : "community";
+            string installerUrl = $"https://aka.ms/vs/18/Stable/vs_{edition}.exe";
+            string installerPath = Path.Join([Path.GetTempPath(), $"vs_{edition}_{Path.GetRandomFileName()}.exe"]);
 
             try
             {
-                if (!File.Exists(installerPath))
+                Program.PrintColorMessage($"Downloading Visual Studio 2026 {(integration ? "Enterprise" : "Community")} installer...", ConsoleColor.Cyan);
+
+                using (var client = BuildHttpClient.CreateHttpClient())
+                using (var request = new HttpRequestMessage(HttpMethod.Get, installerUrl))
+                using (var response = await BuildHttpClient.SendRequestMessage(client, request))
                 {
-                    Program.PrintColorMessage("Downloading Visual Studio 2022 Community installer...", ConsoleColor.Cyan);
-
-                    using var client = BuildHttpClient.CreateHttpClient();
-                    using var request = new HttpRequestMessage(HttpMethod.Get, "https://aka.ms/vs/17/release/vs_community.exe");
-                    using var response = await BuildHttpClient.SendMessageResponse(client, request);
-
-                    if (response.IsSuccessStatusCode)
+                    if (response == null || !response.IsSuccessStatusCode)
                     {
-                        using (var fs = new FileStream(installerPath, FileMode.Create))
-                        {
-                            await response.Content.CopyToAsync(fs);
-                        }
+                        Program.PrintColorMessage("Failed to download Visual Studio installer.", ConsoleColor.Red);
+                        return false;
                     }
+
+                    await using var fs = new FileStream(installerPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    await response.Content.CopyToAsync(fs);
                 }
 
-                if (!File.Exists(installerPath))
+                if (!File.Exists(installerPath) || !VerifyInstallerSignature(installerPath))
                 {
-                    Program.PrintColorMessage("Failed to download Visual Studio installer.", ConsoleColor.Red);
+                    Program.PrintColorMessage("Visual Studio installer signature validation failed.", ConsoleColor.Red);
                     return false;
                 }
             }
@@ -413,7 +426,7 @@ namespace CustomBuildTool
                 args.Add(c);
             }
 
-            if (!minimal)
+            if (!Minimal)
             {
                 foreach (var c in RecommendedComponents)
                 {
@@ -424,10 +437,20 @@ namespace CustomBuildTool
 
             args.Add("--add");
             args.Add("Microsoft.NetCore.Component.Runtime.10.0");
+            args.Add("--add");
+            args.Add("Microsoft.NetCore.Component.SDK");
 
             Program.PrintColorMessage($"Installing Visual Studio components... {string.Join(' ', args)}", ConsoleColor.Cyan);
 
-            int exitCode = Win32.CreateProcess(installerPath, args, out _, false, false);
+            int exitCode;
+            try
+            {
+                exitCode = Win32.CreateProcess(installerPath, args, out _, false, false);
+            }
+            finally
+            {
+                try { File.Delete(installerPath); } catch { }
+            }
 
             if (exitCode == 0 || exitCode == 3010)
             {
@@ -450,10 +473,35 @@ namespace CustomBuildTool
             }
         }
 
+        private static bool VerifyInstallerSignature(string FileName)
+        {
+            try
+            {
+                using var certificate = X509CertificateLoader.LoadCertificateFromFile(FileName);
+                using var chain = new X509Chain();
+                chain.ChainPolicy.RevocationMode = X509RevocationMode.Online;
+                chain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
+
+                if (!chain.Build(certificate))
+                    return false;
+
+                if (!string.Equals(certificate.GetNameInfo(X509NameType.SimpleName, false), "Microsoft Corporation", StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                return certificate.Extensions.OfType<X509EnhancedKeyUsageExtension>()
+                    .SelectMany(extension => extension.EnhancedKeyUsages.Cast<Oid>())
+                    .Any(oid => oid.Value == "1.3.6.1.5.5.7.3.3");
+            }
+            catch (Exception ex)
+            {
+                Program.PrintColorMessage($"Failed to validate installer signature: {ex.Message}", ConsoleColor.Red);
+                return false;
+            }
+        }
+
         /// <summary>
         /// Gets the latest Windows SDK BuildTools package version from NuGet.
         /// </summary>
-        /// <param name="cancellationToken">Cancellation token.</param>
         /// <returns>
         /// Latest stable version if available, otherwise latest version (including prerelease), or <c>string.Empty</c> on failure.
         /// </returns>
@@ -549,7 +597,7 @@ namespace CustomBuildTool
         /// EWDK exposes the launched arch via the Platform env var; honor it directly to avoid a
         /// directory enumeration on every cold start.
         /// </summary>
-        private static bool ProbeArm64BuildTools(string installPath)
+        private static bool ProbeArm64BuildTools(string InstallPath)
         {
             if (BuildVisualStudio.IsEnterpriseWdk())
             {
@@ -561,10 +609,10 @@ namespace CustomBuildTool
                 return false;
             }
 
-            if (string.IsNullOrEmpty(installPath))
+            if (string.IsNullOrWhiteSpace(InstallPath))
                 return false;
 
-            string msvcRoot = System.IO.Path.Combine(installPath, @"VC\Tools\MSVC");
+            string msvcRoot = System.IO.Path.Join([InstallPath, @"VC\Tools\MSVC"]);
             if (!Directory.Exists(msvcRoot))
                 return false;
 
@@ -582,6 +630,7 @@ namespace CustomBuildTool
             }
             catch
             {
+                // ignored
             }
 
             return false;
@@ -774,13 +823,13 @@ namespace CustomBuildTool
                     // Walk up from VSINSTALLDIR until version.txt is found.
                     string dir = this.Path;
 
-                    while (!string.IsNullOrEmpty(dir))
+                    while (!string.IsNullOrWhiteSpace(dir))
                     {
-                        string versionFilePath = System.IO.Path.Combine(dir, "version.txt");
+                        string versionFilePath = System.IO.Path.Join([dir, "version.txt"]);
 
                         if (File.Exists(versionFilePath))
                         {
-                            string versionText = File.ReadAllText(versionFilePath).Trim();
+                            string versionText = Utils.ReadFirstLine(versionFilePath);
 
                             if (!string.IsNullOrWhiteSpace(versionText))
                             {
@@ -793,13 +842,13 @@ namespace CustomBuildTool
                         }
 
                         string parent = System.IO.Path.GetDirectoryName(dir);
-                        if (string.IsNullOrEmpty(parent) || parent.Equals(dir, StringComparison.OrdinalIgnoreCase))
+                        if (string.IsNullOrWhiteSpace(parent) || parent.Equals(dir, StringComparison.OrdinalIgnoreCase))
                             break;
                         dir = parent;
                     }
                 }
 
-                string devenvPath = System.IO.Path.Combine(this.Path, "Common7\\IDE\\devenv.exe");
+                string devenvPath = System.IO.Path.Join([this.Path, "Common7\\IDE\\devenv.exe"]);
 
                 if (File.Exists(devenvPath))
                 {
@@ -807,7 +856,7 @@ namespace CustomBuildTool
                     return versionInfo.ProductVersion ?? string.Empty;
                 }
 
-                string msbuildPath = System.IO.Path.Combine(this.Path, "MSBuild\\Current\\Bin\\amd64\\MSBuild.exe");
+                string msbuildPath = System.IO.Path.Join([this.Path, "MSBuild\\Current\\Bin\\amd64\\MSBuild.exe"]);
 
                 if (File.Exists(msbuildPath))
                 {
@@ -884,16 +933,16 @@ namespace CustomBuildTool
         /// <summary>
         /// Compares this instance to another object by name.
         /// </summary>
-        /// <param name="obj">The object to compare to.</param>
+        /// <param name="Obj">The object to compare to.</param>
         /// <returns>
         /// A value indicating the relative order of the instances.
         /// </returns>
-        public int CompareTo(object obj)
+        public int CompareTo(object Obj)
         {
-            if (obj == null)
+            if (Obj == null)
                 return 1;
 
-            if (obj is VisualStudioInstance instance)
+            if (Obj is VisualStudioInstance instance)
                 return string.Compare(this.Name, instance.Name, StringComparison.OrdinalIgnoreCase);
             else
                 return 1;
@@ -902,16 +951,35 @@ namespace CustomBuildTool
         /// <summary>
         /// Compares this instance to another <see cref="VisualStudioInstance"/> by name.
         /// </summary>
-        /// <param name="obj">The instance to compare to.</param>
+        /// <param name="Obj">The instance to compare to.</param>
         /// <returns>
         /// A value indicating the relative order of the instances.
         /// </returns>
-        public int CompareTo(VisualStudioInstance obj)
+        public int CompareTo(VisualStudioInstance Obj)
         {
-            if (obj == null)
+            if (Obj == null)
                 return 1;
 
-            return string.Compare(this.Name, obj.Name, StringComparison.OrdinalIgnoreCase);
+            return string.Compare(this.Name, Obj.Name, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Determines whether this instance has the same name as another object.
+        /// </summary>
+        /// <param name="Obj">The object to compare to.</param>
+        /// <returns>true if the instances have the same name; otherwise, false.</returns>
+        public override bool Equals(object Obj)
+        {
+            return Obj is VisualStudioInstance instance && string.Equals(this.Name, instance.Name, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Returns a hash code based on the instance name.
+        /// </summary>
+        /// <returns>The hash code.</returns>
+        public override int GetHashCode()
+        {
+            return this.Name == null ? 0 : StringComparer.OrdinalIgnoreCase.GetHashCode(this.Name);
         }
     }
 
@@ -937,17 +1005,17 @@ namespace CustomBuildTool
         /// <param name="SetupInstancePtr">Pointer to the native package reference.</param>
         public VisualStudioPackage(ISetupPackageReferenceVTable* FromInstance, IntPtr SetupInstancePtr)
         {
-            IntPtr IdPtr;
-            IntPtr VersionPtr;
+            IntPtr idPtr;
+            IntPtr versionPtr;
 
-            if (FromInstance->GetId(SetupInstancePtr, &IdPtr).Succeeded && IdPtr != IntPtr.Zero)
+            if (FromInstance->GetId(SetupInstancePtr, &idPtr).Succeeded && idPtr != IntPtr.Zero)
             {
-                this.Id = BuildVisualStudio.BStrToStringAndFree(IdPtr);
+                this.Id = BuildVisualStudio.BStrToStringAndFree(idPtr);
             }
 
-            if (FromInstance->GetVersion(SetupInstancePtr, &VersionPtr).Succeeded && VersionPtr != IntPtr.Zero)
+            if (FromInstance->GetVersion(SetupInstancePtr, &versionPtr).Succeeded && versionPtr != IntPtr.Zero)
             {
-                this.Version = BuildVisualStudio.BStrToStringAndFree(VersionPtr);
+                this.Version = BuildVisualStudio.BStrToStringAndFree(versionPtr);
             }
         }
 
@@ -963,16 +1031,16 @@ namespace CustomBuildTool
         /// <summary>
         /// Compares this package to another object by ID.
         /// </summary>
-        /// <param name="obj">The object to compare to.</param>
+        /// <param name="Obj">The object to compare to.</param>
         /// <returns>
         /// A value indicating the relative order of the packages.
         /// </returns>
-        public int CompareTo(object obj)
+        public int CompareTo(object Obj)
         {
-            if (obj == null)
+            if (Obj == null)
                 return 1;
 
-            if (obj is VisualStudioPackage package)
+            if (Obj is VisualStudioPackage package)
                 return string.Compare(this.Id, package.Id, StringComparison.OrdinalIgnoreCase);
             else
                 return 1;
@@ -992,6 +1060,25 @@ namespace CustomBuildTool
 
             return string.Compare(this.Id, obj.Id, StringComparison.OrdinalIgnoreCase);
         }
+
+        /// <summary>
+        /// Determines whether this package has the same ID as another object.
+        /// </summary>
+        /// <param name="Obj">The object to compare to.</param>
+        /// <returns>true if the packages have the same ID; otherwise, false.</returns>
+        public override bool Equals(object Obj)
+        {
+            return Obj is VisualStudioPackage package && string.Equals(this.Id, package.Id, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Returns a hash code based on the package ID.
+        /// </summary>
+        /// <returns>The hash code.</returns>
+        public override int GetHashCode()
+        {
+            return this.Id == null ? 0 : StringComparer.OrdinalIgnoreCase.GetHashCode(this.Id);
+        }
     }
 
     [Flags]
@@ -1008,7 +1095,7 @@ namespace CustomBuildTool
     [StructLayout(LayoutKind.Sequential)]
     internal readonly unsafe struct ISetupHelperVTable
     {
-        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid, IntPtr*, HRESULT> QueryInterface;
+        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, HRESULT> QueryInterface;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> AddRef;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> Release;
         // ISetupHelper
@@ -1019,7 +1106,7 @@ namespace CustomBuildTool
     [StructLayout(LayoutKind.Sequential)]
     internal readonly unsafe struct ISetupConfigurationVTable
     {
-        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid, IntPtr*, HRESULT> QueryInterface;
+        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, HRESULT> QueryInterface;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> AddRef;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> Release;
         // STDMETHOD(EnumInstances)(_Out_ IEnumSetupInstances **ppEnumInstances) = 0;
@@ -1033,7 +1120,7 @@ namespace CustomBuildTool
     [StructLayout(LayoutKind.Sequential)]
     internal readonly unsafe struct ISetupConfiguration2VTable
     {
-        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid, IntPtr*, HRESULT> QueryInterface;
+        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, HRESULT> QueryInterface;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> AddRef;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> Release;
         // STDMETHOD(EnumAllInstances)(_Out_ IEnumSetupInstances **ppEnumInstances) = 0;
@@ -1043,7 +1130,7 @@ namespace CustomBuildTool
     [StructLayout(LayoutKind.Sequential)]
     internal readonly unsafe struct IEnumSetupInstancesVTable
     {
-        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid, IntPtr*, HRESULT> QueryInterface;
+        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, HRESULT> QueryInterface;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> AddRef;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> Release;
         // STDMETHOD(Next)(_In_ ULONG celt, _Out_writes_to_(celt, *pceltFetched) ISetupInstance** rgelt, _Out_opt_ _Deref_out_range_(0, celt) ULONG* pceltFetched) = 0;
@@ -1059,7 +1146,7 @@ namespace CustomBuildTool
     [StructLayout(LayoutKind.Sequential)]
     internal readonly unsafe struct ISetupInstanceVTable
     {
-        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid, IntPtr*, HRESULT> QueryInterface;
+        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, HRESULT> QueryInterface;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> AddRef;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> Release;
         // ISetupInstance
@@ -1084,7 +1171,7 @@ namespace CustomBuildTool
     [StructLayout(LayoutKind.Sequential)]
     internal readonly unsafe struct ISetupInstance2VTable
     {
-        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid, IntPtr*, HRESULT> QueryInterface;
+        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, HRESULT> QueryInterface;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> AddRef;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> Release;
         // ISetupInstance
@@ -1128,7 +1215,7 @@ namespace CustomBuildTool
     [StructLayout(LayoutKind.Sequential)]
     internal readonly unsafe struct ISetupPackageReferenceVTable
     {
-        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid, IntPtr*, HRESULT> QueryInterface;
+        public readonly delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, HRESULT> QueryInterface;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> AddRef;
         public readonly delegate* unmanaged[Stdcall]<IntPtr, uint> Release;
         // ISetupPackageReference

@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2009-2016
- *     dmex    2017-2024
+ *     dmex    2017-2026
  *
  */
 
@@ -290,6 +290,216 @@ NTSTATUS PhCreateNamedPipe(
 }
 
 /**
+ * Opens one of the named-pipe filesystem protected-prefix directories.
+ *
+ * The NPFS pre-creates squat-proof directories under the named-pipe device. Only the matching
+ * account or group may create pipes inside its directory, while everyone may open existing pipes.
+ * Creating a server pipe with a relative name under the returned handle prevents a lower-privileged
+ * process from squatting the pipe name before the real server starts.
+ *
+ * \param[out] DirectoryHandle Receives a handle to the protected-prefix directory. Pass this as the
+ *        RootDirectory when creating a pipe with a relative name (see PhCreateNamedPipe).
+ * \param[in] PrefixType The protected prefix to open (Administrators, LocalService or NetworkService).
+ * \param[in] DesiredAccess Requested access mask for the directory handle.
+ * \return NTSTATUS Successful or error status.
+ */
+NTSTATUS PhOpenNamedPipeProtectedPrefix(
+    _Out_ PHANDLE DirectoryHandle,
+    _In_ PH_NAMED_PIPE_PREFIX_TYPE PrefixType,
+    _In_ ACCESS_MASK DesiredAccess
+    )
+{
+    static CONST PH_STRINGREF deviceName = PH_STRINGREF_INIT(DEVICE_NAMED_PIPE L"ProtectedPrefix\\");
+    static CONST PH_STRINGREF administratorsName = PH_STRINGREF_INIT(L"Administrators");
+    static CONST PH_STRINGREF localServiceName = PH_STRINGREF_INIT(L"LocalService");
+    static CONST PH_STRINGREF networkServiceName = PH_STRINGREF_INIT(L"NetworkService");
+    NTSTATUS status;
+    PCPH_STRINGREF prefixName;
+    HANDLE directoryHandle;
+    PPH_STRING objectName;
+    UNICODE_STRING objectNameUs;
+    OBJECT_ATTRIBUTES objectAttributes;
+    IO_STATUS_BLOCK isb;
+
+    switch (PrefixType)
+    {
+    case PhNamedPipePrefixAdministrators:
+        prefixName = &administratorsName;
+        break;
+    case PhNamedPipePrefixLocalService:
+        prefixName = &localServiceName;
+        break;
+    case PhNamedPipePrefixNetworkService:
+        prefixName = &networkServiceName;
+        break;
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    objectName = PhConcatStringRef2(&deviceName, prefixName);
+
+    if (!PhStringRefToUnicodeString(&objectName->sr, &objectNameUs))
+    {
+        PhDereferenceObject(objectName);
+        return STATUS_NAME_TOO_LONG;
+    }
+
+    InitializeObjectAttributes(
+        &objectAttributes,
+        &objectNameUs,
+        OBJ_CASE_INSENSITIVE,
+        NULL,
+        NULL
+        );
+
+    status = NtOpenFile(
+        &directoryHandle,
+        DesiredAccess | SYNCHRONIZE,
+        &objectAttributes,
+        &isb,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_SYNCHRONOUS_IO_NONALERT
+        );
+
+    if (NT_SUCCESS(status))
+    {
+        *DirectoryHandle = directoryHandle;
+    }
+
+    PhDereferenceObject(objectName);
+    return status;
+}
+
+/**
+ * Creates a named pipe with caller-supplied placement and security.
+ *
+ * \param[out] PipeHandle Receives the pipe read/write handle.
+ * \param[in] PipeName The pipe name. When \a RootDirectory is NULL the name is relative to the named
+ *        pipe device (\Device\NamedPipe\); otherwise it is relative to \a RootDirectory, an
+ *        open named-pipe directory handle.
+ * \param[in] RootDirectory Optional directory handle the name is relative to.
+ * \param[in] SecurityDescriptor Optional security descriptor for the pipe. When NULL the default
+ *        named pipe ACL is used, which grants read access to Everyone; callers creating a
+ *        privileged control channel must supply their own descriptor.
+ * \param[in] CreateDisposition FILE_CREATE to fail if the pipe already exists (squat detection),
+ *        or FILE_OPEN_IF to create an additional instance of an existing pipe.
+ * \param[in] PipeType FILE_PIPE_BYTE_STREAM_TYPE or FILE_PIPE_MESSAGE_TYPE. Remote clients are
+ *        always rejected. The read mode follows the pipe type.
+ * \param[in] MaximumInstances The maximum number of instances, or FILE_PIPE_UNLIMITED_INSTANCES.
+ * \return NTSTATUS Successful or error status.
+ *
+ * \remarks The pipe is full duplex and opened for synchronous I/O.
+ */
+NTSTATUS PhCreateNamedPipeEx(
+    _Out_ PHANDLE PipeHandle,
+    _In_ PCPH_STRINGREF PipeName,
+    _In_opt_ HANDLE RootDirectory,
+    _In_opt_ PSECURITY_DESCRIPTOR SecurityDescriptor,
+    _In_ ULONG CreateDisposition,
+    _In_ ULONG PipeType,
+    _In_ ULONG MaximumInstances
+    )
+{
+    static CONST PH_STRINGREF deviceName = PH_STRINGREF_INIT(DEVICE_NAMED_PIPE);
+    NTSTATUS status;
+    PACL pipeAcl = NULL;
+    HANDLE pipeHandle;
+    PPH_STRING pipeName;
+    UNICODE_STRING pipeNameUs;
+    OBJECT_ATTRIBUTES objectAttributes;
+    IO_STATUS_BLOCK isb;
+    LARGE_INTEGER timeout;
+    SECURITY_DESCRIPTOR securityDescriptor;
+    ULONG readMode;
+    SECURITY_QUALITY_OF_SERVICE pipeSecurityQos =
+    {
+        sizeof(SECURITY_QUALITY_OF_SERVICE),
+        SecurityAnonymous,
+        SECURITY_STATIC_TRACKING,
+        FALSE
+    };
+
+    if (RootDirectory)
+        pipeName = PhCreateString2(PipeName);
+    else
+        pipeName = PhConcatStringRef2(&deviceName, PipeName);
+
+    if (!PhStringRefToUnicodeString(&pipeName->sr, &pipeNameUs))
+    {
+        PhDereferenceObject(pipeName);
+        return STATUS_NAME_TOO_LONG;
+    }
+
+    InitializeObjectAttributesEx(
+        &objectAttributes,
+        &pipeNameUs,
+        OBJ_CASE_INSENSITIVE,
+        RootDirectory,
+        SecurityDescriptor,
+        &pipeSecurityQos
+        );
+
+    if (!SecurityDescriptor)
+    {
+        status = PhDefaultNpAcl(&pipeAcl);
+
+        if (NT_SUCCESS(status))
+        {
+            status = PhCreateSecurityDescriptor(&securityDescriptor, SECURITY_DESCRIPTOR_REVISION);
+
+            if (NT_SUCCESS(status))
+            {
+                status = PhSetDaclSecurityDescriptor(&securityDescriptor, TRUE, pipeAcl, FALSE);
+
+                if (NT_SUCCESS(status))
+                {
+                    objectAttributes.SecurityDescriptor = &securityDescriptor;
+                }
+            }
+        }
+
+        if (!NT_SUCCESS(status))
+            goto CleanupExit;
+    }
+
+    if (PipeType & FILE_PIPE_MESSAGE_TYPE)
+        readMode = FILE_PIPE_MESSAGE_MODE;
+    else
+        readMode = FILE_PIPE_BYTE_STREAM_MODE;
+
+    status = NtCreateNamedPipeFile(
+        &pipeHandle,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | SYNCHRONIZE,
+        &objectAttributes,
+        &isb,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        CreateDisposition,
+        FILE_PIPE_FULL_DUPLEX | FILE_SYNCHRONOUS_IO_NONALERT,
+        PipeType | FILE_PIPE_REJECT_REMOTE_CLIENTS,
+        readMode,
+        FILE_PIPE_QUEUE_OPERATION,
+        MaximumInstances,
+        PAGE_SIZE * 16,
+        PAGE_SIZE * 16,
+        PhTimeoutFromMilliseconds(&timeout, 1000)
+        );
+
+    if (NT_SUCCESS(status))
+    {
+        *PipeHandle = pipeHandle;
+    }
+
+CleanupExit:
+    if (pipeAcl)
+    {
+        PhFree(pipeAcl);
+    }
+
+    PhDereferenceObject(pipeName);
+    return status;
+}
+
+/**
  * Connects to a named pipe.
  *
  * \param[out] PipeHandle The pipe read/write handle.
@@ -558,7 +768,8 @@ NTSTATUS PhCallNamedPipe(
             InputBuffer,
             InputBufferLength,
             OutputBuffer,
-            OutputBufferLength
+            OutputBufferLength,
+            NULL
             );
     }
 
@@ -584,17 +795,19 @@ NTSTATUS PhCallNamedPipe(
  * \param[in] InputBufferLength The length of the input buffer.
  * \param[out] OutputBuffer The output buffer.
  * \param[in] OutputBufferLength The length of the output buffer.
+ * \param[out] NumberOfBytesRead The number of bytes read from the pipe.
  */
 NTSTATUS PhTransceiveNamedPipe(
     _In_ HANDLE PipeHandle,
     _In_reads_bytes_(InputBufferLength) PVOID InputBuffer,
     _In_ ULONG InputBufferLength,
     _Out_writes_bytes_(OutputBufferLength) PVOID OutputBuffer,
-    _In_ ULONG OutputBufferLength
+    _In_ ULONG OutputBufferLength,
+    _Out_opt_ PULONG NumberOfBytesRead
     )
 {
     NTSTATUS status;
-    IO_STATUS_BLOCK isb;
+    IO_STATUS_BLOCK isb = { 0 };
 
     status = NtFsControlFile(
         PipeHandle,
@@ -617,6 +830,9 @@ NTSTATUS PhTransceiveNamedPipe(
             status = isb.Status;
     }
 
+    if (NumberOfBytesRead)
+        *NumberOfBytesRead = (ULONG)isb.Information;
+
     return status;
 }
 
@@ -637,6 +853,7 @@ NTSTATUS PhWaitForNamedPipe(
     UNICODE_STRING objectName;
     HANDLE fileSystemHandle;
     OBJECT_ATTRIBUTES objectAttributes;
+    ULONG_PTR waitForBufferStack[64];
     PFILE_PIPE_WAIT_FOR_BUFFER waitForBuffer;
     ULONG waitForBufferLength;
 
@@ -663,7 +880,11 @@ NTSTATUS PhWaitForNamedPipe(
 
     PhInitializeStringRefLongHint(&pipeName, PipeName);
     waitForBufferLength = FIELD_OFFSET(FILE_PIPE_WAIT_FOR_BUFFER, Name) + (ULONG)pipeName.Length;
-    waitForBuffer = PhAllocate(waitForBufferLength);
+
+    if (waitForBufferLength <= sizeof(waitForBufferStack))
+        waitForBuffer = (PFILE_PIPE_WAIT_FOR_BUFFER)waitForBufferStack;
+    else
+        waitForBuffer = PhAllocate(waitForBufferLength);
 
     if (Timeout)
     {
@@ -693,7 +914,9 @@ NTSTATUS PhWaitForNamedPipe(
         0
         );
 
-    PhFree(waitForBuffer);
+    if (waitForBuffer != (PFILE_PIPE_WAIT_FOR_BUFFER)waitForBufferStack)
+        PhFree(waitForBuffer);
+
     NtClose(fileSystemHandle);
 
     return status;

@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2015-2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -23,7 +23,7 @@
 #define MIP_MSG_LAST (WM_APP + 151)
 
 #define MIP_UNPIN_CHILD_CONTROL_DELAY 1000
-#define MIP_UNPIN_HOVER_DELAY 250
+#define MIP_UNPIN_HOVER_DELAY 2000
 
 #define MIP_REFRESH_AUTOMATICALLY_PINNED 0x1
 #define MIP_REFRESH_AUTOMATICALLY_UNPINNED 0x2
@@ -140,6 +140,7 @@ typedef enum _PH_MIP_ADJUST_PIN_RESULT
     HideAdjustPinResult
 } PH_MIP_ADJUST_PIN_RESULT;
 
+_Function_class_(PH_MESSAGE_LOOP_FILTER)
 BOOLEAN NTAPI PhMipMessageLoopFilter(
     _In_ PMSG Message,
     _In_ PVOID Context
@@ -158,6 +159,7 @@ PH_MIP_ADJUST_PIN_RESULT PhMipAdjustPin(
 
 VOID PhMipCalculateWindowRectangle(
     _In_ PPOINT SourcePoint,
+    _In_ ULONG Flags,
     _Out_ PPH_RECTANGLE WindowRectangle
     );
 
@@ -193,6 +195,7 @@ VOID PhMipChangeSection(
     _In_ PPH_MINIINFO_SECTION NewSection
     );
 
+_Function_class_(PH_MINIINFO_SET_SECTION_TEXT)
 VOID PhMipSetSectionText(
     _In_ struct _PH_MINIINFO_SECTION *Section,
     _In_opt_ PPH_STRING Text
@@ -220,6 +223,10 @@ VOID PhMipRefresh(
 
 VOID PhMipToggleRefreshAutomatically(
     VOID
+    );
+
+BOOLEAN PhMipIsPinned(
+    _In_ PH_MINIINFO_PIN_TYPE PinType
     );
 
 VOID PhMipSetPinned(
@@ -278,6 +285,7 @@ PPH_MINIINFO_LIST_SECTION PhMipCreateInternalListSection(
     _In_ PPH_MINIINFO_LIST_SECTION_CALLBACK Callback
     );
 
+_Function_class_(PH_MINIINFO_SECTION_CALLBACK)
 BOOLEAN PhMipListSectionCallback(
     _In_ PPH_MINIINFO_SECTION Section,
     _In_ PH_MINIINFO_SECTION_MESSAGE Message,
@@ -346,8 +354,19 @@ VOID PhMipHandleListSectionCommand(
     _In_ ULONG Id
     );
 
+// Graph section
+
+_Function_class_(PH_MINIINFO_LIST_SECTION_CALLBACK)
+BOOLEAN PhMipGraphsListSectionCallback(
+    _In_ PPH_MINIINFO_LIST_SECTION ListSection,
+    _In_ PH_MINIINFO_LIST_SECTION_MESSAGE Message,
+    _In_opt_ PVOID Parameter1,
+    _In_opt_ PVOID Parameter2
+    );
+
 // CPU section
 
+_Function_class_(PH_MINIINFO_LIST_SECTION_CALLBACK)
 BOOLEAN PhMipCpuListSectionCallback(
     _In_ PPH_MINIINFO_LIST_SECTION ListSection,
     _In_ PH_MINIINFO_LIST_SECTION_MESSAGE Message,
@@ -367,6 +386,7 @@ int __cdecl PhMipCpuListSectionNodeCompareFunction(
 
 // Commit charge section
 
+_Function_class_(PH_MINIINFO_LIST_SECTION_CALLBACK)
 BOOLEAN PhMipCommitListSectionCallback(
     _In_ PPH_MINIINFO_LIST_SECTION ListSection,
     _In_ PH_MINIINFO_LIST_SECTION_MESSAGE Message,
@@ -386,6 +406,7 @@ int __cdecl PhMipCommitListSectionNodeCompareFunction(
 
 // Physical memory section
 
+_Function_class_(PH_MINIINFO_LIST_SECTION_CALLBACK)
 BOOLEAN PhMipPhysicalListSectionCallback(
     _In_ PPH_MINIINFO_LIST_SECTION ListSection,
     _In_ PH_MINIINFO_LIST_SECTION_MESSAGE Message,
@@ -405,6 +426,7 @@ int __cdecl PhMipPhysicalListSectionNodeCompareFunction(
 
 // I/O section
 
+_Function_class_(PH_MINIINFO_LIST_SECTION_CALLBACK)
 BOOLEAN PhMipIoListSectionCallback(
     _In_ PPH_MINIINFO_LIST_SECTION ListSection,
     _In_ PH_MINIINFO_LIST_SECTION_MESSAGE Message,

@@ -47,7 +47,7 @@ LRESULT CALLBACK SetupTaskDialogSubclassProc(
     {
     case WM_DESTROY:
         {
-            SetWindowLongPtr(hwndDlg, GWLP_WNDPROC, (LONG_PTR)oldWndProc);
+            PhSetWindowContext(hwndDlg, UCHAR_MAX, oldWndProc);
             PhRemoveWindowContext(hwndDlg, UCHAR_MAX);
         }
         break;
@@ -89,11 +89,7 @@ LRESULT CALLBACK SetupTaskDialogSubclassProc(
         break;
     case SETUP_SHOWUPDATEFINAL:
         {
-            //ShowUpdateCompletedPageDialog(context);
-
-            SetupExecuteApplication(context);
-
-            PostMessage(context->DialogHandle, TDM_CLICK_BUTTON, IDOK, 0);
+            ShowUpdateCompletedPageDialog(context);
         }
         break;
     case SETUP_SHOWUPDATEERROR:
@@ -269,7 +265,7 @@ VOID SetupShowDialog(
 
     TaskDialogIndirect(&config, NULL, NULL, &value);
 
-    if (value)
+    if (value && Context->SetupCompleted && Context->SetupMode == SetupCommandInstall)
     {
         SetupExecuteApplication(Context);
     }
@@ -377,7 +373,9 @@ BOOLEAN PhParseKsiSettingsBlob( // copied from ksisup.c (dmex)
     PVOID object;
 
     stringLength = (ULONG)KsiSettingsBlob->Length / sizeof(WCHAR) / 2;
-    string = PhAllocateZero(stringLength + sizeof(UNICODE_NULL));
+    string = PhAllocateZeroSafe(stringLength + sizeof(UNICODE_NULL));
+    if (!string)
+        return FALSE;
 
     if (PhHexStringToBufferEx(&KsiSettingsBlob->sr, stringLength, string))
     {
@@ -567,7 +565,7 @@ VOID SetupInitializeMutant(
         stringFormat.Buffer = formatBuffer;
         stringFormat.Length = returnLength - sizeof(UNICODE_NULL);
 
-        PhCreateMutant(&mutantHandle, MUTANT_QUERY_STATE, PhGetNamespaceHandle(), &stringFormat, TRUE);
+        PhCreateMutant(&mutantHandle, MUTANT_QUERY_STATE, PhGetNamespaceHandle2(), &stringFormat, TRUE);
     }
 }
 
@@ -596,8 +594,14 @@ INT WINAPI wWinMain(
 
     SetupInitializeMutant();
     PhGuiSupportInitialization();
+    PhConsoleSetForeground(NtCurrentProcess(), TRUE);
 
-    context = PhAllocateZero(sizeof(PH_SETUP_CONTEXT));
+    context = PhAllocateZeroSafe(sizeof(PH_SETUP_CONTEXT));
+    if (!context) return EXIT_FAILURE;
+
+    context->SetupCreateStartMenuShortcuts = TRUE;
+    context->SetupCreateDesktopShortcut = TRUE;
+    context->SetupStartMenuFolderName = PhReferenceEmptyString();
 
     if (PhIsNullOrEmptyString(context->SetupInstallPath))
     {
@@ -605,14 +609,48 @@ INT WINAPI wWinMain(
     }
 
     SetupParseCommandLine(context);
+    SetupInitializeShortcutOptions(context);
+    
+    if (!context->Silent && context->SetupMode == SetupCommandUpdate && !PhGetOwnTokenAttributes().Elevated)
+    {
+        NTSTATUS status = STATUS_FAIL_CHECK;
+        PPH_STRING applicationFileName;
+        PH_STRINGREF applicationCommandLineStringRef;
 
-    if (context->Silent)
+        if (NT_SUCCESS(PhGetProcessCommandLineStringRef(&applicationCommandLineStringRef)))
+        {
+            if (applicationFileName = PhGetApplicationFileNameWin32())
+            {
+                PPH_STRING applicationCommandLine = PhCreateString2(&applicationCommandLineStringRef);
+
+                status = PhShellExecuteEx(
+                    NULL,
+                    PhGetString(applicationFileName),
+                    PhGetString(applicationCommandLine),
+                    NULL,
+                    SW_SHOW,
+                    PH_SHELL_EXECUTE_ADMIN,
+                    0,
+                    &context->SubProcessHandle
+                    );
+
+                PhDereferenceObject(applicationCommandLine);
+                PhDereferenceObject(applicationFileName);
+            }
+        }
+
+        if (!NT_SUCCESS(status))
+        {
+            context->LastStatus = status;
+        }
+    }
+    else if (context->Silent)
     {
         SetupSilent(context);
     }
     else
     {
-        SetupShowDialog(context);
+        SetupShowWizard(context);
     }
 
     if (context->SubProcessHandle)

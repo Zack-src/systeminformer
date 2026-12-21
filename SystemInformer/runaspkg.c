@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2013
- *     dmex    2018-2023
+ *     dmex    2018-2026
  *
  */
 
@@ -178,7 +178,7 @@ PPH_RUNASPACKAGE_TREE_ROOT_NODE PhRunAsPackageAddNode(
 
         if (bitmap = PhLoadImageFromFile(Package->SmallLogoPath->Buffer, width, height))
         {
-            iconHandle = PhGdiplusConvertBitmapToIcon(bitmap, width, height, RGB(0, 0, 0));
+            iconHandle = PhConvertBitmapToIcon(bitmap, width, height, RGB(0, 0, 0));
             DeleteBitmap(bitmap);
         }
 
@@ -553,20 +553,18 @@ BOOLEAN PhRunAsPackageTreeFilterCallback(
 {
     PPH_RUNASPACKAGE_TREE_ROOT_NODE node = (PPH_RUNASPACKAGE_TREE_ROOT_NODE)Node;
     PPH_RUNAS_PACKAGE_CONTEXT context = Context;
+    BOOLEAN matched;
 
     if (!context->SearchMatchHandle)
         return TRUE;
 
-    if (node->AppUserModelId && PhSearchControlMatch(context->SearchMatchHandle, &node->AppUserModelId->sr))
-        return TRUE;
-    if (node->DisplayName && PhSearchControlMatch(context->SearchMatchHandle, &node->DisplayName->sr))
-        return TRUE;
-    if (node->PackageInstallPath && PhSearchControlMatch(context->SearchMatchHandle, &node->PackageInstallPath->sr))
-        return TRUE;
-    if (node->PackageFullName && PhSearchControlMatch(context->SearchMatchHandle, &node->PackageFullName->sr))
-        return TRUE;
+    matched =
+        (node->AppUserModelId && PhSearchControlMatch(context->SearchMatchHandle, &node->AppUserModelId->sr)) ||
+        (node->DisplayName && PhSearchControlMatch(context->SearchMatchHandle, &node->DisplayName->sr)) ||
+        (node->PackageInstallPath && PhSearchControlMatch(context->SearchMatchHandle, &node->PackageInstallPath->sr)) ||
+        (node->PackageFullName && PhSearchControlMatch(context->SearchMatchHandle, &node->PackageFullName->sr));
 
-    return FALSE;
+    return PhSearchControlMatchResult(context->SearchMatchHandle, matched);
 }
 
 /**
@@ -822,10 +820,12 @@ INT_PTR CALLBACK PhRunAsPackageWndProc(
             PhRunAsPackageSetImagelist(context);
             PhRunAsPackageInitializeTree(context);
 
-            PhCreateSearchControl(
+            PhCreateSearchControl2(
                 WindowHandle,
                 context->SearchBoxHandle,
                 L"Search Packages",
+                SETTING_SEARCH_PACKAGES_REGEX,
+                SETTING_SEARCH_PACKAGES_CASE_SENSITIVE,
                 PhpRunAsPackageSearchControlCallback,
                 context
                 );
@@ -836,7 +836,11 @@ INT_PTR CALLBACK PhRunAsPackageWndProc(
 
             EnableWindow(GetDlgItem(WindowHandle, IDC_REFRESH), FALSE);
             PhReferenceObject(context);
-            PhCreateThread2(PhEnumPackageThreadCallback, context);
+            if (!NT_SUCCESS(PhCreateThread2(PhEnumPackageThreadCallback, context)))
+            {
+                PhDereferenceObject(context);
+                EnableWindow(GetDlgItem(WindowHandle, IDC_REFRESH), TRUE);
+            }
         }
         break;
     case WM_DESTROY:
@@ -856,9 +860,18 @@ INT_PTR CALLBACK PhRunAsPackageWndProc(
         break;
     case WM_SIZE:
         {
+            // Suspend redraw across the resize so the stale-row-height scrollbar update from
+            // PhLayoutManagerLayout (which sends the TreeNew a synchronous WM_SIZE before the
+            // fill row height is recomputed) is coalesced with the corrected update below.
+            // Without this the vertical scrollbar visibly flashes on/off during each resize tick.
+
+            TreeNew_SetRedraw(context->TreeNewHandle, FALSE);
+
             PhLayoutManagerLayout(&context->LayoutManager);
 
             TreeNew_AutoSizeColumn(context->TreeNewHandle, PH_RUNASPACKAGE_TREE_COLUMN_ITEM_NAME, TN_AUTOSIZE_REMAINING_SPACE);
+
+            TreeNew_SetRedraw(context->TreeNewHandle, TRUE);
         }
         break;
     case WM_DPICHANGED:
@@ -869,9 +882,9 @@ INT_PTR CALLBACK PhRunAsPackageWndProc(
             context->WindowDpi = LOWORD(wParam);
 
             if (normalFontHandle = PhCreateCommonFont(-10, FW_NORMAL, NULL, context->WindowDpi))
-                PhReplaceWindowFont(&context->NormalFontHandle, NULL, normalFontHandle, FALSE);
+                PhSwapReferenceFont(&context->NormalFontHandle, NULL, normalFontHandle, FALSE);
             if (titleFontHandle = PhCreateCommonFont(-14, FW_BOLD, NULL, context->WindowDpi))
-                PhReplaceWindowFont(&context->TitleFontHandle, NULL, titleFontHandle, FALSE);
+                PhSwapReferenceFont(&context->TitleFontHandle, NULL, titleFontHandle, FALSE);
 
             TreeNew_SetRowHeight(context->TreeNewHandle, PhScaleToDisplay(48, context->WindowDpi));
             TreeNew_NodesStructured(context->TreeNewHandle);
@@ -956,7 +969,10 @@ INT_PTR CALLBACK PhRunAsPackageWndProc(
                             PH_STRINGREF arguments;
 
                             if (PhIsNullOrEmptyString(windowText))
+                            {
+                                PhDereferenceObject(windowText);
                                 break;
+                            }
 
                             if (!(commandString = PhExpandEnvironmentStrings(&windowText->sr)))
                                 commandString = PhCreateString2(&windowText->sr);
@@ -991,13 +1007,14 @@ INT_PTR CALLBACK PhRunAsPackageWndProc(
                             }
                             else
                             {
-                                PhShowStatus(WindowHandle, L"Unable to execute the command.", 0, status);
+                                PhShowStatus(WindowHandle, L"Unable to execute the command.", PhNtStatusFromHResult(status), 0);
                             }
 
                             PhClearReference(&directoryString);
                             PhClearReference(&argumentsString);
                             PhClearReference(&fullFileName);
                             PhClearReference(&commandString);
+                            PhDereferenceObject(windowText);
                         }
                     }
                 }
@@ -1010,7 +1027,11 @@ INT_PTR CALLBACK PhRunAsPackageWndProc(
                     PhRunAsPackageSetImagelist(context);
 
                     PhReferenceObject(context);
-                    PhCreateThread2(PhEnumPackageThreadCallback, context);
+                    if (!NT_SUCCESS(PhCreateThread2(PhEnumPackageThreadCallback, context)))
+                    {
+                        PhDereferenceObject(context);
+                        EnableWindow(GetDlgItem(WindowHandle, IDC_REFRESH), TRUE);
+                    }
                 }
                 break;
             }

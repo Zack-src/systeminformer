@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2016-2023
+ *     dmex    2016-2026
  *
  */
 
@@ -175,6 +175,9 @@ VOID EtFirmwareDeleteEntry(
         if (index != INT_ERROR)
         {
             PhRemoveListViewItem(Context->ListViewHandle, index);
+            PhClearReference(&Entry->Name);
+            PhClearReference(&Entry->GuidString);
+            PhFree(Entry);
         }
     }
     else
@@ -236,7 +239,7 @@ INT_PTR CALLBACK EtFirmwareDlgProc(
             context->WindowHandle = WindowHandle;
             context->ListViewHandle = GetDlgItem(WindowHandle, IDC_FIRMWARE_BOOT_LIST);
             context->ParentWindowHandle = (HWND)lParam;
-            context->WindowFont = PhCreateApplicationFont(PhGetWindowDpi(WindowHandle));
+            context->WindowFont = PhCreateTreeWindowFont(PhGetWindowDpi(WindowHandle));
 
             PhSetApplicationWindowIcon(WindowHandle);
 
@@ -252,7 +255,6 @@ INT_PTR CALLBACK EtFirmwareDlgProc(
 
             //ExtendedListView_SetSortFast(context->ListViewHandle, TRUE);
             ExtendedListView_SetCompareFunction(context->ListViewHandle, 0, EtFirmwareNameCompareFunction);
-            ExtendedListView_SetCompareFunction(context->ListViewHandle, 1, EtFirmwareNameCompareFunction);
             ExtendedListView_SetCompareFunction(context->ListViewHandle, 4, EtFirmwareEntryLengthCompareFunction);
             PhLoadListViewColumnsFromSetting(SETTING_NAME_FIRMWARE_LISTVIEW_COLUMNS, context->ListViewHandle);
 
@@ -295,8 +297,8 @@ INT_PTR CALLBACK EtFirmwareDlgProc(
         {
             HFONT windowFont;
 
-            if (windowFont = PhCreateApplicationFont(PhGetWindowDpi(WindowHandle)))
-                PhReplaceWindowFont(&context->WindowFont, context->ListViewHandle, windowFont, TRUE);
+            if (windowFont = PhCreateTreeWindowFont(LOWORD(wParam)))
+                PhSwapReferenceFont(&context->WindowFont, context->ListViewHandle, windowFont, TRUE);
 
             PhLayoutManagerUpdate(&context->LayoutManager, PhGetWindowDpi(WindowHandle));
             PhLayoutManagerLayout(&context->LayoutManager);
@@ -331,9 +333,10 @@ INT_PTR CALLBACK EtFirmwareDlgProc(
                 {
                     if (hdr->hwndFrom == context->ListViewHandle)
                     {
+                        LPNMITEMACTIVATE itemActivate = (LPNMITEMACTIVATE)lParam;
                         PEFI_ENTRY entry;
 
-                        if (entry = PhGetSelectedListViewItemParam(context->ListViewHandle))
+                        if (itemActivate->iItem != INT_ERROR && PhGetListViewItemParam(context->ListViewHandle, itemActivate->iItem, &entry))
                         {
                             EtShowFirmwareEditDialog(WindowHandle, entry);
                         }
@@ -359,9 +362,7 @@ INT_PTR CALLBACK EtFirmwareDlgProc(
                 if (point.x == -1 && point.y == -1)
                     PhGetListViewContextMenuPoint(context->ListViewHandle, &point);
 
-                PhGetSelectedListViewItemParams(context->ListViewHandle, &listviewItems, &numberOfItems);
-
-                if (numberOfItems != 0)
+                if (PhGetSelectedListViewItemParams(context->ListViewHandle, &listviewItems, &numberOfItems))
                 {
                     menu = PhCreateEMenu();
                     PhInsertEMenuItem(menu, PhCreateEMenuItem(0, 1, L"&Edit", NULL, NULL), ULONG_MAX);
@@ -384,13 +385,20 @@ INT_PTR CALLBACK EtFirmwareDlgProc(
                     {
                         if (!PhHandleCopyListViewEMenuItem(item))
                         {
+                            PEFI_ENTRY focusedEntry = listviewItems[0];
+                            LONG focusedIndex;
+
+                            // Act on the focused (clicked) item rather than the topmost selected item.
+                            if ((focusedIndex = PhFindListViewItemByFlags(context->ListViewHandle, INT_ERROR, LVNI_FOCUSED | LVNI_SELECTED)) != INT_ERROR)
+                                PhGetListViewItemParam(context->ListViewHandle, focusedIndex, &focusedEntry);
+
                             switch (item->Id)
                             {
                             case 1:
-                                EtShowFirmwareEditDialog(WindowHandle, listviewItems[0]);
+                                EtShowFirmwareEditDialog(WindowHandle, focusedEntry);
                                 break;
                             case 2:
-                                EtFirmwareDeleteEntry(context, listviewItems[0]);
+                                EtFirmwareDeleteEntry(context, focusedEntry);
                                 break;
                             case PHAPP_IDC_COPY:
                                 PhCopyListView(context->ListViewHandle);
@@ -400,9 +408,8 @@ INT_PTR CALLBACK EtFirmwareDlgProc(
                     }
 
                     PhDestroyEMenu(menu);
+                    PhFree(listviewItems);
                 }
-
-                PhFree(listviewItems);
             }
         }
         break;
@@ -481,3 +488,5 @@ VOID EtShowFirmwareDialog(
 
     EtFirmwareEnablePrivilege(ParentWindowHandle, FALSE);
 }
+
+

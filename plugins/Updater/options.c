@@ -5,12 +5,16 @@
  *
  * Authors:
  *
- *     dmex    2011-2020
+ *     dmex    2011-2026
  *
  */
 
 #include "updater.h"
+#include <ntstrsafe.h>
 
+/**
+ * \brief Dialog procedure for the updater options dialog.
+ */
 INT_PTR CALLBACK OptionsDlgProc(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
@@ -192,6 +196,9 @@ INT_PTR CALLBACK OptionsDlgProc(
     return FALSE;
 }
 
+/**
+ * \brief Entry for a commit in the history.
+ */
 typedef struct _PH_UPDATER_COMMIT_ENTRY
 {
     PPH_STRING CommitHashString;
@@ -202,6 +209,11 @@ typedef struct _PH_UPDATER_COMMIT_ENTRY
     UINT64 CommitMessageCommentCount;
 } PH_UPDATER_COMMIT_ENTRY, *PPH_UPDATER_COMMIT_ENTRY;
 
+/**
+ * \brief Trims whitespace from a string.
+ * \param String The string to trim.
+ * \return The trimmed string.
+ */
 PPH_STRING TrimString(
     _In_ PPH_STRING String
     )
@@ -210,6 +222,12 @@ PPH_STRING TrimString(
     return PhCreateString3(&String->sr, 0, &whitespace);
 }
 
+/**
+ * \brief Extracts a co-author name from a commit message.
+ * \param CommitMessage The commit message.
+ * \param CommitCoAuthorName A pointer to a string that receives the co-author name.
+ * \return TRUE if a co-author name was found, FALSE otherwise.
+ */
 _Success_(return)
 BOOLEAN PhpUpdaterExtractCoAuthorName(
     _In_ PPH_STRING CommitMessage,
@@ -242,6 +260,10 @@ BOOLEAN PhpUpdaterExtractCoAuthorName(
     return TRUE;
 }
 
+/**
+ * \brief Queries the commit history from GitHub.
+ * \return A list of PH_UPDATER_COMMIT_ENTRY structures.
+ */
 PPH_LIST PhpUpdaterQueryCommitHistory(
     VOID
     )
@@ -388,6 +410,9 @@ CleanupExit:
 
 #define WM_UPDATER_COMMITS (WM_APP + 1)
 
+/**
+ * \brief Context for the commit history dialog.
+ */
 typedef struct _PH_UPDATER_COMMIT_CONTEXT
 {
     HWND WindowHandle;
@@ -401,6 +426,11 @@ typedef struct _PH_UPDATER_COMMIT_CONTEXT
     PH_LAYOUT_MANAGER LayoutManager;
 } PH_UPDATER_COMMIT_CONTEXT, *PPH_UPDATER_COMMIT_CONTEXT;
 
+/**
+ * \brief Converts a GitHub commit date string to a local date string.
+ * \param Time The GitHub date string.
+ * \return A local date string.
+ */
 PPH_STRING PhpUpdaterCommitStringToTime(
     _In_ PPH_STRING Time
     )
@@ -466,6 +496,11 @@ PPH_STRING PhpUpdaterCommitStringToTime(
     return PhFormatDate(&localTime, NULL);
 }
 
+/**
+ * \brief Thread routine for querying commit history.
+ * \param ThreadParameter The window handle.
+ * \return STATUS_SUCCESS.
+ */
 _Function_class_(USER_THREAD_START_ROUTINE)
 NTSTATUS NTAPI PhpUpdaterQueryCommitHistoryThread(
     _In_ PVOID ThreadParameter
@@ -482,11 +517,15 @@ NTSTATUS NTAPI PhpUpdaterQueryCommitHistoryThread(
     return STATUS_SUCCESS;
 }
 
+/**
+ * \brief Frees resources used by list view entries.
+ * \param Context The commit history context.
+ */
 VOID PhpUpdaterFreeListViewEntries(
     _In_ PPH_UPDATER_COMMIT_CONTEXT Context
     )
 {
-    INT index = INT_ERROR;
+    LONG index = INT_ERROR;
 
     while ((index = PhFindListViewItemByFlags(Context->ListViewHandle, index, LVNI_ALL)) != INT_ERROR)
     {
@@ -510,6 +549,9 @@ VOID PhpUpdaterFreeListViewEntries(
     }
 }
 
+/**
+ * \brief Dialog procedure for the commit history (changelog) dialog.
+ */
 INT_PTR CALLBACK TextDlgProc(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
@@ -634,7 +676,7 @@ INT_PTR CALLBACK TextDlgProc(
             PhSetApplicationWindowIconEx(WindowHandle, windowDpi);
 
             if (listViewBoldFont = PhDuplicateFontWithNewWeight(GetWindowFont(context->ListViewHandle), FW_BOLD))
-                PhReplaceWindowFont(&context->ListViewBoldFont, NULL, listViewBoldFont, FALSE);
+                PhSwapReferenceFont(&context->ListViewBoldFont, NULL, listViewBoldFont, FALSE);
         }
         break;
     case WM_COMMAND:
@@ -666,7 +708,7 @@ INT_PTR CALLBACK TextDlgProc(
                     NMLVEMPTYMARKUP* listview = (NMLVEMPTYMARKUP*)lParam;
 
                     listview->dwFlags = EMF_CENTERED;
-                    wcsncpy_s(listview->szMarkup, RTL_NUMBER_OF(listview->szMarkup), L"Querying changelog...", _TRUNCATE);
+                    RtlStringCchCopy(listview->szMarkup, RTL_NUMBER_OF(listview->szMarkup), L"Querying changelog...");
 
                     SetWindowLongPtr(WindowHandle, DWLP_MSGRESULT, TRUE);
                     return TRUE;
@@ -713,7 +755,7 @@ INT_PTR CALLBACK TextDlgProc(
                                 PPH_STRING commitHash;
                                 PPH_STRING shortCommitHash;
 
-                                if (commitHash = PhGetListViewItemText(context->ListViewHandle, (INT)customDraw->nmcd.dwItemSpec, 3))
+                                if (commitHash = PhGetListViewItemText(context->ListViewHandle, (LONG)customDraw->nmcd.dwItemSpec, 3))
                                 {
                                     if (context->LatestCommitHash && (shortCommitHash = PhSubstring(context->LatestCommitHash, 0, 7)))
                                     {
@@ -766,7 +808,7 @@ INT_PTR CALLBACK TextDlgProc(
                         //        {
                         //            PPH_STRING commitAuthor;
                         //
-                        //            if (commitAuthor = PhGetListViewItemText(context->ListViewHandle, (INT)customDraw->nmcd.dwItemSpec, 1))
+                        //            if (commitAuthor = PhGetListViewItemText(context->ListViewHandle, (LONG)customDraw->nmcd.dwItemSpec, 1))
                         //            {
                         //                if (PhEqualString2(commitAuthor, L"dmex", TRUE))
                         //                {
@@ -816,9 +858,7 @@ INT_PTR CALLBACK TextDlgProc(
                 if (point.x == -1 && point.y == -1)
                     PhGetListViewContextMenuPoint(context->ListViewHandle, &point);
 
-                PhGetSelectedListViewItemParams(context->ListViewHandle, &listviewItems, &numberOfItems);
-
-                if (numberOfItems != 0)
+                if (PhGetSelectedListViewItemParams(context->ListViewHandle, &listviewItems, &numberOfItems))
                 {
                     menu = PhCreateEMenu();
                     PhInsertEMenuItem(menu, PhCreateEMenuItem(0, 1, L"View on Github", NULL, NULL), ULONG_MAX);
@@ -849,7 +889,7 @@ INT_PTR CALLBACK TextDlgProc(
                                 {
                                     PPH_UPDATER_COMMIT_ENTRY entry;
                                     PPH_STRING commitHashUrl;
-                                    INT lvItemIndex;
+                                    LONG lvItemIndex;
 
                                     lvItemIndex = PhFindListViewItemByFlags(context->ListViewHandle, INT_ERROR, LVNI_SELECTED);
 
@@ -878,9 +918,8 @@ INT_PTR CALLBACK TextDlgProc(
 
                     PhDestroyEMenu(menu);
                 }
-
-                PhFree(listviewItems);
-            }
+                    PhFree(listviewItems);
+                }
         }
         break;
     case WM_UPDATER_COMMITS:
@@ -895,7 +934,7 @@ INT_PTR CALLBACK TextDlgProc(
             for (ULONG i = 0; i < commitList->Count; i++)
             {
                 PPH_UPDATER_COMMIT_ENTRY entry = commitList->Items[i];
-                INT lvItemIndex;
+                LONG lvItemIndex;
                 PPH_STRING shortCommitHash;
                 PPH_STRING commitTimeString;
 
@@ -928,3 +967,4 @@ INT_PTR CALLBACK TextDlgProc(
 
     return FALSE;
 }
+

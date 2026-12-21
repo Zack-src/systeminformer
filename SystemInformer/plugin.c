@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2015
- *     dmex    2017-2024
+ *     dmex    2017-2026
  *
  */
 
@@ -76,6 +76,7 @@ static PH_CALLBACK GeneralCallbacks[GeneralCallbackMaximum];
 static ULONG NextPluginId = IDPLUGINS + 1;
 static CONST PH_STRINGREF DefaultPluginName[] =
 {
+    PH_STRINGREF_INIT(L"AgentTools.dll"),
     PH_STRINGREF_INIT(L"DotNetTools.dll"),
     PH_STRINGREF_INIT(L"ExtendedNotifications.dll"),
     PH_STRINGREF_INIT(L"ExtendedServices.dll"),
@@ -728,6 +729,7 @@ BOOLEAN PhpValidatePluginName(
  * \return A pointer to the plugin instance structure, or NULL if the
  * function failed.
  */
+_Use_decl_annotations_
 PPH_PLUGIN PhRegisterPluginByName(
     _In_ PCPH_STRINGREF Name,
     _In_ PVOID DllBase,

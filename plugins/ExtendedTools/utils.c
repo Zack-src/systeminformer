@@ -6,17 +6,15 @@
  * Authors:
  *
  *     wj32    2011
- *     dmex    2020
+ *     dmex    2020-2026
  *
  */
 
 #include "exttools.h"
 
  // Undocumented device properties (Win10 only)
-DEFINE_DEVPROPKEY(DEVPKEY_Gpu_Luid, 0x60b193cb, 0x5276, 0x4d0f, 0x96, 0xfc, 0xf1, 0x73, 0xab, 0xad, 0x3e, 0xc6, 2); // DEVPROP_TYPE_UINT64
-DEFINE_DEVPROPKEY(DEVPKEY_Gpu_PhysicalAdapterIndex, 0x60b193cb, 0x5276, 0x4d0f, 0x96, 0xfc, 0xf1, 0x73, 0xab, 0xad, 0x3e, 0xc6, 3); // DEVPROP_TYPE_UINT32
 DEFINE_GUID(GUID_DISPLAY_DEVICE_ARRIVAL, 0x1ca05180, 0xa699, 0x450a, 0x9a, 0x0c, 0xde, 0x4f, 0xbe, 0x3d, 0xdd, 0x89);
-DEFINE_GUID(GUID_COMPUTE_DEVICE_ARRIVAL, 0x1024e4c9, 0x47c9, 0x48d3, 0xb4, 0xa8, 0xf9, 0xdf, 0x78, 0x52, 0x3b, 0x53);
+//DEFINE_GUID(GUID_COMPUTE_DEVICE_ARRIVAL, 0x1024e4c9, 0x47c9, 0x48d3, 0xb4, 0xa8, 0xf9, 0xdf, 0x78, 0x52, 0x3b, 0x53);
 
 DEFINE_GUID(DXCORE_ADAPTER_ATTRIBUTE_D3D11_GRAPHICS, 0x8c47866b, 0x7583, 0x450d, 0xf0, 0xf0, 0x6b, 0xad, 0xa8, 0x95, 0xaf, 0x4b);
 DEFINE_GUID(DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS, 0x0c9ece4d, 0x2f6e, 0x4f01, 0x8c, 0x96, 0xe8, 0x9e, 0x33, 0x1b, 0x47, 0xb1);
@@ -30,6 +28,9 @@ DEFINE_GUID(DXCORE_HARDWARE_TYPE_ATTRIBUTE_GPU, 0xb69eb219, 0x3ded, 0x4464, 0x97
 DEFINE_GUID(DXCORE_HARDWARE_TYPE_ATTRIBUTE_COMPUTE_ACCELERATOR, 0xe0b195da, 0x58ef, 0x4a22, 0x90, 0xf1, 0x1f, 0x28, 0x16, 0x9c, 0xab, 0x8d);
 DEFINE_GUID(DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU, 0xd46140c4, 0xadd7, 0x451b, 0x9e, 0x56, 0x6, 0xfe, 0x8c, 0x3b, 0x58, 0xed);
 DEFINE_GUID(DXCORE_HARDWARE_TYPE_ATTRIBUTE_MEDIA_ACCELERATOR, 0x66bdb96a, 0x50b, 0x44c7, 0xa4, 0xfd, 0xd1, 0x44, 0xce, 0xa, 0xb4, 0x43);
+
+static typeof(&D3DKMTEnumProcesses) D3DKMTEnumProcesses_I = NULL;
+static typeof(&D3DKMTGetProcessList) D3DKMTGetProcessList_I = NULL;
 
 VOID EtFormatToBuffer(
     _In_reads_(Count) PPH_FORMAT Format,
@@ -161,6 +162,24 @@ VOID EtFormatDouble(
     }
 }
 
+/**
+ * Converts a per-update-period value into a per-second rate.
+ *
+ * \param ValuePerPeriod The value accumulated during the last provider run.
+ * \return The per-second rate, or 0 when the elapsed time is unknown.
+ */
+ULONG64 EtCalculateRate(
+    _In_ ULONG64 ValuePerPeriod
+    )
+{
+    ULONG64 number;
+
+    if (!PhMultiplyDivide128(ValuePerPeriod, 1000, EtRateIntervalMs, 0, &number))
+        return 0;
+
+    return number;
+}
+
 VOID EtFormatRate(
     _In_ ULONG64 ValuePerPeriod,
     _In_ PET_PROCESS_BLOCK Block,
@@ -169,9 +188,7 @@ VOID EtFormatRate(
 {
     ULONG64 number;
 
-    number = ValuePerPeriod;
-    number *= 1000;
-    number /= EtUpdateInterval;
+    number = EtCalculateRate(ValuePerPeriod);
 
     if (number != 0)
     {
@@ -196,9 +213,7 @@ VOID EtFormatNetworkRate(
 {
     ULONG64 number;
 
-    number = ValuePerPeriod;
-    number *= 1000;
-    number /= EtUpdateInterval;
+    number = EtCalculateRate(ValuePerPeriod);
 
     if (number != 0)
     {
@@ -292,7 +307,7 @@ NTSTATUS EtpQueryAdapterPropertyString(
     regInfo->QueryFlags.TranslatePath = 1;
     regInfo->ValueType = REG_MULTI_SZ;
 
-    memcpy(regInfo->ValueName, PropertyName->Buffer, PropertyName->Length);
+    RtlCopyMemory(regInfo->ValueName, PropertyName->Buffer, PropertyName->Length);
 
     if (!NT_SUCCESS(status = EtQueryAdapterInformation(
         AdapterHandle,
@@ -346,7 +361,7 @@ NTSTATUS EtpQueryAdapterProperty(
     queryBuffer->QueryType = D3DDDI_QUERYREGISTRY_ADAPTERKEY;
     queryBuffer->QueryFlags.TranslatePath = 1;
     queryBuffer->ValueType = REG_MULTI_SZ;
-    memcpy(queryBuffer->ValueName, PropertyName->Buffer, PropertyName->Length);
+    RtlCopyMemory(queryBuffer->ValueName, PropertyName->Buffer, PropertyName->Length);
 
     status = EtQueryAdapterInformation(
         AdapterHandle,
@@ -503,158 +518,120 @@ NTSTATUS EtQueryAdapterAttributes(
     return status;
 }
 
-PPH_STRING EtpQueryDevicePropertyString(
-    _In_ DEVINST DeviceHandle,
-    _In_ CONST DEVPROPKEY *DeviceProperty
+/**
+ * Formats a DEVPROPERTY value as a display string.
+ */
+static PPH_STRING EtpFormatDeviceProperty(
+    _In_opt_ const DEVPROPERTY* Property
     )
 {
-    CONFIGRET result;
-    PBYTE buffer;
-    ULONG bufferSize;
-    DEVPROPTYPE propertyType;
-
-    bufferSize = 0x80;
-    buffer = PhAllocate(bufferSize);
-    propertyType = DEVPROP_TYPE_EMPTY;
-
-    if ((result = CM_Get_DevNode_Property(
-        DeviceHandle,
-        DeviceProperty,
-        &propertyType,
-        buffer,
-        &bufferSize,
-        0
-        )) == CR_BUFFER_SMALL)
-    {
-        PhFree(buffer);
-        buffer = PhAllocate(bufferSize);
-
-        result = CM_Get_DevNode_Property(
-            DeviceHandle,
-            DeviceProperty,
-            &propertyType,
-            buffer,
-            &bufferSize,
-            0
-            );
-    }
-
-    if (result != CR_SUCCESS)
-    {
-        PhFree(buffer);
+    if (!Property || !Property->Buffer)
         return NULL;
-    }
 
-    switch (propertyType)
+    switch (Property->Type)
     {
     case DEVPROP_TYPE_STRING:
         {
-            PPH_STRING string;
+            SIZE_T length;
 
-            string = PhCreateStringEx((PWCHAR)buffer, bufferSize);
-            PhTrimToNullTerminatorString(string);
+            if (Property->BufferSize < sizeof(UNICODE_NULL))
+                return NULL;
 
-            PhFree(buffer);
-            return string;
+            length = Property->BufferSize;
+            if (((PWSTR)Property->Buffer)[(Property->BufferSize / sizeof(WCHAR)) - 1] == UNICODE_NULL)
+                length -= sizeof(UNICODE_NULL);
+
+            return PhCreateStringEx((PWCHAR)Property->Buffer, length);
         }
-        break;
+    case DEVPROP_TYPE_STRING_INDIRECT:
+        {
+            // Display adapter names (DEVPKEY_NAME/DEVPKEY_Device_DeviceDesc) are commonly
+            // returned by DevQuery as indirect strings (e.g. "@oem4.inf,%nvidia...%;NVIDIA
+            // GeForce RTX 3060"). Resolve them rather than discarding, otherwise callers fall
+            // back to the "GPU N" placeholder. (dmex)
+            PH_STRINGREF string;
+
+            if (Property->BufferSize < sizeof(UNICODE_NULL))
+                return NULL;
+
+            string.Buffer = (PWSTR)Property->Buffer;
+            string.Length = Property->BufferSize - sizeof(UNICODE_NULL);
+
+            return PhLoadIndirectString(&string);
+        }
     case DEVPROP_TYPE_FILETIME:
         {
-            PPH_STRING string;
             PFILETIME fileTime;
             LARGE_INTEGER time;
             SYSTEMTIME systemTime;
 
-            fileTime = (PFILETIME)buffer;
+            if (Property->BufferSize < sizeof(FILETIME))
+                return NULL;
+
+            fileTime = (PFILETIME)Property->Buffer;
             time.HighPart = fileTime->dwHighDateTime;
             time.LowPart = fileTime->dwLowDateTime;
-
             PhLargeIntegerToLocalSystemTime(&systemTime, &time);
 
-            string = PhFormatDate(&systemTime, NULL);
-
-            //FILETIME newFileTime;
-            //SYSTEMTIME systemTime;
-            //
-            //FileTimeToLocalFileTime((PFILETIME)buffer, &newFileTime);
-            //FileTimeToSystemTime(&newFileTime, &systemTime);
-            //
-            //string = PhFormatDate(&systemTime, NULL);
-
-            PhFree(buffer);
-            return string;
+            return PhFormatDate(&systemTime, NULL);
         }
-        break;
     case DEVPROP_TYPE_UINT32:
-        {
-            PPH_STRING string;
-
-            string = PhFormatUInt64(*(PULONG)buffer, FALSE);
-
-            PhFree(buffer);
-            return string;
-        }
-        break;
+        if (Property->BufferSize >= sizeof(ULONG))
+            return PhFormatUInt64(*(PULONG)Property->Buffer, FALSE);
+        return NULL;
     case DEVPROP_TYPE_UINT64:
-        {
-            PPH_STRING string;
-
-            string = PhFormatUInt64(*(PULONG64)buffer, FALSE);
-
-            PhFree(buffer);
-            return string;
-        }
-        break;
+        if (Property->BufferSize >= sizeof(ULONG64))
+            return PhFormatUInt64(*(PULONG64)Property->Buffer, FALSE);
+        return NULL;
     }
 
     return NULL;
 }
 
-ULONG64 EtpQueryInstalledMemory(
-    _In_ DEVINST DeviceHandle
+/**
+ * Queries the installed memory value for a graphics adapter from its device instance ID.
+ */
+static ULONG64 EtpQueryInstalledMemory(
+    _In_ PPH_STRING DeviceInstanceId
     )
 {
-    ULONG64 installedMemory = ULLONG_MAX;
-    HKEY keyHandle;
+    ULONG64 installedMemory;
+    HANDLE keyHandle;
 
-    if (CM_Open_DevInst_Key(
-        DeviceHandle,
+    if (!NT_SUCCESS(PhDevOpenObjectKey(
+        DeviceInstanceId,
         KEY_READ,
-        0,
-        RegDisposition_OpenExisting,
-        &keyHandle,
-        CM_REGISTRY_SOFTWARE
-        ) == CR_SUCCESS)
+        PH_DEVKEY_SOFTWARE,
+        &keyHandle
+        )))
     {
-        installedMemory = PhQueryRegistryUlong64Z(keyHandle, L"HardwareInformation.qwMemorySize");
-
-        if (installedMemory == ULLONG_MAX)
-            installedMemory = PhQueryRegistryUlongZ(keyHandle, L"HardwareInformation.MemorySize");
-
-        if (installedMemory == ULONG_MAX) // HACK
-            installedMemory = ULLONG_MAX;
-
-        // Intel GPU devices incorrectly create the key with type REG_BINARY.
-        if (installedMemory == ULLONG_MAX)
-        {
-            static CONST PH_STRINGREF valueName = PH_STRINGREF_INIT(L"HardwareInformation.MemorySize");
-            PKEY_VALUE_PARTIAL_INFORMATION buffer;
-
-            if (NT_SUCCESS(PhQueryValueKey(keyHandle, &valueName, KeyValuePartialInformation, &buffer)))
-            {
-                if (buffer->Type == REG_BINARY)
-                {
-                    if (buffer->DataLength == sizeof(ULONG))
-                        installedMemory = *(PULONG)buffer->Data;
-                }
-
-                PhFree(buffer);
-            }
-        }
-
-        NtClose(keyHandle);
+        return ULLONG_MAX;
     }
 
+    installedMemory = PhQueryRegistryUlong64Z(keyHandle, L"HardwareInformation.qwMemorySize");
+
+    if (installedMemory == ULLONG_MAX)
+        installedMemory = PhQueryRegistryUlongZ(keyHandle, L"HardwareInformation.MemorySize");
+
+    if (installedMemory == ULONG_MAX) // HACK
+        installedMemory = ULLONG_MAX;
+
+    // Intel GPU devices incorrectly create the key with type REG_BINARY.
+    if (installedMemory == ULLONG_MAX)
+    {
+        static CONST PH_STRINGREF valueName = PH_STRINGREF_INIT(L"HardwareInformation.MemorySize");
+        PKEY_VALUE_PARTIAL_INFORMATION buffer;
+
+        if (NT_SUCCESS(PhQueryValueKey(keyHandle, &valueName, KeyValuePartialInformation, &buffer)))
+        {
+            if (buffer->Type == REG_BINARY && buffer->DataLength == sizeof(ULONG))
+                installedMemory = *(PULONG)buffer->Data;
+
+            PhFree(buffer);
+        }
+    }
+
+    NtClose(keyHandle);
     return installedMemory;
 }
 
@@ -668,44 +645,95 @@ BOOLEAN EtQueryDeviceProperties(
     _Out_opt_ ULONG64 *InstalledMemory
     )
 {
-    DEVPROPTYPE devicePropertyType;
-    DEVINST deviceInstanceHandle;
-    ULONG deviceInstanceIdLength = MAX_DEVICE_ID_LEN;
-    WCHAR deviceInstanceId[MAX_DEVICE_ID_LEN];
+    DEVPROPCOMPKEY interfaceProperties[] =
+    {
+        { DEVPKEY_Device_InstanceId, DEVPROP_STORE_SYSTEM, NULL },
+    };
+    DEVPROPCOMPKEY deviceProperties[] =
+    {
+        { DEVPKEY_Device_DeviceDesc,    DEVPROP_STORE_SYSTEM, NULL },
+        { DEVPKEY_Device_DriverDate,    DEVPROP_STORE_SYSTEM, NULL },
+        { DEVPKEY_Device_DriverVersion, DEVPROP_STORE_SYSTEM, NULL },
+        { DEVPKEY_Device_LocationInfo,  DEVPROP_STORE_SYSTEM, NULL },
+    };
+    ULONG interfacePropertyCount = 0;
+    const DEVPROPERTY* interfaceProps = NULL;
+    ULONG devicePropertyCount = 0;
+    const DEVPROPERTY* deviceProps = NULL;
+    const DEVPROPERTY* instanceIdProp;
+    PPH_STRING instanceIdString;
+    SIZE_T instanceIdLength;
 
-    if (CM_Get_Device_Interface_Property(
+    if (HR_FAILED(PhDevGetObjectProperties(
+        DevObjectTypeDeviceInterface,
         PhGetString(DeviceInterface),
-        &DEVPKEY_Device_InstanceId,
-        &devicePropertyType,
-        (PBYTE)deviceInstanceId,
-        &deviceInstanceIdLength,
-        0
-        ) != CR_SUCCESS)
+        DevQueryFlagNone,
+        RTL_NUMBER_OF(interfaceProperties),
+        interfaceProperties,
+        &interfacePropertyCount,
+        &interfaceProps
+        )))
     {
         return FALSE;
     }
 
-    if (CM_Locate_DevNode(
-        &deviceInstanceHandle,
-        deviceInstanceId,
-        CM_LOCATE_DEVNODE_NORMAL
-        ) != CR_SUCCESS)
+    instanceIdProp = PhDevFindProperty(
+        &DEVPKEY_Device_InstanceId, DEVPROP_STORE_SYSTEM, interfacePropertyCount, interfaceProps);
+
+    if (!instanceIdProp || instanceIdProp->Type != DEVPROP_TYPE_STRING || !instanceIdProp->Buffer || instanceIdProp->BufferSize < sizeof(UNICODE_NULL))
     {
+        PhDevFreeObjectProperties(interfacePropertyCount, interfaceProps);
+        return FALSE;
+    }
+
+    instanceIdLength = instanceIdProp->BufferSize;
+    if (((PWSTR)instanceIdProp->Buffer)[(instanceIdProp->BufferSize / sizeof(WCHAR)) - 1] == UNICODE_NULL)
+        instanceIdLength -= sizeof(UNICODE_NULL);
+    instanceIdString = PhCreateStringEx((PWCHAR)instanceIdProp->Buffer, instanceIdLength);
+
+    if (HR_FAILED(PhDevGetObjectProperties(
+        DevObjectTypeDevice,
+        PhGetString(instanceIdString),
+        DevQueryFlagNone,
+        RTL_NUMBER_OF(deviceProperties),
+        deviceProperties,
+        &devicePropertyCount,
+        &deviceProps
+        )))
+    {
+        PhDereferenceObject(instanceIdString);
+        PhDevFreeObjectProperties(interfacePropertyCount, interfaceProps);
         return FALSE;
     }
 
     if (Description)
-        *Description = EtpQueryDevicePropertyString(deviceInstanceHandle, &DEVPKEY_Device_DeviceDesc);
+    {
+        *Description = EtpFormatDeviceProperty(PhDevFindProperty(
+            &DEVPKEY_Device_DeviceDesc, DEVPROP_STORE_SYSTEM, devicePropertyCount, deviceProps));
+    }
     if (DriverDate)
-        *DriverDate = EtpQueryDevicePropertyString(deviceInstanceHandle, &DEVPKEY_Device_DriverDate);
+    {
+        *DriverDate = EtpFormatDeviceProperty(PhDevFindProperty(
+            &DEVPKEY_Device_DriverDate, DEVPROP_STORE_SYSTEM, devicePropertyCount, deviceProps));
+    }
     if (DriverVersion)
-        *DriverVersion = EtpQueryDevicePropertyString(deviceInstanceHandle, &DEVPKEY_Device_DriverVersion);
+    {
+        *DriverVersion = EtpFormatDeviceProperty(PhDevFindProperty(
+            &DEVPKEY_Device_DriverVersion, DEVPROP_STORE_SYSTEM, devicePropertyCount, deviceProps));
+    }
     if (LocationInfo)
-        *LocationInfo = EtpQueryDevicePropertyString(deviceInstanceHandle, &DEVPKEY_Device_LocationInfo);
+    {
+        *LocationInfo = EtpFormatDeviceProperty(PhDevFindProperty(
+            &DEVPKEY_Device_LocationInfo, DEVPROP_STORE_SYSTEM, devicePropertyCount, deviceProps));
+    }
     if (InstalledMemory)
-        *InstalledMemory = EtpQueryInstalledMemory(deviceInstanceHandle);
-    // EtpQueryDevicePropertyString(deviceInstanceHandle, &DEVPKEY_Device_Manufacturer);
+    {
+        *InstalledMemory = EtpQueryInstalledMemory(instanceIdString);
+    }
 
+    PhDevFreeObjectProperties(devicePropertyCount, deviceProps);
+    PhDereferenceObject(instanceIdString);
+    PhDevFreeObjectProperties(interfacePropertyCount, interfaceProps);
     return TRUE;
 }
 
@@ -850,6 +878,26 @@ PPH_STRING EtGetNodeEngineTypeString(
     return PhFormatString(L"ERROR (%lu)", NodeMetaData->NodeData.EngineType);
 }
 
+// Initialize dynamic D3DKMT function pointers
+VOID EtpInitializeD3DKMTFunctions(
+    VOID
+    )
+{
+    static PH_INITONCE initOnce = PH_INITONCE_INIT;
+
+    if (PhBeginInitOnce(&initOnce))
+    {
+        HMODULE gdi32Module = PhGetDllHandle(L"gdi32.dll");
+        if (gdi32Module)
+        {
+            D3DKMTEnumProcesses_I = PhGetProcedureAddress(gdi32Module, "D3DKMTEnumProcesses", 0);
+            D3DKMTGetProcessList_I = PhGetProcedureAddress(gdi32Module, "D3DKMTGetProcessList", 0);
+        }
+
+        PhEndInitOnce(&initOnce);
+    }
+}
+
 NTSTATUS EtAdapterGetProcessListToBuffer(
     _In_ LUID AdapterLuid,
     _Out_writes_bytes_(BufferLength) PHANDLE Buffer,
@@ -860,13 +908,18 @@ NTSTATUS EtAdapterGetProcessListToBuffer(
     NTSTATUS status;
     D3DKMT_GET_PROCESS_LIST request;
 
+    EtpInitializeD3DKMTFunctions();
+
+    if (!D3DKMTGetProcessList_I)
+        return STATUS_PROCEDURE_NOT_FOUND;
+
     memset(&request, 0, sizeof(D3DKMT_GET_PROCESS_LIST));
     request.AdapterLuid = AdapterLuid;
     request.DesiredAccess = PROCESS_QUERY_INFORMATION;
     request.ProcessHandleCount = (ULONG)(BufferLength / sizeof(HANDLE));
     request.ProcessHandle = Buffer;
 
-    status = D3DKMTGetProcessList(&request);
+    status = D3DKMTGetProcessList_I(&request);
 
     if (NT_SUCCESS(status) || status == STATUS_BUFFER_TOO_SMALL)
     {
@@ -889,12 +942,17 @@ NTSTATUS EtAdapterEnumProcessListToBuffer(
     NTSTATUS status;
     D3DKMT_ENUM_PROCESS_LIST request;
 
+    EtpInitializeD3DKMTFunctions();
+
+    if (!D3DKMTEnumProcesses_I)
+        return STATUS_PROCEDURE_NOT_FOUND;
+
     memset(&request, 0, sizeof(D3DKMT_ENUM_PROCESS_LIST));
     request.AdapterLuid = AdapterLuid;
-    request.ProcessIdCount = (ULONG)(BufferLength / sizeof(ULONG));
+    request.ProcessIdCount = BufferLength / sizeof(ULONG);
     request.ProcessIdBuffer = Buffer;
 
-    status = D3DKMTEnumProcesses(&request);
+    status = D3DKMTEnumProcesses_I(&request);
 
     if (NT_SUCCESS(status) || status == STATUS_BUFFER_TOO_SMALL)
     {
@@ -909,6 +967,7 @@ NTSTATUS EtAdapterEnumProcessListToBuffer(
 
 NTSTATUS EtAdapterGetProcessList(
     _In_ LUID AdapterLuid,
+    _In_ SIZE_T PreviousProcessCount,
     _Outptr_result_buffer_(*ProcessCount) PHANDLE* ProcessHandles,
     _Out_ PSIZE_T ProcessCount
     )
@@ -917,36 +976,55 @@ NTSTATUS EtAdapterGetProcessList(
     PHANDLE buffer;
     SIZE_T bufferLength;
     SIZE_T returnLength;
+    ULONG attempts;
 
     *ProcessHandles = NULL;
     *ProcessCount = 0;
 
-    status = EtAdapterGetProcessListToBuffer(AdapterLuid, NULL, 0, &returnLength);
+    returnLength = PreviousProcessCount * sizeof(HANDLE);
 
-    if (status != STATUS_BUFFER_TOO_SMALL)
-        return status;
+    if (!returnLength)
+    {
+        status = EtAdapterGetProcessListToBuffer(AdapterLuid, NULL, 0, &returnLength);
+
+        if (status != STATUS_BUFFER_TOO_SMALL)
+            return status;
+    }
 
     bufferLength = returnLength;
-    buffer = (PHANDLE)PhAllocateSafe(bufferLength);
-    if (!buffer) return STATUS_NO_MEMORY;
+    buffer = NULL;
 
-    status = EtAdapterGetProcessListToBuffer(AdapterLuid, buffer, bufferLength, &returnLength);
+    for (attempts = 0; attempts < 8; attempts++)
+    {
+        if (buffer) PhFree(buffer);
+        buffer = (PHANDLE)PhAllocateSafe(bufferLength);
+        if (!buffer) return STATUS_NO_MEMORY;
 
-    if (NT_SUCCESS(status))
-    {
-        *ProcessHandles = buffer;
-        *ProcessCount = bufferLength;
+        status = EtAdapterGetProcessListToBuffer(AdapterLuid, buffer, bufferLength, &returnLength);
+
+        if (status != STATUS_BUFFER_TOO_SMALL)
+            break;
+
+        bufferLength = returnLength;
     }
-    else
+
+    if (!NT_SUCCESS(status))
     {
-        PhFree(buffer);
+        if (buffer)
+            PhFree(buffer);
+
+        return status;
     }
+
+    *ProcessHandles = buffer;
+    *ProcessCount = returnLength / sizeof(HANDLE);
 
     return status;
 }
 
 NTSTATUS EtAdapterEnumProcessList(
     _In_ LUID AdapterLuid,
+    _In_ SIZE_T PreviousProcessCount,
     _Outptr_result_buffer_(*ProcessCount) PULONG* ProcessIds,
     _Out_ PSIZE_T ProcessCount
     )
@@ -955,37 +1033,51 @@ NTSTATUS EtAdapterEnumProcessList(
     PULONG buffer;
     SIZE_T bufferLength;
     SIZE_T returnLength;
+    ULONG attempts;
 
     *ProcessIds = NULL;
     *ProcessCount = 0;
 
-    status = EtAdapterEnumProcessListToBuffer(AdapterLuid, NULL, 0, &returnLength);
+    returnLength = PreviousProcessCount * sizeof(ULONG);
 
-    if (status != STATUS_BUFFER_TOO_SMALL)
-        return status;
+    if (!returnLength)
+    {
+        status = EtAdapterEnumProcessListToBuffer(AdapterLuid, NULL, 0, &returnLength);
+
+        if (status != STATUS_BUFFER_TOO_SMALL)
+            return status;
+    }
 
     bufferLength = returnLength;
-    buffer = (PULONG)PhAllocateSafe(bufferLength);
-    if (!buffer) return STATUS_NO_MEMORY;
+    buffer = NULL;
 
-    status = EtAdapterEnumProcessListToBuffer(AdapterLuid, buffer, bufferLength, &returnLength);
+    for (attempts = 0; attempts < 8; attempts++)
+    {
+        if (buffer) PhFree(buffer);
+        buffer = (PULONG)PhAllocateSafe(bufferLength);
+        if (!buffer) return STATUS_NO_MEMORY;
 
-    if (NT_SUCCESS(status))
-    {
-        *ProcessIds = buffer;
-        *ProcessCount = bufferLength;
+        status = EtAdapterEnumProcessListToBuffer(AdapterLuid, buffer, bufferLength, &returnLength);
+
+        if (status != STATUS_BUFFER_TOO_SMALL)
+            break;
+
+        bufferLength = returnLength;
     }
-    else
+
+    if (!NT_SUCCESS(status))
     {
-        PhFree(buffer);
+        if (buffer)
+            PhFree(buffer);
+
+        return status;
     }
+
+    *ProcessIds = buffer;
+    *ProcessCount = returnLength / sizeof(ULONG);
 
     return status;
 }
-
-
-
-PPH_LIST EtpDiscoveredAdapterList = NULL;
 
 FORCEINLINE CONST PPH_STRING EtGetDeviceInstanceIdFromDeviceObject(
     _In_ const DEV_OBJECT* Object
@@ -1000,7 +1092,10 @@ FORCEINLINE CONST PPH_STRING EtGetDeviceInstanceIdFromDeviceObject(
         Object->pProperties
         );
 
-    if (instanceIdProperty && instanceIdProperty->Type == DEVPROP_TYPE_STRING && instanceIdProperty->Buffer && instanceIdProperty->BufferSize >= sizeof(UNICODE_NULL))
+    if (
+        instanceIdProperty && instanceIdProperty->Type == DEVPROP_TYPE_STRING &&
+        instanceIdProperty->Buffer && instanceIdProperty->BufferSize >= sizeof(UNICODE_NULL)
+        )
     {
         PPH_STRING normalizedPath;
 
@@ -1015,104 +1110,82 @@ FORCEINLINE CONST PPH_STRING EtGetDeviceInstanceIdFromDeviceObject(
     return NULL;
 }
 
-// {026e516e-b814-414b-83cd-856d6fef4822}, 4
-DEFINE_DEVPROPKEY(DEVPKEY_DeviceInterface_Path, 0x026e516e, 0xb814, 0x414b, 0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22, 4);
-
 PPH_STRING EtGetDeviceInterfaceFromLuid(
     _In_ PLUID AdapterLuid
     )
 {
-    //PPH_STRING deviceInterface = NULL;
-    //ULONG deviceCount = 0;
-    //PDEV_OBJECT deviceObjects = NULL;
-    //DEVPROPCOMPKEY deviceProperties[2];
-    //DEVPROP_FILTER_EXPRESSION deviceFilter[1];
-    //DEVPROPERTY deviceFilterProperty;
-    //DEVPROPCOMPKEY deviceFilterCompoundProp;
+    PPH_STRING deviceInterface = NULL;
+    ULONG deviceCount = 0;
+    PDEV_OBJECT deviceObjects = NULL;
+    const DEVPROPCOMPKEY deviceProperties[] =
+    {
+        { DEVPKEY_Device_InstanceId, DEVPROP_STORE_SYSTEM, NULL },
+        { DEVPKEY_DeviceInterface_ClassGuid, DEVPROP_STORE_SYSTEM, NULL },
+        { DEVPKEY_Gpu_Luid, DEVPROP_STORE_SYSTEM, NULL },
+    };
+    const DEVPROP_FILTER_EXPRESSION deviceFilter[] =
+    {
+        { DEVPROP_OPERATOR_EQUALS, { { DEVPKEY_Gpu_Luid, DEVPROP_STORE_SYSTEM, NULL }, DEVPROP_TYPE_UINT64, sizeof(LUID), AdapterLuid } }
+    };
 
-    //memset(deviceProperties, 0, sizeof(deviceProperties));
-    //deviceProperties[0].Key = DEVPKEY_Device_InstanceId;
-    //deviceProperties[0].Store = DEVPROP_STORE_SYSTEM;
-    //deviceProperties[1].Key = DEVPKEY_DeviceInterface_Path;
-    //deviceProperties[1].Store = DEVPROP_STORE_SYSTEM;
+    if (HR_SUCCESS(PhDevGetObjects(
+        DevObjectTypeDeviceInterface,
+        DevQueryFlagNone,
+        RTL_NUMBER_OF(deviceProperties),
+        deviceProperties,
+        RTL_NUMBER_OF(deviceFilter),
+        deviceFilter,
+        &deviceCount,
+        &deviceObjects
+        )))
+    {
+        for (ULONG i = 0; i < deviceCount; i++)
+        {
+            PDEV_OBJECT device = &deviceObjects[i];
+            const DEVPROPERTY* classGuidProperty;
+            const DEVPROPERTY* luidProperty;
 
-    //memset(&deviceFilterCompoundProp, 0, sizeof(deviceFilterCompoundProp));
-    //deviceFilterCompoundProp.Key = DEVPKEY_Gpu_Luid;
-    //deviceFilterCompoundProp.Store = DEVPROP_STORE_SYSTEM;
-    //deviceFilterCompoundProp.LocaleName = NULL;
+            classGuidProperty = PhDevFindProperty(
+                &DEVPKEY_DeviceInterface_ClassGuid,
+                DEVPROP_STORE_SYSTEM,
+                device->cPropertyCount,
+                device->pProperties
+                );
 
-    //memset(&deviceFilterProperty, 0, sizeof(deviceFilterProperty));
-    //deviceFilterProperty.CompKey = deviceFilterCompoundProp;
-    //deviceFilterProperty.Type = DEVPROP_TYPE_UINT64;
-    //deviceFilterProperty.BufferSize = sizeof(LUID);
-    //deviceFilterProperty.Buffer = AdapterLuid;
+            luidProperty = PhDevFindProperty(
+                &DEVPKEY_Gpu_Luid,
+                DEVPROP_STORE_SYSTEM,
+                device->cPropertyCount,
+                device->pProperties
+                );
 
-    //memset(deviceFilter, 0, sizeof(deviceFilter));
-    //deviceFilter[0].Operator = DEVPROP_OPERATOR_EQUALS;
-    //deviceFilter[0].Property = deviceFilterProperty;
+            if (!luidProperty || luidProperty->Type != DEVPROP_TYPE_UINT64 || !luidProperty->Buffer || luidProperty->BufferSize != sizeof(LUID))
+                continue;
 
-    //if (HR_SUCCESS(PhDevGetObjects(
-    //    DevObjectTypeDevice,
-    //    DevQueryFlagNone,
-    //    RTL_NUMBER_OF(deviceProperties),
-    //    deviceProperties,
-    //    RTL_NUMBER_OF(deviceFilter),
-    //    deviceFilter,
-    //    &deviceCount,
-    //    &deviceObjects
-    //    )))
-    //{
-    //    for (ULONG i = 0; i < deviceCount; i++)
-    //    {
-    //        const DEV_OBJECT* object = &deviceObjects[i];
-    //        PWSTR devices1 = object->pProperties[0].Buffer;
-    //        PWSTR devices2 = object->pProperties[1].Buffer;
+            if (!RtlIsEqualLuid((PLUID)luidProperty->Buffer, AdapterLuid))
+                continue;
 
-    //        PPH_STRING instanceIdProperty;
+            if (!classGuidProperty || classGuidProperty->Type != DEVPROP_TYPE_GUID || !classGuidProperty->Buffer || classGuidProperty->BufferSize != sizeof(GUID))
+                continue;
 
-    //        if (instanceIdProperty = EtGetDeviceInstanceIdFromDeviceObject(object))
-    //        {
-    //            ULONG devicePropertyCount = 0;
-    //            const DEVPROPERTY* devicePropertiesList = NULL;
+            if (
+                !RtlEqualMemory(classGuidProperty->Buffer, &GUID_DISPLAY_DEVICE_ARRIVAL, sizeof(GUID)) &&
+                !RtlEqualMemory(classGuidProperty->Buffer, &GUID_COMPUTE_DEVICE_ARRIVAL, sizeof(GUID))
+                )
+                continue;
 
-    //            DEVPROPCOMPKEY propertyKeys[1];
-    //            propertyKeys[0].Key = DEVPKEY_DeviceInterface_Path;
-    //            propertyKeys[0].Store = DEVPROP_STORE_SYSTEM;
+            deviceInterface = PhCreateString(device->pszObjectId);
+            break;
+        }
 
-    //            if (HR_SUCCESS(PhDevGetObjectProperties(
-    //                DevObjectTypeDeviceInterface,
-    //                instanceIdProperty->Buffer,
-    //                DevQueryFlagAllProperties,
-    //                RTL_NUMBER_OF(propertyKeys),
-    //                propertyKeys,
-    //                &devicePropertyCount,
-    //                &devicePropertiesList
-    //                )))
-    //            {
-    //                for (ULONG j = 0; j < devicePropertyCount; j++)
-    //                {
-    //                    if (devicePropertiesList[j].Type == DEVPROP_TYPE_STRING &&
-    //                        devicePropertiesList[j].Buffer &&
-    //                        devicePropertiesList[j].BufferSize >= sizeof(UNICODE_NULL))
-    //                    {
-    //                        deviceInterface = PhCreateString((PWSTR)devicePropertiesList[j].Buffer);
-    //                        break;
-    //                    }
-    //                }
+        PhDevFreeObjects(deviceCount, deviceObjects);
+    }
 
-    //                PhDevFreeObjectProperties(devicePropertyCount, devicePropertiesList);
-    //            }
-    //        }
-    //    }
-
-    //    PhDevFreeObjects(deviceCount, deviceObjects);
-    //}
-
-   // return deviceInterface;
-    return NULL;
+    return deviceInterface;
 }
 
 static VOID EtpAddDiscoveredAdapter(
+    _In_ PPH_LIST AdapterList,
     _In_ D3DKMT_HANDLE AdapterHandle,
     _In_ LUID AdapterLuid,
     _In_opt_ PPH_STRING DeviceInterface
@@ -1121,9 +1194,9 @@ static VOID EtpAddDiscoveredAdapter(
     PET_DISCOVERED_ADAPTER entry;
     PPH_STRING deviceInterface = DeviceInterface;
 
-    for (ULONG i = 0; i < EtpDiscoveredAdapterList->Count; i++)
+    for (ULONG i = 0; i < AdapterList->Count; i++)
     {
-        entry = EtpDiscoveredAdapterList->Items[i];
+        entry = AdapterList->Items[i];
 
         if (RtlIsEqualLuid(&entry->AdapterLuid, &AdapterLuid))
         {
@@ -1131,7 +1204,12 @@ static VOID EtpAddDiscoveredAdapter(
                 entry->DeviceInterface = PhReferenceObject(deviceInterface);
 
             if (!entry->AdapterHandle && AdapterHandle)
+            {
                 entry->AdapterHandle = AdapterHandle;
+
+                if (!entry->AttributesValid)
+                    entry->AttributesValid = NT_SUCCESS(EtQueryAdapterAttributes(entry->AdapterHandle, &entry->Attributes));
+            }
             else if (AdapterHandle && AdapterHandle != entry->AdapterHandle)
                 EtCloseAdapterHandle(AdapterHandle);
 
@@ -1141,7 +1219,7 @@ static VOID EtpAddDiscoveredAdapter(
 
     if (!deviceInterface)
     {
-        deviceInterface = PH_AUTO(EtGetDeviceInterfaceFromLuid(&AdapterLuid));
+        deviceInterface = EtGetDeviceInterfaceFromLuid(&AdapterLuid);
     }
 
     entry = PhAllocateZero(sizeof(ET_DISCOVERED_ADAPTER));
@@ -1149,27 +1227,25 @@ static VOID EtpAddDiscoveredAdapter(
     entry->AdapterLuid = AdapterLuid;
     PhSetReference(&entry->DeviceInterface, deviceInterface);
 
-    if (NT_SUCCESS(EtQueryAdapterAttributes(entry->AdapterHandle, &entry->Attributes)))
-    {
-        PhAddItemList(EtpDiscoveredAdapterList, entry);
-    }
-    else
-    {
-        if (entry->AdapterHandle)
-            EtCloseAdapterHandle(entry->AdapterHandle);
-        PhClearReference(&entry->DeviceInterface);
-        PhFree(entry);
-    }
+    entry->AttributesValid = NT_SUCCESS(EtQueryAdapterAttributes(entry->AdapterHandle, &entry->Attributes));
+
+    PhAddItemList(AdapterList, entry);
+
+    // {
+    //     if (entry->AdapterHandle)
+    //         EtCloseAdapterHandle(entry->AdapterHandle);
+    //     PhClearReference(&entry->DeviceInterface);
+    //     PhFree(entry);
+    // }
 }
 
-VOID EtInitializeGraphicsAdapters(
+PPH_LIST EtInitializeGraphicsAdapters(
     VOID
     )
 {
-    if (EtpDiscoveredAdapterList)
-        return;
+    PPH_LIST graphicsAdapterList;
 
-    EtpDiscoveredAdapterList = PhCreateList(10);
+    graphicsAdapterList = PhCreateList(10);
 
     // 1. Primary Enumeration: D3DKMTEnumAdapters3 (Win10 2004+)
     if (EtWindowsVersion >= WINDOWS_10_20H1)
@@ -1178,8 +1254,8 @@ VOID EtInitializeGraphicsAdapters(
 
         if (!EtpD3DKMTEnumAdapters3)
         {
-            PVOID gdi32 = GetModuleHandle(L"gdi32.dll");
-            if (gdi32) EtpD3DKMTEnumAdapters3 = (PFND3DKMT_ENUMADAPTERS3)GetProcAddress(gdi32, "D3DKMTEnumAdapters3");
+            PVOID gdi32 = PhGetDllHandle(L"gdi32.dll");
+            if (gdi32) EtpD3DKMTEnumAdapters3 = PhGetProcedureAddressT(gdi32, D3DKMTEnumAdapters3);
         }
 
         if (EtpD3DKMTEnumAdapters3)
@@ -1192,14 +1268,16 @@ VOID EtInitializeGraphicsAdapters(
 
             if (NT_SUCCESS(EtpD3DKMTEnumAdapters3(&enumAdapters)) && enumAdapters.NumAdapters > 0)
             {
-                D3DKMT_ADAPTERINFO* adapters = PhAllocateZero(sizeof(D3DKMT_ADAPTERINFO) * enumAdapters.NumAdapters);
+                D3DKMT_ADAPTERINFO* adapters;
+
+                adapters = PhAllocateZero(sizeof(D3DKMT_ADAPTERINFO) * enumAdapters.NumAdapters);
                 enumAdapters.pAdapters = adapters;
 
                 if (NT_SUCCESS(EtpD3DKMTEnumAdapters3(&enumAdapters)))
                 {
                     for (ULONG i = 0; i < enumAdapters.NumAdapters; i++)
                     {
-                        EtpAddDiscoveredAdapter(adapters[i].hAdapter, adapters[i].AdapterLuid, NULL);
+                        EtpAddDiscoveredAdapter(graphicsAdapterList, adapters[i].hAdapter, adapters[i].AdapterLuid, NULL);
                     }
                 }
 
@@ -1221,7 +1299,7 @@ VOID EtInitializeGraphicsAdapters(
         deviceProperties[0].Key = DEVPKEY_Device_InstanceId;
         deviceProperties[0].Store = DEVPROP_STORE_SYSTEM;
 
-        memset(&deviceFilterCompoundProp, 0, sizeof(deviceFilterCompoundProp));
+        memset(&deviceFilterCompoundProp, 0, sizeof(DEVPROPCOMPKEY));
         deviceFilterCompoundProp.Key = DEVPKEY_DeviceInterface_ClassGuid;
         deviceFilterCompoundProp.Store = DEVPROP_STORE_SYSTEM;
 
@@ -1263,15 +1341,17 @@ VOID EtInitializeGraphicsAdapters(
 
                 if (NT_SUCCESS(EtOpenAdapterFromDeviceName(&adapterHandle, &adapterLuid, device->pszObjectId)))
                 {
-                    EtpAddDiscoveredAdapter(adapterHandle, adapterLuid, PhCreateString(device->pszObjectId));
+                    EtpAddDiscoveredAdapter(graphicsAdapterList, adapterHandle, adapterLuid, PhCreateString(device->pszObjectId));
                 }
             }
+
             PhDevFreeObjects(deviceCount, deviceObjects);
         }
         else
         {
             // Legacy CM_Get_Device_Interface_List fallback
             PGUID GUIDs[] = { (PGUID)&GUID_DISPLAY_DEVICE_ARRIVAL, (PGUID)&GUID_COMPUTE_DEVICE_ARRIVAL };
+
             for (ULONG i = 0; i < 2; i++)
             {
                 PWSTR deviceInterfaceList;
@@ -1286,6 +1366,7 @@ VOID EtInitializeGraphicsAdapters(
                     ) == CR_SUCCESS)
                 {
                     deviceInterfaceList = PhAllocate(deviceInterfaceListLength * sizeof(WCHAR));
+
                     if (CM_Get_Device_Interface_List(
                         GUIDs[i],
                         NULL,
@@ -1295,48 +1376,62 @@ VOID EtInitializeGraphicsAdapters(
                         ) == CR_SUCCESS)
                     {
                         deviceInterface = deviceInterfaceList;
+
                         while (*deviceInterface)
                         {
                             PH_STRINGREF string;
 
                             PhInitializeStringRefLongHint(&string, deviceInterface);
+
                             if (string.Length > 0)
                             {
                                 D3DKMT_HANDLE adapterHandle;
                                 LUID adapterLuid;
+
                                 if (NT_SUCCESS(EtOpenAdapterFromDeviceName(&adapterHandle, &adapterLuid, deviceInterface)))
                                 {
-                                    EtpAddDiscoveredAdapter(adapterHandle, adapterLuid, PhCreateString2(&string));
+                                    EtpAddDiscoveredAdapter(graphicsAdapterList, adapterHandle, adapterLuid, PhCreateString2(&string));
                                 }
                             }
+
                             deviceInterface = PTR_ADD_OFFSET(deviceInterface, string.Length + sizeof(UNICODE_NULL));
                         }
                     }
+
                     PhFree(deviceInterfaceList);
                 }
             }
         }
     }
+
+    return graphicsAdapterList;
 }
 
 VOID EtUninitializeGraphicsAdapters(
-    VOID
+    _In_ PPH_LIST AdapterList
     )
 {
-    if (EtpDiscoveredAdapterList)
+    if (AdapterList)
     {
-        for (ULONG i = 0; i < EtpDiscoveredAdapterList->Count; i++)
+        for (ULONG i = 0; i < AdapterList->Count; i++)
         {
-            PET_DISCOVERED_ADAPTER entry = EtpDiscoveredAdapterList->Items[i];
+            PET_DISCOVERED_ADAPTER entry = AdapterList->Items[i];
 
             if (entry->AdapterHandle)
+            {
                 EtCloseAdapterHandle(entry->AdapterHandle);
+                entry->AdapterHandle = 0;
+            }
+
             if (entry->DeviceInterface)
+            {
                 PhDereferenceObject(entry->DeviceInterface);
+                entry->DeviceInterface = NULL;
+            }
+
             PhFree(entry);
         }
 
-        PhDereferenceObject(EtpDiscoveredAdapterList);
-        EtpDiscoveredAdapterList = NULL;
+        PhDereferenceObject(AdapterList);
     }
 }

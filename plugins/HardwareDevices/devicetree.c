@@ -11,9 +11,7 @@
 
 #include "devices.h"
 #include <toolstatusintf.h>
-
 #include <devguid.h>
-
 #include <trace.h>
 
 typedef struct _DEVICE_NODE
@@ -433,8 +431,10 @@ BOOLEAN NTAPI DeviceTreeFilterCallback(
     )
 {
     PDEVICE_NODE node = (PDEVICE_NODE)Node;
+    ULONG_PTR searchMatchHandle;
+    BOOLEAN matched = FALSE;
 
-    if (!ToolStatusInterface->GetSearchMatchHandle())
+    if (!(searchMatchHandle = ToolStatusInterface->GetSearchMatchHandle()))
         return TRUE;
 
     for (ULONG i = 0; i < ARRAYSIZE(node->DeviceItem->Properties); i++)
@@ -450,10 +450,13 @@ BOOLEAN NTAPI DeviceTreeFilterCallback(
             continue;
 
         if (ToolStatusInterface->WordMatch(&prop->AsString->sr))
-            return TRUE;
+        {
+            matched = TRUE;
+            break;
+        }
     }
 
-    return FALSE;
+    return PhSearchControlMatchResult(searchMatchHandle, matched);
 }
 
 _Function_class_(PH_CALLBACK_FUNCTION)
@@ -941,9 +944,8 @@ BOOLEAN NTAPI DeviceTreeCallback(
                             {
                                 PPH_DEVICE_PROPERTY deviceId = PhGetDeviceProperty(deviceItem, PhDevicePropertyMatchingDeviceId);
                                 PPH_STRING searchId = NULL;
-
-                                if (deviceId->Valid && deviceId->StringList && deviceId->StringList->Count > 0)
-                                    searchId = deviceId->StringList->Items[0];
+                                if (deviceId->Valid && !PhIsNullOrEmptyString(deviceId->String))
+                                    searchId = deviceId->String;
                                 else
                                     searchId = deviceItem->InstanceId;
 
@@ -1461,7 +1463,7 @@ BOOLEAN DevicesTabPageCallback(
             PH_TREENEW_CREATEPARAMS treelistCreateParams = { 0 };
 
             thinRows = PhGetIntegerSetting(SETTING_THIN_ROWS) ? TN_STYLE_THIN_ROWS : 0;
-            treelistBorder = (PhGetIntegerSetting(SETTING_TREE_LIST_BORDER_ENABLE) && !PhGetIntegerSetting(SETTING_ENABLE_THEME_SUPPORT)) ? WS_BORDER : 0;
+            treelistBorder = PhGetIntegerSetting(SETTING_TREE_LIST_BORDER_ENABLE) ? WS_BORDER : 0;
             treelistCustomColors = PhGetIntegerSetting(SETTING_TREE_LIST_CUSTOM_COLORS_ENABLE) ? TN_STYLE_CUSTOM_COLORS : 0;
 
             if (treelistCustomColors)

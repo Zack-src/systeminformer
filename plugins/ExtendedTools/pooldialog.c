@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2016-2023
+ *     dmex    2016-2026
  *
  */
 
@@ -112,6 +112,32 @@ VOID EtUpdatePoolTagTable(
     PhFree(poolTagTable);
 }
 
+static BOOLEAN EtPoolTagTreeFilterMatch(
+    _In_ PPOOLTAG_ROOT_NODE Node,
+    _In_ ULONG_PTR SearchMatchHandle
+    )
+{
+    if (Node->PoolItem->TagString[0] != 0)
+    {
+        if (PhSearchControlMatchLongHintZ(SearchMatchHandle, Node->PoolItem->TagString))
+            return TRUE;
+    }
+
+    if (!PhIsNullOrEmptyString(Node->PoolItem->BinaryNameString))
+    {
+        if (PhSearchControlMatch(SearchMatchHandle, &Node->PoolItem->BinaryNameString->sr))
+            return TRUE;
+    }
+
+    if (!PhIsNullOrEmptyString(Node->PoolItem->DescriptionString))
+    {
+        if (PhSearchControlMatch(SearchMatchHandle, &Node->PoolItem->DescriptionString->sr))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 _Function_class_(PH_TN_FILTER_FUNCTION)
 BOOLEAN EtPoolTagTreeFilterCallback(
     _In_ PPH_TREENEW_NODE Node,
@@ -124,25 +150,7 @@ BOOLEAN EtPoolTagTreeFilterCallback(
     if (!context->SearchMatchHandle)
         return TRUE;
 
-    if (poolNode->PoolItem->TagString[0] != 0)
-    {
-        if (PhSearchControlMatchLongHintZ(context->SearchMatchHandle, poolNode->PoolItem->TagString))
-            return TRUE;
-    }
-
-    if (!PhIsNullOrEmptyString(poolNode->PoolItem->BinaryNameString))
-    {
-        if (PhSearchControlMatch(context->SearchMatchHandle, &poolNode->PoolItem->BinaryNameString->sr))
-            return TRUE;
-    }
-
-    if (!PhIsNullOrEmptyString(poolNode->PoolItem->DescriptionString))
-    {
-        if (PhSearchControlMatch(context->SearchMatchHandle, &poolNode->PoolItem->DescriptionString->sr))
-            return TRUE;
-    }
-
-    return FALSE;
+    return PhSearchControlMatchResult(context->SearchMatchHandle, EtPoolTagTreeFilterMatch(poolNode, context->SearchMatchHandle));
 }
 
 _Function_class_(PH_CALLBACK_FUNCTION)
@@ -207,7 +215,7 @@ INT_PTR CALLBACK EtPoolMonDlgProc(
             context->ParentWindowHandle = (HWND)lParam;
             context->TreeNewHandle = GetDlgItem(WindowHandle, IDC_POOLTREE);
             context->SearchboxHandle = GetDlgItem(WindowHandle, IDC_POOLSEARCH);
-            context->WindowFont = PhCreateApplicationFont(PhGetWindowDpi(WindowHandle));
+            context->WindowFont = PhCreateTreeWindowFont(PhGetWindowDpi(WindowHandle));
 
             PhSetApplicationWindowIcon(WindowHandle);
 
@@ -294,8 +302,8 @@ INT_PTR CALLBACK EtPoolMonDlgProc(
         {
             HFONT windowFont;
 
-            if (windowFont = PhCreateApplicationFont(PhGetWindowDpi(WindowHandle)))
-                PhReplaceWindowFont(&context->WindowFont, context->TreeNewHandle, windowFont, TRUE);
+            if (windowFont = PhCreateTreeWindowFont(LOWORD(wParam)))
+                PhSwapReferenceFont(&context->WindowFont, context->TreeNewHandle, windowFont, TRUE);
 
             PhLayoutManagerUpdate(&context->LayoutManager, LOWORD(wParam));
             PhLayoutManagerLayout(&context->LayoutManager);
@@ -312,6 +320,7 @@ INT_PTR CALLBACK EtPoolMonDlgProc(
                 ShowWindow(WindowHandle, SW_RESTORE);
             else
                 ShowWindow(WindowHandle, SW_SHOW);
+            PhUpdateWindow(WindowHandle);
 
             SetForegroundWindow(WindowHandle);
         }
@@ -398,7 +407,7 @@ INT_PTR CALLBACK EtPoolMonDlgProc(
         {
         if (LOWORD(wParam) == 'K')
             {
-                if (GetKeyState(VK_CONTROL) < 0)
+                if (PhGetKeyState(VK_CONTROL))
                 {
                     SetFocus(context->SearchboxHandle);
                     return TRUE;

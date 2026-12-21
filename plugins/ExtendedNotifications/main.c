@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2011
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *     jxy-s   2023
  *
  */
@@ -488,8 +488,8 @@ LRESULT CALLBACK TextBoxSubclassProc(
     {
     case WM_NCDESTROY:
         {
-            PhRemoveWindowContext(hWnd, UCHAR_MAX);
             PhSetWindowProcedure(hWnd, oldWndProc);
+            PhRemoveWindowContext(hWnd, UCHAR_MAX);
         }
         break;
     case WM_GETDLGCODE:
@@ -953,7 +953,7 @@ INT_PTR CALLBACK DevicesDlgProc(
      return FALSE;
  }
 
-     INT_PTR CALLBACK LoggingDlgProc(
+INT_PTR CALLBACK LoggingDlgProc(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
     _In_ WPARAM wParam,

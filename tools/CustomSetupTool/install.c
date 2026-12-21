@@ -24,8 +24,55 @@ NTSTATUS CALLBACK SetupProgressThread(
 {
     PPH_SETUP_CONTEXT context = (PPH_SETUP_CONTEXT)Context;
     NTSTATUS status;
+    BOOLEAN updateDesktopShortcut = TRUE;
+    BOOLEAN desktopShortcutExists = FALSE;
+    BOOLEAN removeStartMenuFolder = FALSE;
+#ifndef FORCE_TEST_UPDATE_LOCAL_INSTALL
+    BOOLEAN autoRunEntry;
+    BOOLEAN autoRunHidden;
+    BOOLEAN taskMgrDebugger;
+    BOOLEAN launchTMDebugger;
+#endif
+    PPH_STRING previousInstallPath;
+    PPH_STRING currentInstallPath;
+    PPH_STRING desktopShortcutPath;
 
     context->SetupProgressActive = TRUE;
+
+    //
+    // Roll back an interrupted update before touching the install directory.
+    //
+
+    SetupRecoverIncompleteUpdate(context);
+
+    //
+    // Determine the install location and filenames for shortcuts.
+    //
+
+    previousInstallPath = GetApplicationInstallPath();
+    currentInstallPath = SetupCreateFullPath(context->SetupInstallPath, L"");
+
+    if (!PhIsNullOrEmptyString(previousInstallPath) &&
+        !PhIsNullOrEmptyString(currentInstallPath) &&
+        PhEqualStringRef(&previousInstallPath->sr, &currentInstallPath->sr, TRUE))
+    {
+        if (desktopShortcutPath = PhGetKnownFolderPathZ(&FOLDERID_PublicDesktop, L"\\System Informer.lnk"))
+        {
+            desktopShortcutExists = PhDoesFileExistWin32(PhGetString(desktopShortcutPath));
+            PhDereferenceObject(desktopShortcutPath);
+        }
+
+        updateDesktopShortcut = context->SetupCreateDesktopShortcut != desktopShortcutExists;
+    }
+
+    PhClearReference(&previousInstallPath);
+    PhClearReference(&currentInstallPath);
+
+    if (!PhIsNullOrEmptyString(context->SetupPreviousStartMenuFolderName) && (!context->SetupCreateStartMenuShortcuts ||
+        !PhEqualStringRef(&context->SetupPreviousStartMenuFolderName->sr, &context->SetupStartMenuFolderName->sr, TRUE)))
+    {
+        removeStartMenuFolder = TRUE;
+    }
 
     //
     // Create the folder.
@@ -85,32 +132,36 @@ NTSTATUS CALLBACK SetupProgressThread(
     //    PhDeleteDirectory(Context->SetupInstallPath);
 
     // Perform Windows Options cleanup (registry)
+    //
+    // The cleanup removes the startup entry and the Task Manager replacement, capture them
+    // first and restore them below or the installation silently turns both off.
+
+    autoRunEntry = SetupHasAutoRunEntry(&autoRunHidden);
+    taskMgrDebugger = SetupHasTaskMgrDebuggerIfeo();
+    launchTMDebugger = SetupHasLaunchTMDebuggerIfeo();
+
     SetupSetProgressText(context, L"Removing previous Windows integration...", NULL);
     SetupDeleteWindowsOptions(Context);
+    SetupDeleteAppCompatFlagsLayersEntry();
 
+    //
     // Delete all shortcuts for cleanup
+    //
 
     SetupSetProgressText(context, L"Removing previous shortcuts...", NULL);
-    SetupDeleteShortcuts(Context);
+    SetupDeleteShortcuts(Context, updateDesktopShortcut, removeStartMenuFolder);
 
     //
     // Create the uninstaller.
     //
 
-    SetupSetProgressText(context, L"Creating the uninstaller...", NULL);
+    SetupSetProgressText(context, L"Creating uninstall files...", NULL);
 
     if (!NT_SUCCESS(status = SetupCreateUninstallFile(context)))
     {
         context->LastStatus = status;
         goto CleanupExit;
     }
-
-    //
-    // Create the ARP uninstall entries.
-    //
-
-    SetupSetProgressText(context, L"Creating uninstall registration...", NULL);
-    SetupCreateUninstallKey(Context);
 
     //
     // Create Windows Error Reporting LocalDumps key.
@@ -120,18 +171,37 @@ NTSTATUS CALLBACK SetupProgressThread(
     SetupCreateLocalDumpsKey();
 
     //
-    // Create autorun.
+    // Create autorun configuration.
     //
 
     SetupSetProgressText(context, L"Creating Windows integration...", NULL);
     SetupCreateWindowsOptions(Context);
 
     //
+    // Create the autorun and default task manager configuration.
+    //
+
+    if (autoRunEntry)
+    {
+        SetupCreateAutoRunEntry(Context, autoRunHidden);
+    }
+
+    if (taskMgrDebugger)
+    {
+        SetupCreateTaskMgrDebuggerIfeo(Context);
+    }
+
+    if (launchTMDebugger)
+    {
+        SetupCreateLaunchTMDebuggerIfeo(Context);
+    }
+
+    //
     // Create shortcuts.
     //
 
     SetupSetProgressText(context, L"Creating shortcuts...", NULL);
-    SetupCreateShortcuts(Context);
+    SetupCreateShortcuts(Context, updateDesktopShortcut);
 
     // Set the default image execution options.
     //
@@ -144,21 +214,44 @@ NTSTATUS CALLBACK SetupProgressThread(
     //
     SetupSetProgressText(context, L"Extracting files...", NULL);
 
+    // The uninstall registration reads the installed version, so it follows the extraction;
+    // keep the backups until it succeeded.
+    context->SetupDeferFinalize = TRUE;
+
     if (!NT_SUCCESS(status = SetupExtractBuild(Context)))
     {
         context->LastStatus = status;
         goto CleanupExit;
     }
 
+#ifndef FORCE_TEST_UPDATE_LOCAL_INSTALL
+    //
+    // Create the ARP uninstall entries.
+    //
+
+    SetupSetProgressText(context, L"Creating uninstall registration...", NULL);
+
+    if (!NT_SUCCESS(status = SetupCreateUninstallKey(Context)))
+    {
+        context->LastStatus = status;
+        goto CleanupExit;
+    }
+#endif
+
+    SetupFinalizeStagedFiles(context);
+
     SetupSetProgressText(context, L"Installation complete.", NULL);
     SetupSetProgressValue(context, 100);
     context->SetupProgressActive = FALSE;
+    context->SetupCompleted = TRUE;
     PostMessage(context->DialogHandle, SETUP_SHOWFINAL, 0, 0);
     return STATUS_SUCCESS;
 
 CleanupExit:
+    SetupRollbackStagedFiles(context);
+
     SetupSetProgressText(context, L"Installation failed.", NULL);
     context->SetupProgressActive = FALSE;
     PostMessage(context->DialogHandle, SETUP_SHOWERROR, 0, 0);
-    return STATUS_UNSUCCESSFUL;
+    return context->LastStatus;
 }

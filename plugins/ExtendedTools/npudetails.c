@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2018-2021
+ *     dmex    2018-2026
  *     jxy-s   2024
  *
  */
@@ -377,6 +377,7 @@ typedef struct _ET_NPU_DETAILS_CONTEXT
 {
     HWND DialogHandle;
     HWND ListViewHandle;
+    HFONT WindowFont;
     PH_CALLBACK_REGISTRATION ProcessesUpdatedCallbackRegistration;
     PH_LAYOUT_MANAGER LayoutManager;
 } ET_NPU_DETAILS_CONTEXT, *PET_NPU_DETAILS_CONTEXT;
@@ -420,6 +421,9 @@ INT_PTR CALLBACK EtpNpuDetailsDlgProc(
             //PhSetExtendedListView(context->ListViewHandle);
             ListView_EnableGroupView(context->ListViewHandle, TRUE);
 
+            context->WindowFont = PhCreateTreeWindowFont(PhGetWindowDpi(WindowHandle));
+            SetWindowFont(context->ListViewHandle, context->WindowFont, FALSE);
+
             PhInitializeLayoutManager(&context->LayoutManager, WindowHandle);
             PhAddLayoutItem(&context->LayoutManager, context->ListViewHandle, NULL, PH_ANCHOR_ALL);
 
@@ -445,6 +449,9 @@ INT_PTR CALLBACK EtpNpuDetailsDlgProc(
 
             PhDeleteLayoutManager(&context->LayoutManager);
 
+            if (context->WindowFont)
+                DeleteFont(context->WindowFont);
+
             PhFree(context);
 
             PostQuitMessage(0);
@@ -468,6 +475,11 @@ INT_PTR CALLBACK EtpNpuDetailsDlgProc(
         break;
     case WM_DPICHANGED:
         {
+            HFONT windowFont;
+
+            if (windowFont = PhCreateTreeWindowFont(LOWORD(wParam)))
+                PhSwapReferenceFont(&context->WindowFont, context->ListViewHandle, windowFont, TRUE);
+
             PhLayoutManagerUpdate(&context->LayoutManager, LOWORD(wParam));
             PhLayoutManagerLayout(&context->LayoutManager);
         }
@@ -483,6 +495,7 @@ INT_PTR CALLBACK EtpNpuDetailsDlgProc(
                 ShowWindow(WindowHandle, SW_RESTORE);
             else
                 ShowWindow(WindowHandle, SW_SHOW);
+            PhUpdateWindow(WindowHandle);
 
             SetForegroundWindow(WindowHandle);
         }
@@ -503,9 +516,7 @@ INT_PTR CALLBACK EtpNpuDetailsDlgProc(
                 if (point.x == -1 && point.y == -1)
                     PhGetListViewContextMenuPoint(context->ListViewHandle, &point);
 
-                PhGetSelectedListViewItemParams(context->ListViewHandle, &listviewItems, &numberOfItems);
-
-                if (numberOfItems != 0)
+                if (PhGetSelectedListViewItemParams(context->ListViewHandle, &listviewItems, &numberOfItems))
                 {
                     menu = PhCreateEMenu();
                     PhInsertEMenuItem(menu, PhCreateEMenuItem(0, 1, L"&Copy", NULL, NULL), ULONG_MAX);
@@ -542,9 +553,8 @@ INT_PTR CALLBACK EtpNpuDetailsDlgProc(
 
                     PhDestroyEMenu(menu);
                 }
-
-                PhFree(listviewItems);
-            }
+                    PhFree(listviewItems);
+                }
         }
         break;
     }
@@ -574,6 +584,7 @@ NTSTATUS EtNpuDetailsDialogThreadStart(
     PhSetEvent(&EtNpuDetailsInitializedEvent);
 
     ShowWindow(EtNpuDetailsDialogHandle, SW_SHOW);
+    PhUpdateWindow(EtNpuDetailsDialogHandle);
     SetForegroundWindow(EtNpuDetailsDialogHandle);
 
     while (result = GetMessage(&message, NULL, 0, 0))
@@ -592,14 +603,19 @@ NTSTATUS EtNpuDetailsDialogThreadStart(
 
     PhDeleteAutoPool(&autoPool);
 
+    // Reset before clearing the thread handle. EtShowNpuDetailsDialog uses a NULL
+    // handle as the "spawn a new worker" trigger; if reset ran after clearing the
+    // handle, a fast re-entry could spawn a new worker, have it call PhSetEvent,
+    // and then this thread's reset would clobber the SET bit and deadlock the new
+    // caller's PhWaitForEvent.
+    PhResetEvent(&EtNpuDetailsInitializedEvent);
+
     if (EtNpuDetailsDialogThreadHandle)
     {
         NtClose(EtNpuDetailsDialogThreadHandle);
         EtNpuDetailsDialogThreadHandle = NULL;
         EtNpuDetailsDialogHandle = NULL;
     }
-
-    PhResetEvent(&EtNpuDetailsInitializedEvent);
 
     return STATUS_SUCCESS;
 }
@@ -621,3 +637,5 @@ VOID EtShowNpuDetailsDialog(
 
     PostMessage(EtNpuDetailsDialogHandle, WM_PH_SHOW_DIALOG, 0, 0);
 }
+
+

@@ -12,7 +12,7 @@
 namespace CustomBuildTool
 {
     /// <summary>
-    /// Provides methods for creating compressed ZIP archives from directories.
+    /// Provides methods for creating compressed archives from directories.
     /// </summary>
     /// <remarks>
     /// This class supports creating different types of archives:
@@ -20,11 +20,14 @@ namespace CustomBuildTool
     /// - SDK archives
     /// - PDB symbol archives
     /// </remarks>
-    public static class Zip
+    public static partial class Zip
     {
         private static readonly FrozenSet<string> SkipPathPrefixes = new[]
         {
             "bin\\Debug",
+            "Debug32\\",
+            "Debug64\\",
+            "DebugARM64\\",
             "obj\\",
             "tests\\"
         }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
@@ -38,76 +41,92 @@ namespace CustomBuildTool
             ".lib"
         }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
-        private sealed class CompressionProgressReporter : IProgress<SharpCompress.Common.ProgressReport>
+        private sealed class CompressionProgressReporter : IProgress<ProgressReport>
         {
-            private readonly Dictionary<string, SharpCompress.Common.ProgressReport> Reports = new Dictionary<string, SharpCompress.Common.ProgressReport>(StringComparer.OrdinalIgnoreCase);
+            private readonly Dictionary<string, ProgressReport> Reports = new(StringComparer.OrdinalIgnoreCase);
 
-            public void Report(SharpCompress.Common.ProgressReport value)
+            public void Report(ProgressReport Value)
             {
-                if (!string.IsNullOrWhiteSpace(value.EntryPath))
+                if (!string.IsNullOrWhiteSpace(Value.EntryPath))
                 {
-                    this.Reports[value.EntryPath] = value;
+                    this.Reports[Value.EntryPath] = Value;
                 }
             }
 
-            public bool TryGetReport(string EntryName, out SharpCompress.Common.ProgressReport Report)
+            public bool TryGetReport(string EntryName, out ProgressReport Report)
             {
-                return this.Reports.TryGetValue(EntryName, out Report);
+                return this.Reports.TryGetValue(EntryName, out Report)
+                    || this.Reports.TryGetValue(EntryName.Replace('\\', '/'), out Report);
             }
         }
 
         /// <summary>
         /// Converts absolute file paths to relative entry names for archive entries.
         /// </summary>
-        /// <param name="names">Array of absolute file paths.</param>
-        /// <param name="sourceFolder">The source folder path to remove from each name.</param>
-        /// <param name="includeBaseName">If true, includes the base folder name in the entry path.</param>
+        /// <param name="Names">Array of absolute file paths.</param>
+        /// <param name="SourceFolder">The source folder path to remove from each name.</param>
         /// <returns>Array of relative entry names suitable for archive entries.</returns>
         /// <remarks>
         /// Based on https://github.com/phofman/zip/blob/master/src/ZipFile.cs
         /// </remarks>
-        private static string[] GetEntryNames(string[] names, string sourceFolder, bool includeBaseName)
+        private static string[] GetEntryNames(string[] Names, string SourceFolder)
         {
-            if (names == null || names.Length == 0)
+            if (Names == null || Names.Length == 0)
                 return Array.Empty<string>();
 
-            if (includeBaseName)
-                sourceFolder = Path.GetDirectoryName(sourceFolder);
-
-            int length = string.IsNullOrWhiteSpace(sourceFolder) ? 0 : sourceFolder.Length;
-            if (length > 0 && sourceFolder != null && sourceFolder[length - 1] != Path.DirectorySeparatorChar && sourceFolder[length - 1] != Path.AltDirectorySeparatorChar)
+            int length = string.IsNullOrWhiteSpace(SourceFolder) ? 0 : SourceFolder.Length;
+            if (length > 0 && SourceFolder[length - 1] != Path.DirectorySeparatorChar && SourceFolder[length - 1] != Path.AltDirectorySeparatorChar)
                 length++;
 
-            var result = new string[names.Length];
-            for (int i = 0; i < names.Length; i++)
+            var result = new string[Names.Length];
+            for (int i = 0; i < Names.Length; i++)
             {
-                string name = names[i];
+                string name = Names[i];
                 result[i] = length <= name.Length ? name.AsSpan(length).ToString() : string.Empty;
             }
 
             return result;
         }
 
-        private static ZipWriterOptions CreateWriterOptions(CompressionProgressReporter ProgressReporter)
+        private static ZipWriterOptions CreateWriterOptions(CompressionType CompressionType, CompressionProgressReporter ProgressReporter)
         {
-            return new ZipWriterOptions(CompressionType.Deflate)
+            return new ZipWriterOptions(CompressionType)
             {
                 LeaveStreamOpen = true,
-                ArchiveEncoding = new ArchiveEncoding { Default = Utils.UTF8NoBOM },
+                // SharpCompress only sets the ZIP UTF-8 flag (bit 11) for the Encoding.UTF8 instance;
+                // without it readers decode non-ASCII entry names with the OEM code page.
+                ArchiveEncoding = new ArchiveEncoding { Default = Encoding.UTF8 },
                 Progress = ProgressReporter
             };
         }
 
-        private static string GetEntryName(string name, string sourceFolder, bool includeBaseName)
+        private static string GetEntryName(string Name, string SourceFolder, bool IncludeBaseName)
         {
-            if (includeBaseName)
-                sourceFolder = Path.GetDirectoryName(sourceFolder);
+            if (IncludeBaseName)
+                SourceFolder = Path.GetDirectoryName(SourceFolder);
 
-            int length = string.IsNullOrWhiteSpace(sourceFolder) ? 0 : sourceFolder.Length;
-            if (length > 0 && sourceFolder != null && sourceFolder[length - 1] != Path.DirectorySeparatorChar && sourceFolder[length - 1] != Path.AltDirectorySeparatorChar)
+            int length = string.IsNullOrWhiteSpace(SourceFolder) ? 0 : SourceFolder.Length;
+            if (length > 0 && SourceFolder[length - 1] != Path.DirectorySeparatorChar && SourceFolder[length - 1] != Path.AltDirectorySeparatorChar)
                 length++;
 
-            return length <= name.Length ? name.AsSpan(length).ToString() : string.Empty;
+            return length <= Name.Length ? Name.AsSpan(length).ToString() : string.Empty;
+        }
+
+        private static bool IsSelectedPlatform(string EntryName, BuildFlags Flags)
+        {
+            string directory = EntryName.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+
+            foreach (string configuration in new[] { "Debug", "Release" })
+            {
+                if (directory.Equals(configuration + "32", StringComparison.OrdinalIgnoreCase))
+                    return Flags.HasFlag(BuildFlags.Build32bit);
+                if (directory.Equals(configuration + "64", StringComparison.OrdinalIgnoreCase))
+                    return Flags.HasFlag(BuildFlags.Build64bit);
+                if (directory.Equals(configuration + "ARM64", StringComparison.OrdinalIgnoreCase))
+                    return Flags.HasFlag(BuildFlags.BuildArm64bit);
+            }
+
+            return true;
         }
 
         private static void WriteEntry(
@@ -142,164 +161,176 @@ namespace CustomBuildTool
         }
 
         /// <summary>
-        /// Creates a compressed ZIP archive from a source directory, excluding debug files and applying path transformations.
+        /// Enumerates the release files in a source directory, excluding debug files and applying path transformations.
         /// </summary>
-        /// <param name="sourceDirectoryName">The path to the directory to compress.</param>
-        /// <param name="destinationArchiveFileName">The path where the ZIP archive will be created.</param>
-        /// <param name="Flags">Build flags controlling verbosity and other options.</param>
+        /// <param name="SourceDirectoryName">The path to the directory to enumerate.</param>
+        /// <param name="DestinationArchiveFileName">The archive being created, which is excluded from the results.</param>
+        /// <param name="Flags">Build flags used to select platforms.</param>
+        /// <param name="FilterPlatforms">True to exclude platform directories that are not selected by <paramref name="Flags"/>.</param>
+        /// <returns>The source file paths and their archive entry names.</returns>
         /// <remarks>
         /// This method:
         /// - Skips files in debug directories and files with debug/linker extensions
         /// - Transforms Release configuration paths to architecture names (e.g., Release64 to amd64)
-        /// - Uses optimal compression level
         /// </remarks>
-        public static void CreateCompressedFolder(string sourceDirectoryName, string destinationArchiveFileName, BuildFlags Flags = BuildFlags.None)
+        private static List<(string FileName, string EntryName)> GetCompressedFolderEntries(string SourceDirectoryName, string DestinationArchiveFileName, BuildFlags Flags, bool FilterPlatforms)
         {
-            var progressReporter = new CompressionProgressReporter();
-            var PathReplacements = new[] // Path replacements for archive entry names
+            string destinationArchivePath = Path.GetFullPath(DestinationArchiveFileName);
+            var entries = new List<(string FileName, string EntryName)>();
+            var pathReplacements = new[] // Path replacements for archive entry names
             {
                 ("Release32\\", "i386\\"),
                 ("Release64\\", "amd64\\"),
                 ("ReleaseARM64\\", "arm64\\")
             };
 
-            using (var fileStream = new FileStream(destinationArchiveFileName, FileMode.Create))
-            using (var writer = new ZipWriter(fileStream, CreateWriterOptions(progressReporter)))
+            foreach (string file in Directory.EnumerateFiles(SourceDirectoryName, "*", SearchOption.AllDirectories))
             {
-                foreach (string file in Directory.EnumerateFiles(sourceDirectoryName, "*", SearchOption.AllDirectories))
+                var fileName = Path.GetFullPath(file);
+
+                if (string.Equals(fileName, destinationArchivePath, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                bool shouldSkip = false;
+                string name = GetEntryName(file, SourceDirectoryName, false);
+
+                if (FilterPlatforms && !IsSelectedPlatform(name, Flags))
+                    continue;
+
+                foreach (var prefix in SkipPathPrefixes)
                 {
-                    bool shouldSkip = false;
-                    string name = GetEntryName(file, sourceDirectoryName, false);
-
-                    foreach (var prefix in SkipPathPrefixes)
+                    if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                     {
-                        if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                        {
-                            shouldSkip = true;
-                            break;
-                        }
+                        shouldSkip = true;
+                        break;
                     }
-
-                    if (!shouldSkip)
-                    {
-                        if (SkipExtensions.Contains(Path.GetExtension(file)))
-                        {
-                            shouldSkip = true;
-                        }
-                    }
-
-                    if (shouldSkip)
-                        continue;
-
-                    foreach (var (from, to) in PathReplacements)
-                    {
-                        if (name.StartsWith(from, StringComparison.OrdinalIgnoreCase))
-                        {
-                            name = name.Replace(from, to, StringComparison.OrdinalIgnoreCase);
-                            break;
-                        }
-                    }
-
-                    WriteEntry(writer, fileStream, name, file, CompressionType.Deflate, progressReporter, Flags);
                 }
+
+                if (!shouldSkip)
+                {
+                    if (SkipExtensions.Contains(Path.GetExtension(file)))
+                    {
+                        shouldSkip = true;
+                    }
+                }
+
+                if (shouldSkip)
+                    continue;
+
+                foreach (var (from, to) in pathReplacements)
+                {
+                    if (name.StartsWith(from, StringComparison.OrdinalIgnoreCase))
+                    {
+                        name = name.Replace(from, to, StringComparison.OrdinalIgnoreCase);
+                        break;
+                    }
+                }
+
+                entries.Add((fileName, name));
             }
 
-            //using (FileStream zipFileStream = new FileStream(destinationArchiveFileName, FileMode.Create))
-            //using (ZipArchive archive = new ZipArchive(zipFileStream, ZipArchiveMode.Create))
-            //{
-            //    for (int i = 0; i < filesToAdd.Length; i++)
-            //    {
-            //        bool shouldSkip = false;
-            //        string file = filesToAdd[i];
-            //        string name = entryNames[i];
-            //
-            //        foreach (var prefix in SkipPathPrefixes)
-            //        {
-            //            if (file.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            //            {
-            //                shouldSkip = true;
-            //                break;
-            //            }
-            //        }
-            //
-            //        if (!shouldSkip)
-            //        {
-            //            if (SkipExtensions.Contains(Path.GetExtension(file)))
-            //            {
-            //                shouldSkip = true;
-            //            }
-            //        }
-            //
-            //        if (shouldSkip)
-            //            continue;
-            //
-            //        foreach (var (from, to) in PathReplacements)
-            //        {
-            //            if (name.StartsWith(from, StringComparison.OrdinalIgnoreCase))
-            //            {
-            //                name = name.Replace(from, to, StringComparison.OrdinalIgnoreCase);
-            //                break;
-            //            }
-            //        }
-            //
-            //        var entry = archive.CreateEntryFromFile(file, name, System.IO.Compression.CompressionLevel.Optimal);
-            //
-            //        if (Flags.HasFlag(BuildFlags.BuildVerbose))
-            //            PrintCompressionVerboseLine(entry, name, Flags);
-            //    }
-            //}
+            return entries;
+        }
 
-            //using (var filestream = File.Create(destinationArchiveFileName))
-            //using (var archive = new SevenZipArchive(filestream, FileAccess.Write))
-            //using (var compressor = archive.Compressor())
-            //{
-            //    compressor.CompressHeader = true;
-            //    compressor.PreserveDirectoryStructure = true;
-            //    compressor.Solid = true;
-            //
-            //    for (int i = 0; i < filesToAdd.Length; i++)
-            //    {
-            //        string file = filesToAdd[i];
-            //
-            //        if (
-            //           file.StartsWith("Debug", StringComparison.OrdinalIgnoreCase) ||// Ignore directories (Debug32/Debug64)
-            //           file.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase) ||  // Ignore files
-            //           file.EndsWith(".iobj", StringComparison.OrdinalIgnoreCase) ||
-            //           file.EndsWith(".ipdb", StringComparison.OrdinalIgnoreCase) ||
-            //           file.EndsWith(".exp", StringComparison.OrdinalIgnoreCase) ||
-            //           file.EndsWith(".lib", StringComparison.OrdinalIgnoreCase)
-            //           )
-            //        {
-            //            continue;
-            //        }
-            //
-            //        var name = file.Replace(sourceDirectoryName, string.Empty);
-            //        compressor.AddFile(file, name);
-            //    }
-            //
-            //    compressor.Finalize();
-            //}
+        /// <summary>
+        /// Creates a Deflate-compressed ZIP archive from a source directory, excluding debug files and applying path transformations.
+        /// </summary>
+        /// <param name="SourceDirectoryName">The path to the directory to compress.</param>
+        /// <param name="DestinationArchiveFileName">The path where the ZIP archive will be created.</param>
+        /// <param name="Flags">Build flags controlling verbosity and other options.</param>
+        /// <param name="FilterPlatforms">True to exclude platform directories that are not selected by <paramref name="Flags"/>.</param>
+        public static void CreateCompressedFolder(string SourceDirectoryName, string DestinationArchiveFileName, BuildFlags Flags = BuildFlags.None, bool FilterPlatforms = false)
+        {
+            var entries = GetCompressedFolderEntries(SourceDirectoryName, DestinationArchiveFileName, Flags, FilterPlatforms);
+            var progressReporter = new CompressionProgressReporter();
+
+            using (var fileStream = File.Create(DestinationArchiveFileName))
+            using (var writer = new ZipWriter(fileStream, CreateWriterOptions(CompressionType.Deflate, progressReporter)))
+            {
+                foreach (var (fileName, name) in entries)
+                {
+                    WriteEntry(writer, fileStream, name, fileName, CompressionType.Deflate, progressReporter, Flags);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Creates an LZMA-compressed 7z archive, using BCJ2 for x86/x64 PE images.
+        /// </summary>
+        /// <param name="SourceDirectoryName">The path to the directory to compress.</param>
+        /// <param name="DestinationArchiveFileName">The path where the 7z archive will be created.</param>
+        /// <param name="Flags">Build flags controlling verbosity and other options.</param>
+        /// <param name="FilterPlatforms">True to exclude platform directories that are not selected by <paramref name="Flags"/>.</param>
+        public static void CreateCompressed7zFolder(string SourceDirectoryName, string DestinationArchiveFileName, BuildFlags Flags = BuildFlags.None, bool FilterPlatforms = false)
+        {
+            var entries = GetCompressedFolderEntries(SourceDirectoryName, DestinationArchiveFileName, Flags, FilterPlatforms);
+            string encoder = FindSevenZipEncoder();
+
+            // Prefer 7-Zip for BCJ2; SharpCompress only supports plain LZMA/LZMA2.
+            if (encoder != null)
+            {
+                CreateSevenZipArchive(encoder, entries, DestinationArchiveFileName, Flags);
+                return;
+            }
+
+            var libarchive = FindLibArchive();
+
+            if (libarchive != null)
+            {
+                if (Flags.HasFlag(BuildFlags.BuildVerbose))
+                    Program.PrintColorMessage("7-Zip not found, using archiveint.dll (LZMA, no BCJ2).", ConsoleColor.Yellow);
+
+                CreateLibArchiveSevenZipArchive(libarchive, entries, DestinationArchiveFileName, Flags);
+                return;
+            }
+
+            if (Flags.HasFlag(BuildFlags.BuildVerbose))
+                Program.PrintColorMessage("7-Zip not found, using SharpCompress (LZMA, no BCJ2).", ConsoleColor.Yellow);
+
+            var progressReporter = new CompressionProgressReporter();
+
+            using (var filestream = File.Create(DestinationArchiveFileName))
+            using (var archive = WriterFactory.OpenWriter(filestream, ArchiveType.SevenZip, new WriterOptions(CompressionType.LZMA)
+            {
+                CompressionLevel = 0,
+                Progress = progressReporter
+            }))
+            {
+                foreach (var (fileName, name) in entries)
+                {
+                    // Exclude the initial 7z signature header from the entry size.
+                    long startPosition = Math.Max(filestream.Position, 32);
+
+                    using (var inputStream = File.OpenRead(fileName))
+                    {
+                        archive.Write(name, inputStream, File.GetLastWriteTimeUtc(fileName));
+                    }
+
+                    if (Flags.HasFlag(BuildFlags.BuildVerbose))
+                        PrintCompressionVerboseLine(name, filestream.Position - startPosition, progressReporter, Flags);
+                }
+            }
         }
 
         /// <summary>
         /// Creates a compressed ZIP archive containing SDK files from a source directory.
         /// </summary>
-        /// <param name="sourceDirectoryName">The path to the SDK directory to compress.</param>
-        /// <param name="destinationArchiveFileName">The path where the ZIP archive will be created.</param>
+        /// <param name="SourceDirectoryName">The path to the SDK directory to compress.</param>
+        /// <param name="DestinationArchiveFileName">The path where the ZIP archive will be created.</param>
         /// <param name="Flags">Build flags controlling verbosity and other options.</param>
         /// <remarks>
         /// Unlike <see cref="CreateCompressedFolder"/>, this method includes all files without filtering.
         /// </remarks>
-        public static void CreateCompressedSdkFromFolder(string sourceDirectoryName, string destinationArchiveFileName, BuildFlags Flags = BuildFlags.None)
+        public static void CreateCompressedSdkFromFolder(string SourceDirectoryName, string DestinationArchiveFileName, BuildFlags Flags = BuildFlags.None)
         {
             var progressReporter = new CompressionProgressReporter();
 
-            using (var fileStream = File.Create(destinationArchiveFileName))
-            using (var writer = new ZipWriter(fileStream, CreateWriterOptions(progressReporter)))
+            using (var fileStream = File.Create(DestinationArchiveFileName))
+            using (var writer = new ZipWriter(fileStream, CreateWriterOptions(CompressionType.Deflate, progressReporter)))
             {
-                foreach (string file in Directory.EnumerateFiles(sourceDirectoryName, "*", SearchOption.AllDirectories))
+                foreach (string file in Directory.EnumerateFiles(SourceDirectoryName, "*", SearchOption.AllDirectories))
                 {
-                    string name = GetEntryName(file, sourceDirectoryName, false);
+                    string name = GetEntryName(file, SourceDirectoryName, false);
 
                     WriteEntry(writer, fileStream, name, file, CompressionType.Deflate, progressReporter, Flags);
                 }
@@ -318,8 +349,8 @@ namespace CustomBuildTool
             //}
 
             //using (var filestream = File.Create(destinationArchiveFileName))
-            //using (var archive = new SevenZipWriter(filestream, new SevenZipWriterOptions 
-            //{ 
+            //using (var archive = new SevenZipWriter(filestream, new SevenZipWriterOptions
+            //{
             //    CompressHeader = true,
             //    CompressionType = SharpCompress.Common.CompressionType.LZMA2
             //}))
@@ -337,23 +368,23 @@ namespace CustomBuildTool
         /// <summary>
         /// Creates a compressed ZIP archive containing only PDB symbol files from a source directory.
         /// </summary>
-        /// <param name="sourceDirectoryName">The path to the directory containing PDB files.</param>
-        /// <param name="destinationArchiveFileName">The path where the ZIP archive will be created.</param>
+        /// <param name="SourceDirectoryName">The path to the directory containing PDB files.</param>
+        /// <param name="DestinationArchiveFileName">The path where the ZIP archive will be created.</param>
         /// <param name="Flags">Build flags controlling verbosity and other options.</param>
         /// <remarks>
         /// This method only includes .pdb files and excludes files from Debug, obj, and tests directories.
         /// </remarks>
-        public static void CreateCompressedPdbFromFolder(string sourceDirectoryName, string destinationArchiveFileName, BuildFlags Flags = BuildFlags.None)
+        public static void CreateCompressedPdbFromFolder(string SourceDirectoryName, string DestinationArchiveFileName, BuildFlags Flags = BuildFlags.None)
         {
             var progressReporter = new CompressionProgressReporter();
 
-            using (var fileStream = new FileStream(destinationArchiveFileName, FileMode.Create))
-            using (var writer = new ZipWriter(fileStream, CreateWriterOptions(progressReporter)))
+            using (var fileStream = new FileStream(DestinationArchiveFileName, FileMode.Create))
+            using (var writer = new ZipWriter(fileStream, CreateWriterOptions(CompressionType.Deflate, progressReporter)))
             {
-                foreach (string file in Directory.EnumerateFiles(sourceDirectoryName, "*", SearchOption.AllDirectories))
+                foreach (string file in Directory.EnumerateFiles(SourceDirectoryName, "*", SearchOption.AllDirectories))
                 {
                     bool shouldSkip = false;
-                    string name = GetEntryName(file, sourceDirectoryName, false);
+                    string name = GetEntryName(file, SourceDirectoryName, false);
 
                     if (!file.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase))
                         continue;
@@ -423,11 +454,11 @@ namespace CustomBuildTool
         /// </summary>
         /// <param name="EntryName">Archive entry name.</param>
         /// <param name="CompressedSize">Progress reports captured during writing.</param>
-        /// <param name="progressReporter">Progress reports captured during writing.</param>
+        /// <param name="ProgressReporter">Progress reports captured during writing.</param>
         /// <param name="Flags">Build flags for output formatting.</param>
-        private static void PrintCompressionVerboseLine(string EntryName, long CompressedSize, CompressionProgressReporter progressReporter, BuildFlags Flags)
+        private static void PrintCompressionVerboseLine(string EntryName, long CompressedSize, CompressionProgressReporter ProgressReporter, BuildFlags Flags)
         {
-            if (!progressReporter.TryGetReport(EntryName, out var report))
+            if (!ProgressReporter.TryGetReport(EntryName, out var report))
             {
                 PrintCompressionVerboseLine(EntryName, Flags);
                 return;
@@ -437,51 +468,19 @@ namespace CustomBuildTool
         }
 
         /// <summary>
-        /// Prints compression statistics in aligned columns for verbose output.
-        /// </summary>
-        /// <param name="entryName">The archive entry name.</param>
-        /// <param name="originalText">Formatted original file size.</param>
-        /// <param name="compressedText">Formatted compressed size.</param>
-        /// <param name="percent">Compression reduction percentage.</param>
-        /// <param name="Flags">Build flags for output formatting.</param>
-        private static void PrintCompressionColumns(string entryName, string originalText, string compressedText, double percent, BuildFlags Flags)
-        {
-            const int entryColumnWidth = 48;
-            const int sizeColumnWidth = 10;      // e.g. "1446Kb"
-            const int percentColumnWidth = 6;    // e.g. " 59.6%"
-
-            string entryText = entryName ?? "?";
-            if (entryText.Length > entryColumnWidth)
-                entryText = entryText.Substring(0, entryColumnWidth - 1) + "~";
-
-            string entryAligned = $"{entryText,-entryColumnWidth}";
-            string originalAligned = $"{(originalText ?? "?"),sizeColumnWidth}";
-            string compressedAligned = $"{(compressedText ?? "?"),sizeColumnWidth}";
-            string percentAligned = $"{percent,percentColumnWidth - 1:0.0}%";
-
-            Program.PrintColorMessage("Compressing ", ConsoleColor.DarkGray, false, Flags);
-            Program.PrintColorMessage(entryAligned, ConsoleColor.Green, false, Flags);
-            Program.PrintColorMessage("... ", ConsoleColor.DarkGray, false, Flags);
-            Program.PrintColorMessage(originalAligned, ConsoleColor.Yellow, false, Flags);
-            Program.PrintColorMessage(" -> ", ConsoleColor.DarkGray, false, Flags);
-            Program.PrintColorMessage(compressedAligned, ConsoleColor.Yellow, false, Flags);
-            Program.PrintColorMessage($" ({percentAligned} reduction)", ConsoleColor.DarkGray, true, Flags);
-        }
-
-        /// <summary>
         /// Prints SharpCompress transfer progress in aligned columns for verbose output.
         /// </summary>
-        /// <param name="entryName">The archive entry name.</param>
+        /// <param name="EntryName">The archive entry name.</param>
         /// <param name="CompressedSize">Compressed byte count.</param>
         /// <param name="OriginalSize">Compressed byte count.</param>
         /// <param name="Flags">Build flags for output formatting.</param>
-        private static void PrintCompressionProgressColumns(string entryName, long CompressedSize, long OriginalSize, BuildFlags Flags)
+        private static void PrintCompressionProgressColumns(string EntryName, long CompressedSize, long OriginalSize, BuildFlags Flags)
         {
             const int entryColumnWidth = 48;
             const int sizeColumnWidth = 10;
             const int percentColumnWidth = 6;
 
-            string entryText = entryName ?? "?";
+            string entryText = EntryName ?? "?";
             if (entryText.Length > entryColumnWidth)
                 entryText = entryText.Substring(0, entryColumnWidth - 1) + "~";
 

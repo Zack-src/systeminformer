@@ -87,10 +87,13 @@ INT_PTR CALLBACK PhpProcessServicesDlgProc(
                 );
             SendMessage(serviceListHandle, WM_PH_SET_LIST_VIEW_SETTINGS, 0, (LPARAM)SETTING_PROCESS_SERVICE_LIST_VIEW_COLUMNS);
             ShowWindow(serviceListHandle, SW_SHOW);
+            PhUpdateWindow(serviceListHandle);
 
             propPageContext->Context = serviceListHandle;
 
             PhInitializeWindowTheme(hwndDlg, PhEnableThemeSupport);
+
+            PhSetDialogFocus(hwndDlg, serviceListHandle);
         }
         break;
     case WM_SHOWWINDOW:
@@ -111,6 +114,12 @@ INT_PTR CALLBACK PhpProcessServicesDlgProc(
             PhpLayoutServiceListControl(hwndDlg, (HWND)propPageContext->Context);
         }
         break;
+    case WM_CTLCOLORBTN:
+        return HANDLE_WM_CTLCOLORBTN(hwndDlg, wParam, lParam, PhWindowThemeControlColor);
+    case WM_CTLCOLORDLG:
+        return HANDLE_WM_CTLCOLORDLG(hwndDlg, wParam, lParam, PhWindowThemeControlColor);
+    case WM_CTLCOLORSTATIC:
+        return HANDLE_WM_CTLCOLORSTATIC(hwndDlg, wParam, lParam, PhWindowThemeControlColor);
     }
 
     return FALSE;

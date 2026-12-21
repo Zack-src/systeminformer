@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2009-2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -18,8 +18,27 @@ EXTERN_C_START
 PHLIBAPI
 PVOID
 NTAPI
+PhImageDirectoryEntryToData(
+    _In_ PVOID BaseOfImage,
+    _In_ BOOLEAN MappedAsImage,
+    _In_ USHORT DirectoryEntry,
+    _Out_ PULONG Size
+    );
+
+PHLIBAPI
+PVOID
+NTAPI
 PhLoadLibrary(
     _In_ PCWSTR FileName
+    );
+
+PHLIBAPI
+NTSTATUS
+NTAPI
+PhLoadLibraryEx(
+    _Out_ PVOID* BaseAddress,
+    _In_ PCWSTR FileName,
+    _In_ ULONG Flags
     );
 
 PHLIBAPI
@@ -68,6 +87,14 @@ PhGetProcedureAddress(
     _In_opt_ PCSTR ProcedureName,
     _In_opt_ USHORT ProcedureNumber
     );
+
+#if defined(__cplusplus)
+#define PhGetProcedureAddressT(BaseAddress, Name) \
+    reinterpret_cast<decltype(&(Name))>(PhGetProcedureAddress((BaseAddress), #Name, 0))
+#else
+#define PhGetProcedureAddressT(BaseAddress, Name) \
+    (typeof(&(Name)))PhGetProcedureAddress((BaseAddress), #Name, 0)
+#endif
 
 PHLIBAPI
 NTSTATUS
@@ -329,7 +356,7 @@ PhLoaderEntryImageRvaToVa(
 PHLIBAPI
 BOOLEAN
 NTAPI
-PhLoaderEntryImageExportSupressionPresent(
+PhLoaderEntryImageExportSuppressionPresent(
     _In_ PVOID BaseAddress,
     _In_ PIMAGE_NT_HEADERS ImageNtHeader
     );

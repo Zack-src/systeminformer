@@ -12,7 +12,10 @@
 #ifndef _SETUP_H
 #define _SETUP_H
 
+#pragma comment(lib, "winhttp.lib")
+
 #include <ph.h>
+#include <mapimg.h>
 #include <base64.h>
 #include <guisup.h>
 #include <prsht.h>
@@ -21,6 +24,8 @@
 #include <json.h>
 #include <mapldr.h>
 #include <phnet.h>
+#include <thirdparty.h>
+#include <phconsole.h>
 
 #include <aclapi.h>
 #include <io.h>
@@ -46,12 +51,14 @@
 #define SETUP_SHOWUPDATE (WM_APP + 8)
 #define SETUP_SHOWUPDATEFINAL (WM_APP + 9)
 #define SETUP_SHOWUPDATEERROR (WM_APP + 10)
+#define SETUP_MAX_DOWNLOAD_SIZE (2ULL * 1024 * 1024 * 1024)
 
 #ifdef DEBUG
-//#define FORCE_TEST_UPDATE_LOCAL_INSTALL 1
+#define FORCE_TEST_UPDATE_LOCAL_INSTALL 1
 #endif
 
 DECLSPEC_SELECTANY GUID FOLDERID_PublicDesktop = { 0xC4AA340D, 0xF20F, 0x4863, { 0xAF, 0xEF, 0xF8, 0x7E, 0xF2, 0xE6, 0xBA, 0x25 } };
+DECLSPEC_SELECTANY GUID FOLDERID_CommonPrograms = { 0x0139D44E, 0x6AFE, 0x49F2, { 0x86, 0x90, 0x3D, 0xAF, 0xCA, 0xE6, 0xFF, 0xB8 } };
 
 typedef enum _SETUP_COMMAND_TYPE
 {
@@ -63,6 +70,7 @@ typedef enum _SETUP_COMMAND_TYPE
 typedef struct _PH_SETUP_CONTEXT
 {
     HWND DialogHandle;
+    HWND ParentWindowHandle;
     HICON IconSmallHandle;
     HICON IconLargeHandle;
     WNDPROC TaskDialogWndProc;
@@ -79,13 +87,20 @@ typedef struct _PH_SETUP_CONTEXT
             ULONG Hide : 1;
             ULONG NeedsReboot : 1;
             ULONG SetupProgressActive : 1;
-            ULONG Spare : 25;
+            ULONG SetupCompleted : 1;
+            ULONG SetupCreateStartMenuShortcuts : 1;
+            ULONG SetupCreateDesktopShortcut : 1;
+            ULONG SetupShortcutOptionsInitialized : 1;
+            ULONG SetupDeferFinalize : 1; // keep the staged files' .bak backups until the caller finalizes/rolls back
+            ULONG Spare : 20;
         };
     };
 
     SETUP_COMMAND_TYPE SetupMode;
     PPH_STRING SetupInstallPath;
     PPH_STRING SetupServiceName;
+    PPH_STRING SetupStartMenuFolderName;
+    PPH_STRING SetupPreviousStartMenuFolderName;
 
     NTSTATUS LastStatus;
 
@@ -96,6 +111,8 @@ typedef struct _PH_SETUP_CONTEXT
     HANDLE SubProcessHandle;
 
     PPH_STRING SessionId;
+    PPH_STRING SetupBuildZipPath;
+    PPH_LIST SetupStagedFiles; // files committed by SetupExtractBuild (see SetupDeferFinalize)
 } PH_SETUP_CONTEXT, *PPH_SETUP_CONTEXT;
 
 VOID SetupParseCommandLine(
@@ -180,8 +197,16 @@ PPH_STRING SetupFindInstallDirectory(
     VOID
     );
 
+PPH_STRING SetupGetSessionId(
+    _In_ PPH_SETUP_CONTEXT Context
+    );
+
 VOID SetupDeleteAppdataDirectory(
     _In_ PPH_SETUP_CONTEXT Context
+    );
+
+PPH_STRING SetupResolveInstallPath(
+    _In_ PPH_STRING DirectoryPath
     );
 
 NTSTATUS SetupUninstallDriver(
@@ -202,10 +227,32 @@ VOID SetupCreateWindowsOptions(
 VOID SetupDeleteWindowsOptions(
     _In_ PPH_SETUP_CONTEXT Context
     );
+VOID SetupDeleteAppCompatFlagsLayersEntry(
+    VOID
+    );
 BOOLEAN SetupHasTaskMgrDebuggerIfeo(
     VOID
     );
 NTSTATUS SetupCreateTaskMgrDebuggerIfeo(
+    _In_ PPH_SETUP_CONTEXT Context
+    );
+BOOLEAN SetupHasLaunchTMDebuggerIfeo(
+    VOID
+    );
+NTSTATUS SetupCreateLaunchTMDebuggerIfeo(
+    _In_ PPH_SETUP_CONTEXT Context
+    );
+VOID SetupDeleteLaunchTMDebuggerIfeo(
+    VOID
+    );
+BOOLEAN SetupHasAutoRunEntry(
+    _Out_ PBOOLEAN Hidden
+    );
+NTSTATUS SetupCreateAutoRunEntry(
+    _In_ PPH_SETUP_CONTEXT Context,
+    _In_ BOOLEAN Hidden
+    );
+NTSTATUS SetupRepairAutoRunEntry(
     _In_ PPH_SETUP_CONTEXT Context
     );
 
@@ -217,10 +264,16 @@ VOID SetupDeleteLocalDumpsKey(
     );
 
 VOID SetupCreateShortcuts(
-    _In_ PPH_SETUP_CONTEXT Context
+    _In_ PPH_SETUP_CONTEXT Context,
+    _In_ BOOLEAN UpdateDesktopShortcut
+    );
+VOID SetupInitializeShortcutOptions(
+    _Inout_ PPH_SETUP_CONTEXT Context
     );
 VOID SetupDeleteShortcuts(
-    _In_ PPH_SETUP_CONTEXT Context
+    _In_ PPH_SETUP_CONTEXT Context,
+    _In_ BOOLEAN UpdateDesktopShortcut,
+    _In_ BOOLEAN RemoveStartMenuFolder
     );
 
 NTSTATUS SetupCreateUninstallFile(
@@ -323,6 +376,18 @@ NTSTATUS SetupHashFile(
     _Out_writes_all_(256 / 8) PBYTE Buffer
     );
 
+NTSTATUS SetupCreateUpdateLock(
+    _In_ PPH_SETUP_CONTEXT Context
+    );
+
+VOID SetupDeleteUpdateLock(
+    _In_ PPH_SETUP_CONTEXT Context
+    );
+
+VOID SetupRecoverIncompleteUpdate(
+    _In_ PPH_SETUP_CONTEXT Context
+    );
+
 // download.c
 
 #define MAKE_VERSION_ULONGLONG(major, minor, build, revision) \
@@ -332,15 +397,15 @@ NTSTATUS SetupHashFile(
     ((ULONGLONG)(revision) <<  0))
 
 ULONG64 ParseVersionString(
-    _Inout_ PPH_STRING VersionString
+    _In_ PPH_STRING VersionString
     );
 
-BOOLEAN SetupQueryUpdateDataWithFailover(
+NTSTATUS SetupDownloadBuildZip(
     _Inout_ PPH_SETUP_CONTEXT Context
     );
 
-BOOLEAN UpdateDownloadUpdateData(
-    _In_ PPH_SETUP_CONTEXT Context
+VOID SetupDeleteBuildZip(
+    _Inout_ PPH_SETUP_CONTEXT Context
     );
 
 // extract.c
@@ -363,6 +428,14 @@ VOID SetupSetProgressValue(
 
 _Function_class_(USER_THREAD_START_ROUTINE)
 NTSTATUS CALLBACK SetupExtractBuild(
+    _In_ PPH_SETUP_CONTEXT Context
+    );
+
+VOID SetupFinalizeStagedFiles(
+    _In_ PPH_SETUP_CONTEXT Context
+    );
+
+VOID SetupRollbackStagedFiles(
     _In_ PPH_SETUP_CONTEXT Context
     );
 

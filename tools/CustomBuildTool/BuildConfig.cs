@@ -28,7 +28,7 @@ namespace CustomBuildTool
         /// Currently active channels are:
         /// - "release" (0): Stable release channel
         /// - "canary" (2): Canary/testing channel
-        /// 
+        ///
         /// N.B. Order is important, SortedDictionary is used on purpose.
         /// </remarks>
         public static readonly SortedDictionary<string, int> Build_Channels = new SortedDictionary<string, int>(StringComparer.OrdinalIgnoreCase)
@@ -50,13 +50,9 @@ namespace CustomBuildTool
         public static readonly ImmutableArray<string> Build_Sdk_Directories =
         [
             "sdk",
-            "sdk\\include",
             "sdk\\dbg\\amd64",
             "sdk\\dbg\\i386",
             "sdk\\dbg\\arm64",
-            "sdk\\lib\\amd64",
-            "sdk\\lib\\i386",
-            "sdk\\lib\\arm64",
             //"sdk\\samples\\SamplePlugin",
             //"sdk\\samples\\SamplePlugin\\bin\\Release32"
         ];
@@ -91,6 +87,7 @@ namespace CustomBuildTool
         //    "ntpoapi.h",
         //    "ntpsapi.h",
         //    "ntregapi.h",
+        //    "ntnsi.h",
         //    "ntrtl.h",
         //    "ntsam.h",
         //    "ntseapi.h",
@@ -133,8 +130,12 @@ namespace CustomBuildTool
             "fastlock.h",
             "filestream.h",
             "graph.h",
+            "graphstyle.h",
+            "graphprp.h",
+            "graphscroll.h",
             "guisup.h",
             "guisupview.h",
+            "treehdr.h",
             "hexedit.h",
             "hndlinfo.h",
             "json.h",
@@ -148,32 +149,37 @@ namespace CustomBuildTool
             "phbasesup.h",
             "phconfig.h",
             "phconsole.h",
+            "phcrypt.h",
             "phdata.h",
             "phfirmware.h",
             "phnative.h",
             "phnativeinl.h",
             "phnet.h",
+            "phregex.h",
             "phsup.h",
             "phutil.h",
             "provider.h",
             "queuedlock.h",
             "ref.h",
             "searchbox.h",
+            "searchnew.h",
             "secedit.h",
             "settings.h",
+            "strsrch.h",
             "svcsup.h",
             "symprv.h",
+            "tabnew.h",
             "templ.h",
             "trace.h",
             "treenew.h",
             "verify.h",
+            "webview.h",
             "workqueue.h"
         ];
 
         /// <summary>
         /// An immutable array containing the header filenames for the kphlib (Kernel System Informer) library build.
         /// </summary>
-        /// <remarks>
         public static readonly ImmutableArray<string> Build_Kphlib_Headers =
         [
             "kphapi.h",

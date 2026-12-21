@@ -34,47 +34,41 @@ REM ----------------------------------------------------------------------------
 call :FindVisualStudio
 if errorlevel 1 exit /b %errorlevel%
 
+REM Detect if ARM64 toolchain is available in the current Visual Studio installation.
 call :DetectArm64Support
 if errorlevel 1 exit /b %errorlevel%
 
-if /i "%VS_ARM64_SUPPORT%"=="true" (
-    set "VCVARS_ARCH=amd64_arm64"
-)
+REM Target ARM64 when supported; the host toolset is picked from the machine arch.
+if /i "%VS_ARM64_SUPPORT%"=="true" (call :ResolveVcVarsArch arm64) else (call :ResolveVcVarsArch x64)
 
+REM Initialize the Visual Studio build environment for the selected architecture.
 call :SetupVcVars "%VCVARS_ARCH%"
 if errorlevel 1 exit /b %errorlevel%
 
-call :RunMsBuild "SystemInformer.sln" "Debug" "Win32" "SystemInformer.sln [Debug32]"
-if errorlevel 1 exit /b %errorlevel%
-call :RunMsBuild "SystemInformer.sln" "Debug" "x64" "SystemInformer.sln [Debug64]"
-if errorlevel 1 exit /b %errorlevel%
-call :RunMsBuild "Plugins\Plugins.sln" "Debug" "Win32" "Plugins.sln [Debug32]"
-if errorlevel 1 exit /b %errorlevel%
-call :RunMsBuild "Plugins\Plugins.sln" "Debug" "x64" "Plugins.sln [Debug64]"
-if errorlevel 1 exit /b %errorlevel%
+REM Set the list of platforms to build for. Add ARM64 if supported.
+set "PLATFORMS=Win32;x64"
+if /i "%VS_ARM64_SUPPORT%"=="true" set "PLATFORMS=Win32;x64;ARM64"
 
-if /i "%VS_ARM64_SUPPORT%"=="true" (
-    call :RunMsBuild "SystemInformer.sln" "Debug" "ARM64" "SystemInformer.sln [DebugARM64]"
-    if errorlevel 1 exit /b !errorlevel!
-    call :RunMsBuild "Plugins\Plugins.sln" "Debug" "ARM64" "Plugins.sln [DebugARM64]"
-    if errorlevel 1 exit /b !errorlevel!
-)
+REM Build the core and plugin solutions for all selected platforms in Debug configuration.
+call :RunMsBuild "SystemInformer.sln" "%PLATFORMS%" "SystemInformer.sln [%PLATFORMS%]"
+if errorlevel 1 exit /b %errorlevel%
+call :RunMsBuild "Plugins\Plugins.sln" "%PLATFORMS%" "Plugins.sln [%PLATFORMS%]"
+if errorlevel 1 exit /b %errorlevel%
 
 exit /b 0
 
 REM -----------------------------------------------------------------------------
 REM Function: RunMsBuild
-REM Description: Rebuilds one solution/configuration/platform combination.
+REM Description: Rebuilds a solution across the configured platform matrix in a single MSBuild call.
 REM Parameters:
 REM   %~1 - Solution path.
-REM   %~2 - Build configuration.
-REM   %~3 - Build platform.
-REM   %~4 - Friendly label shown in output.
+REM   %~2 - Semicolon-separated platform list (e.g. "Win32;x64;ARM64").
+REM   %~3 - Friendly label shown in output.
 REM -----------------------------------------------------------------------------
 :RunMsBuild
 echo:
-echo Building %~4
-msbuild /m %~1 -t:rebuild -p:Configuration=%~2 -p:Platform=%~3 -verbosity:%TLV%
+echo Building %~3
+msbuild -mt -p:UseClStructuredOutput=false -t:All -p:TargetConfigurations="Debug;Release" -p:TargetPlatforms="%~2" -p:RestoreUseStaticGraphEvaluation=true -p:CopyRetryCount=10 -p:CopyRetryDelayMilliseconds=200 -verbosity:%TLV% /m /graph %~1
 exit /b %errorlevel%
 
 REM -----------------------------------------------------------------------------
@@ -119,6 +113,37 @@ if /i "%EnterpriseWDK%"=="true" (
 if not exist "%VSWHERE%" exit /b 0
 for /f "usebackq tokens=*" %%a in (`call "%VSWHERE%" -latest -prerelease -products * -requires "Microsoft.VisualStudio.Component.VC.Tools.ARM64" -property installationPath`) do (
    set "VS_ARM64_SUPPORT=true"
+)
+exit /b 0
+
+REM -----------------------------------------------------------------------------
+REM Function: ResolveVcVarsArch
+REM Description: Resolves the vcvarsall argument for the requested target, using
+REM              the native host toolset (amd64 or arm64) when it is installed.
+REM Parameters:
+REM   %~1 - Target architecture (x86, x64, arm64).
+REM Sets:
+REM   VCVARS_HOST - Host toolset selected for vcvarsall (amd64 or arm64).
+REM   VCVARS_ARCH - vcvarsall architecture argument (e.g. amd64, arm64_x64).
+REM -----------------------------------------------------------------------------
+:ResolveVcVarsArch
+set "VCVARS_HOST=amd64"
+set "VCVARS_TARGET=%~1"
+if /i "%VCVARS_TARGET%"=="amd64" set "VCVARS_TARGET=x64"
+if /i "%VCVARS_TARGET%"=="win32" set "VCVARS_TARGET=x86"
+REM PROCESSOR_ARCHITEW6432 reports the real machine arch when the shell is emulated.
+set "VCVARS_MACHINE=%PROCESSOR_ARCHITECTURE%"
+if defined PROCESSOR_ARCHITEW6432 set "VCVARS_MACHINE=%PROCESSOR_ARCHITEW6432%"
+if /i "%VCVARS_MACHINE%"=="ARM64" (
+    REM Only select the ARM64-hosted toolset when Visual Studio has it installed.
+    for /d %%D in ("%VSINSTALLPATH%\VC\Tools\MSVC\*") do (
+        if exist "%%~D\bin\Hostarm64\" set "VCVARS_HOST=arm64"
+    )
+)
+if /i "%VCVARS_HOST%"=="arm64" (
+    if /i "%VCVARS_TARGET%"=="arm64" (set "VCVARS_ARCH=arm64") else (set "VCVARS_ARCH=arm64_%VCVARS_TARGET%")
+) else (
+    if /i "%VCVARS_TARGET%"=="x64" (set "VCVARS_ARCH=amd64") else (set "VCVARS_ARCH=amd64_%VCVARS_TARGET%")
 )
 exit /b 0
 

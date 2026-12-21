@@ -29,6 +29,9 @@
     <ClCompile Include="emenu.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="emenudx.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="error.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -47,6 +50,9 @@
     <ClCompile Include="graph.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="graphstyle.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="guisup.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -63,6 +69,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="kph.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="mapclr.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="mapimg.c">
@@ -110,6 +119,12 @@
     <ClCompile Include="filepool.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="tabnew.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="Controls\propwnd.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="treenew.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -129,6 +144,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="util.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="phcrypt.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="settings.c">
@@ -242,6 +260,12 @@
     <ClCompile Include="base64.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="Controls\graphbar.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="graphscroll.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\circbuf.h">
@@ -272,6 +296,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\graph.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="include\graphstyle.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\guisupp.h">
@@ -334,6 +361,15 @@
     <ClInclude Include="include\filepoolp.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="include\tabnew.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="include\tabnewp.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="include\graphprp.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="include\treenew.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -356,6 +392,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\workqueue.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="include\mapclr.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\mapimg.h">
@@ -398,6 +437,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\svcsup.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="include\phcrypt.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\phutil.h">
@@ -470,6 +512,12 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\base64.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="include\graphbar.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="include\graphscroll.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

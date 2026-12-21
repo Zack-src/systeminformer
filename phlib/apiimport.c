@@ -6,20 +6,13 @@
  * Authors:
  *
  *     wj32    2015
- *     dmex    2019-2024
+ *     dmex    2019-2026
  *
  */
 
 #include <ph.h>
-
-#include <mapldr.h>
-#include <sddl.h>
-#include <shlwapi.h>
-#include <userenv.h>
-#include <ntuser.h>
-#include <xmllite.h>
-
 #include <apiimport.h>
+#include <mapldr.h>
 
 /**
  * Imports a procedure from a specified module.
@@ -171,6 +164,7 @@ PH_DEFINE_IMPORT(L"ntdll.dll", NtCompareObjects);
 PH_DEFINE_IMPORT(L"ntdll.dll", NtCreateTimer2);
 PH_DEFINE_IMPORT(L"ntdll.dll", NtMapViewOfSectionEx);
 PH_DEFINE_IMPORT(L"ntdll.dll", NtSetTimer2);
+PH_DEFINE_IMPORT(L"ntdll.dll", NtAlpcConnectPortEx);
 
 PH_DEFINE_IMPORT_NATIVE(L"ntdll.dll", NtSetInformationVirtualMemory);
 PH_DEFINE_IMPORT(L"ntdll.dll", LdrSystemDllInitBlock);
@@ -185,6 +179,13 @@ PH_DEFINE_IMPORT(L"ntdll.dll", RtlGetTokenNamedObjectPath);
 PH_DEFINE_IMPORT(L"ntdll.dll", RtlGetAppContainerNamedObjectPath);
 PH_DEFINE_IMPORT(L"ntdll.dll", RtlGetAppContainerSidType);
 PH_DEFINE_IMPORT(L"ntdll.dll", RtlGetAppContainerParent);
+PH_DEFINE_IMPORT(L"ntdll.dll", RtlLoadString);
+PH_DEFINE_IMPORT(L"ntdll.dll", RtlStringFromGUIDEx);
+PH_DEFINE_IMPORT(L"ntdll.dll", RtlInitializeCorrelationVector);
+PH_DEFINE_IMPORT(L"ntdll.dll", RtlIncrementCorrelationVector);
+PH_DEFINE_IMPORT(L"ntdll.dll", RtlExtendCorrelationVector);
+PH_DEFINE_IMPORT(L"ntdll.dll", RtlValidateCorrelationVector);
+
 
 PH_DEFINE_IMPORT(L"ntdll.dll", PssNtCaptureSnapshot);
 PH_DEFINE_IMPORT(L"ntdll.dll", PssNtQuerySnapshot);
@@ -216,6 +217,7 @@ PH_DEFINE_IMPORT(L"user32.dll", ConsoleControl);
 PH_DEFINE_IMPORT(L"user32.dll", GetCurrentInputMessageSource);
 PH_DEFINE_IMPORT(L"user32.dll", GetCIMSSM);
 PH_DEFINE_IMPORT(L"user32.dll", SetCoalescableTimer);
+PH_DEFINE_IMPORT(L"win32u.dll", NtGdiGetEntry);
 PH_DEFINE_IMPORT(L"win32u.dll", NtUserBuildHwndList);
 
 PH_DEFINE_IMPORT(L"xmllite.dll", CreateXmlReader);

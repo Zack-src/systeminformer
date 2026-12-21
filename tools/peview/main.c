@@ -6,13 +6,68 @@
  * Authors:
  *
  *     wj32    2010
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
 #include <peview.h>
+#include <shellapi.h>
+#include <treehdr.h>
 
 PPH_STRING PvFileName = NULL;
+LARGE_INTEGER PvFileLastAccessTime;
+
+_Function_class_(PH_ENUM_DIRECTORY_FILE)
+static BOOLEAN NTAPI PvpCaptureFileLastAccessTimeCallback(
+    _In_ HANDLE RootDirectory,
+    _In_ PVOID Information,
+    _In_opt_ PVOID Context
+    )
+{
+    PFILE_DIRECTORY_INFORMATION directoryInfo = Information;
+    PLARGE_INTEGER lastAccessTime = Context;
+
+    *lastAccessTime = directoryInfo->LastAccessTime;
+    return FALSE;
+}
+
+static VOID PvpCaptureFileLastAccessTime(
+    _In_ PPH_STRING FileName
+    )
+{
+    PPH_STRING fullPath;
+    ULONG fileNameIndex;
+
+    PvFileLastAccessTime.QuadPart = 0;
+
+    if (!NT_SUCCESS(PhGetFullPath(PhGetString(FileName), &fullPath, &fileNameIndex)))
+        return;
+
+    if (fileNameIndex != ULONG_MAX)
+    {
+        PPH_STRING directoryPath = PhSubstring(fullPath, 0, fileNameIndex);
+        PH_STRINGREF fileName;
+        HANDLE directoryHandle;
+
+        PhInitializeStringRef(&fileName, fullPath->Buffer + fileNameIndex);
+
+        if (NT_SUCCESS(PhOpenFileWin32(
+            &directoryHandle,
+            PhGetString(directoryPath),
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+            )))
+        {
+            PhEnumDirectoryFile(directoryHandle, &fileName, PvpCaptureFileLastAccessTimeCallback, &PvFileLastAccessTime);
+            NtClose(directoryHandle);
+        }
+
+        PhDereferenceObject(directoryPath);
+    }
+
+    PhDereferenceObject(fullPath);
+}
 
 BOOLEAN PvInitializeExceptionPolicy(
     VOID
@@ -42,21 +97,20 @@ NTSTATUS PvpConnectKph(
 
     // TODO: get the current configured port name from the main binary, settings aren't shared.
     //if (PhIsNullOrEmptyString(portName = PhGetStringSetting(L"KsiPortName")))
-        PhMoveReference(&portName, PhCreateString(KPH_PORT_NAME));
-
+    portName = PhCreateString(KPH_PORT_NAME);
     status = KphCommsStart(&portName->sr, NULL, 0);
-
     PhDereferenceObject(portName);
 
     return status;
 }
 
-NTSTATUS PvpInitializeMutant()
+NTSTATUS PvInitializeMutant(
+    VOID
+    )
 {
+    NTSTATUS status;
     HANDLE mutantHandle;
-    OBJECT_ATTRIBUTES objectAttributes;
-    UNICODE_STRING objectName;
-    PH_STRINGREF objectNameSr;
+    PH_STRINGREF objectName;
     SIZE_T returnLength;
     WCHAR formatBuffer[PH_INT64_STR_LEN_1];
     PH_FORMAT format[2];
@@ -76,28 +130,18 @@ NTSTATUS PvpInitializeMutant()
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    objectNameSr.Length = returnLength - sizeof(UNICODE_NULL);
-    objectNameSr.Buffer = formatBuffer;
+    objectName.Length = returnLength - sizeof(UNICODE_NULL);
+    objectName.Buffer = formatBuffer;
 
-    if (!PhStringRefToUnicodeString(&objectNameSr, &objectName))
-        return STATUS_NAME_TOO_LONG;
-
-    InitializeObjectAttributes(
-        &objectAttributes,
-        &objectName,
-        OBJ_CASE_INSENSITIVE,
-        PhGetNamespaceHandle(),
-        NULL
-        );
-
-    NtCreateMutant(
+    status = PhCreateMutant(
         &mutantHandle,
         MUTANT_QUERY_STATE,
-        &objectAttributes,
+        PhGetNamespaceHandle2(),
+        &objectName,
         TRUE
         );
 
-    return STATUS_SUCCESS;
+    return status;
 }
 
 INT WINAPI wWinMain(
@@ -118,7 +162,7 @@ INT WINAPI wWinMain(
     if (!PvInitializeExceptionPolicy())
         return 1;
 
-    PvpInitializeMutant();
+    PvInitializeMutant();
 
 #ifndef DEBUG
     if (PhIsExecutingInWow64())
@@ -142,7 +186,10 @@ INT WINAPI wWinMain(
     PhGuiSupportInitialization();
     PhSettingsInitialization();
     PvInitializeSettings();
+    PvInitializeTheme();
     PvPropInitialization();
+    PhScrollNewWindowInitialization();
+    PhHeaderNewInitialization();
     PhTreeNewInitialization();
     PvInitializeSuperclassControls();
     PvpConnectKph();
@@ -161,58 +208,18 @@ INT WINAPI wWinMain(
 
     if (!PvFileName)
     {
-        static PH_FILETYPE_FILTER filters[] =
-        {
-            { L"Supported files (*.exe;*.dll;*.com;*.ocx;*.sys;*.scr;*.cpl;*.ax;*.acm;*.lib;*.winmd;*.mui;*.mun;*.efi;*.pdb)", L"*.exe;*.dll;*.com;*.ocx;*.sys;*.scr;*.cpl;*.ax;*.acm;*.lib;*.winmd;*.mui;*.mun;*.efi;*.pdb" },
-            { L"All files (*.*)", L"*.*" }
-        };
-        PVOID fileDialog;
-
         if (!SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
             return 1;
 
-        fileDialog = PhCreateOpenFileDialog();
-        PhSetFileDialogOptions(fileDialog, PH_FILEDIALOG_SHOWHIDDEN | PH_FILEDIALOG_NOPATHVALIDATE);
-        PhSetFileDialogFilter(fileDialog, filters, RTL_NUMBER_OF(filters));
-
-        if (PhShowFileDialog(NULL, fileDialog))
-        {
-            if (PvFileName = PhGetFileDialogFileName(fileDialog))
-            {
-#ifndef DEBUG
-                PPH_STRING applicationFileName;
-
-                if (applicationFileName = PhGetApplicationFileNameWin32())
-                {
-                    PhMoveReference(&PvFileName, PhConcatStrings(3, L"\"", PvFileName->Buffer, L"\""));
-
-                    AllowSetForegroundWindow(ASFW_ANY);
-
-                    if (NT_SUCCESS(PhShellExecuteEx(
-                        NULL,
-                        PhGetString(applicationFileName),
-                        PvFileName->Buffer,
-                        NULL,
-                        SW_SHOWNORMAL,
-                        PH_SHELL_EXECUTE_DEFAULT,
-                        0,
-                        NULL
-                        )))
-                    {
-                        PhExitApplication(STATUS_SUCCESS);
-                    }
-
-                    PhDereferenceObject(applicationFileName);
-                }
-#endif
-            }
-        }
-
-        PhFreeFileDialog(fileDialog);
+        if (!PvShowStartPage(nCmdShow))
+            return 1;
     }
 
     if (PhIsNullOrEmptyString(PvFileName))
+    {
+        PvStartPageFinishLoading();
         return 1;
+    }
 
     // Note: Resolve the filename when we're passed a native device prefix (dmex)
     PhMoveReference(&PvFileName, PhGetFileName(PvFileName));
@@ -242,14 +249,24 @@ INT WINAPI wWinMain(
             PhMoveReference(&PvFileName, targetFileName);
     }
 
+    PvAddRecentFile(PvFileName);
+
     if (PhEndsWithString2(PvFileName, L".lib", TRUE))
+    {
+        PvStartPageFinishLoading();
         PvLibProperties();
+    }
     else if (PhEndsWithString2(PvFileName, L".pdb", TRUE))
+    {
+        PvStartPageFinishLoading();
         PvPdbProperties();
+    }
     else
     {
         NTSTATUS status;
         HANDLE fileHandle;
+
+        PvpCaptureFileLastAccessTime(PvFileName);
 
         status = PhCreateFileWin32(
             &fileHandle,
@@ -258,7 +275,7 @@ INT WINAPI wWinMain(
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT
             );
 
         if (status == STATUS_IO_REPARSE_TAG_NOT_HANDLED)
@@ -268,6 +285,7 @@ INT WINAPI wWinMain(
             if (targetFileName = PvResolveReparsePointTarget(PvFileName))
             {
                 PhMoveReference(&PvFileName, targetFileName);
+                PvpCaptureFileLastAccessTime(PvFileName);
             }
 
             status = PhCreateFileWin32(
@@ -277,7 +295,7 @@ INT WINAPI wWinMain(
                 FILE_ATTRIBUTE_NORMAL,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 FILE_OPEN,
-                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT
                 );
         }
 
@@ -297,12 +315,16 @@ INT WINAPI wWinMain(
                 case IMAGE_DOS_SIGNATURE:
                     {
                         if (PhGetIntegerSetting(L"EnableLegacyPropertiesDialog"))
+                        {
+                            PvStartPageFinishLoading();
                             PvPeProperties();
+                        }
                         else
                             PvShowPePropertiesWindow();
                     }
                     break;
                 case IMAGE_ELF_SIGNATURE:
+                    PvStartPageFinishLoading();
                     PvExlfProperties();
                     break;
                 default:
@@ -316,6 +338,7 @@ INT WINAPI wWinMain(
 
         if (!NT_SUCCESS(status))
         {
+            PvStartPageFinishLoading();
             if (status == STATUS_IMAGE_SUBSYSTEM_NOT_PRESENT)
                 PhShowError2(NULL, L"Unable to load the file.", L"%s", L"PE Viewer does not support this image type.");
             else
@@ -323,6 +346,7 @@ INT WINAPI wWinMain(
         }
     }
 
+    PvStartPageFinishLoading();
     PvSaveSettings();
 
     return 0;

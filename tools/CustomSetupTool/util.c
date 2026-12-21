@@ -40,10 +40,168 @@ CONST PH_STRINGREF UninstallKeyNames[] =
 };
 CONST PH_STRINGREF AppPathsKeyName = PH_STRINGREF_INIT(L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\SystemInformer.exe");
 CONST PH_STRINGREF TaskmgrIfeoKeyName = PH_STRINGREF_INIT(L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe");
+CONST PH_STRINGREF LaunchTMIfeoKeyName = PH_STRINGREF_INIT(L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\LaunchTM.exe");
 CONST PH_STRINGREF SystemInformerIfeoKeyName = PH_STRINGREF_INIT(L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\SystemInformer.exe");
 CONST PH_STRINGREF AppCompatFlagsLayersKeyName = PH_STRINGREF_INIT(L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers");
 CONST PH_STRINGREF CurrentUserRunKeyName = PH_STRINGREF_INIT(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 CONST PH_STRINGREF LocalDumpsKeyName = PH_STRINGREF_INIT(L"Software\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps");
+
+/**
+ * Joins an array of string references into a single registry path string.
+ *
+ * \param Strings An array of PH_STRINGREF structures to join.
+ * \param Count The number of elements in the Strings array.
+ *
+ * \return A newly allocated PPH_STRING containing the joined path.
+ * The caller is responsible for freeing it with PhDereferenceObject.
+ */
+PPH_STRING PhBuildRegistryPath(
+    _In_reads_(Count) PPH_STRINGREF Strings,
+    _In_ ULONG Count
+    )
+{
+    CONST PH_STRINGREF baseKeyNames[] =
+    {
+        PH_STRINGREF_INIT(L"Software"),
+        PH_STRINGREF_INIT(L"Microsoft"),
+        PH_STRINGREF_INIT(L"Windows"),
+        PH_STRINGREF_INIT(L"CurrentVersion")
+    };
+    CONST PH_STRINGREF separator = PH_STRINGREF_INIT(L"\\");
+    PPH_STRING string;
+    SIZE_T length;
+    SIZE_T i;
+    PCHAR buffer;
+
+    if (Count == 0)
+    {
+        return PhReferenceEmptyString();
+    }
+
+    length = 0;
+
+    // Calculate total buffer size required (in bytes)
+    for (i = 0; i < Count; i++)
+    {
+        length += Strings[i].Length;
+    }
+
+    // Add size for the separators
+
+    if (Count > 1)
+    {
+        length += separator.Length * (Count - 1);
+    }
+
+    // Allocate the string directly
+
+    string = PhCreateStringEx(NULL, length);
+    buffer = (PCHAR)string->Buffer;
+
+    // Construct the final string
+
+    for (i = 0; i < Count; i++)
+    {
+        memcpy(buffer, Strings[i].Buffer, Strings[i].Length);
+        buffer += Strings[i].Length;
+
+        // Append separator if not the last element
+
+        if (i != Count - 1)
+        {
+            memcpy(buffer, separator.Buffer, separator.Length);
+            buffer += separator.Length;
+        }
+    }
+
+    return string;
+}
+
+PPH_STRING SetupGetRegisteredStartMenuFolder(
+    _Out_ PBOOLEAN CreateShortcuts
+    )
+{
+    PPH_STRING folderName = NULL;
+
+    *CreateShortcuts = FALSE;
+
+    for (ULONG i = 0; i < RTL_NUMBER_OF(UninstallKeyNames); i++)
+    {
+        HANDLE keyHandle;
+
+        if (NT_SUCCESS(PhOpenKey(
+            &keyHandle,
+            KEY_READ | KEY_WOW64_64KEY,
+            PH_KEY_LOCAL_MACHINE,
+            &UninstallKeyNames[i],
+            0
+            )))
+        {
+            folderName = PhQueryRegistryStringZ(keyHandle, L"StartMenuFolder");
+
+            if (folderName)
+            {
+                *CreateShortcuts = !!PhQueryRegistryUlongZ(keyHandle, L"CreateStartMenuShortcuts");
+            }
+
+            NtClose(keyHandle);
+            break;
+        }
+    }
+
+    return folderName;
+}
+
+VOID SetupInitializeShortcutOptions(
+    _Inout_ PPH_SETUP_CONTEXT Context
+    )
+{
+    PPH_STRING previousInstallPath;
+    PPH_STRING currentInstallPath;
+    PPH_STRING shortcutPath;
+    PPH_STRING registeredFolderName;
+    BOOLEAN registeredCreateShortcuts;
+
+    if (Context->SetupShortcutOptionsInitialized)
+        return;
+
+    Context->SetupShortcutOptionsInitialized = TRUE;
+    previousInstallPath = GetApplicationInstallPath();
+    currentInstallPath = SetupCreateFullPath(Context->SetupInstallPath, L"");
+    registeredFolderName = SetupGetRegisteredStartMenuFolder(&registeredCreateShortcuts);
+
+    if (!PhIsNullOrEmptyString(previousInstallPath) &&
+        !PhIsNullOrEmptyString(currentInstallPath) &&
+        PhEqualStringRef(&previousInstallPath->sr, &currentInstallPath->sr, TRUE))
+    {
+        Context->SetupCreateStartMenuShortcuts = FALSE;
+        Context->SetupCreateDesktopShortcut = FALSE;
+
+        if (registeredFolderName)
+        {
+            PhSetReference(&Context->SetupStartMenuFolderName, registeredFolderName);
+            PhSetReference(&Context->SetupPreviousStartMenuFolderName, registeredFolderName);
+            Context->SetupCreateStartMenuShortcuts = registeredCreateShortcuts;
+        }
+        else if (shortcutPath = PhGetKnownFolderPathZ(&FOLDERID_CommonPrograms, L"\\System Informer.lnk"))
+        {
+            if (PhDoesFileExistWin32(PhGetString(shortcutPath)))
+                Context->SetupCreateStartMenuShortcuts = TRUE;
+
+            PhDereferenceObject(shortcutPath);
+        }
+
+        if (shortcutPath = PhGetKnownFolderPathZ(&FOLDERID_PublicDesktop, L"\\System Informer.lnk"))
+        {
+            Context->SetupCreateDesktopShortcut = PhDoesFileExistWin32(PhGetString(shortcutPath));
+            PhDereferenceObject(shortcutPath);
+        }
+    }
+
+    PhClearReference(&previousInstallPath);
+    PhClearReference(&currentInstallPath);
+    PhClearReference(&registeredFolderName);
+}
 
 /**
  * Deletes the uninstall keys for System Informer.
@@ -56,7 +214,7 @@ VOID SetupDeleteUninstallKey(
     {
         HANDLE keyHandle;
 
-        if (NT_SUCCESS(PhOpenKey(
+        if (i != PH_RELEASE_CHANNEL_ID && NT_SUCCESS(PhOpenKey(
             &keyHandle,
             DELETE | KEY_WOW64_64KEY,
             PH_KEY_LOCAL_MACHINE,
@@ -82,8 +240,34 @@ NTSTATUS SetupCreateUninstallKey(
 {
     NTSTATUS status;
     HANDLE keyHandle;
+    PH_IMAGE_VERSION_INFO versionInfo = { 0 };
+    PPH_STRING applicationPath;
+    PPH_STRING applicationNtPath;
 
     SetupDeleteUninstallKey();
+
+    applicationPath = SetupCreateFullPath(Context->SetupInstallPath, L"\\SystemInformer.exe");
+
+    if (!applicationPath)
+        return STATUS_NO_MEMORY;
+
+    applicationNtPath = PhDosPathNameToNtPathName(&applicationPath->sr);
+    PhDereferenceObject(applicationPath);
+
+    if (!applicationNtPath)
+        return STATUS_OBJECT_PATH_NOT_FOUND;
+
+    status = PhInitializeImageVersionInfoEx(&versionInfo, &applicationNtPath->sr, FALSE);
+    PhDereferenceObject(applicationNtPath);
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (!versionInfo.FileVersion)
+    {
+        PhDeleteImageVersionInfo(&versionInfo);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
 
     status = PhCreateKey(
         &keyHandle,
@@ -98,7 +282,6 @@ NTSTATUS SetupCreateUninstallKey(
     if (NT_SUCCESS(status))
     {
         PPH_STRING string;
-        PH_FORMAT format[7];
 
         PhSetValueKeyString2Z(keyHandle, L"DisplayName", L"System Informer");
         PhSetValueKeyString2Z(keyHandle, L"HelpLink", L"https://system-informer.com/"); // package manager (winget) consistency (jxy-s)
@@ -106,29 +289,29 @@ NTSTATUS SetupCreateUninstallKey(
 
         string = SetupCreateFullPath(Context->SetupInstallPath, L"\\systeminformer.exe,0");
         PhSetValueKeyStringZ(keyHandle, L"DisplayIcon", &string->sr);
-
-        PhInitFormatU(&format[0], PHAPP_VERSION_MAJOR);
-        PhInitFormatC(&format[1], L'.');
-        PhInitFormatU(&format[2], PHAPP_VERSION_MINOR);
-        PhInitFormatC(&format[3], L'.');
-        PhInitFormatU(&format[4], PHAPP_VERSION_BUILD);
-        PhInitFormatC(&format[5], L'.');
-        PhInitFormatU(&format[6], PHAPP_VERSION_REVISION);
-        string = PhFormat(format, RTL_NUMBER_OF(format), 10);
-        PhSetValueKeyStringZ(keyHandle, L"DisplayVersion", &string->sr);
+        PhSetValueKeyStringZ(keyHandle, L"DisplayVersion", &versionInfo.FileVersion->sr);
+        PhClearReference(&string);
 
         string = SetupCreateFullPath(Context->SetupInstallPath, L"");
         PhSetValueKeyStringZ(keyHandle, L"InstallLocation", &string->sr);
+        PhClearReference(&string);
+
+        PhSetValueKeyStringZ(keyHandle, L"StartMenuFolder", &Context->SetupStartMenuFolderName->sr);
+        PhSetValueKeyUlong(keyHandle, L"CreateStartMenuShortcuts", Context->SetupCreateStartMenuShortcuts);
 
         string = SetupCreateFullPath(Context->SetupInstallPath, L"\\systeminformer-setup.exe");
-        PhMoveReference(&string, PhFormatString(L"\"%s\" -uninstall", PhGetString(string)));
+        PhMoveReference(&string, PhQuoteCommandLine(&string->sr, TRUE));
+        PhMoveReference(&string, PhConcatStrings2(PhGetString(string), L" -uninstall"));
         PhSetValueKeyStringZ(keyHandle, L"UninstallString", &string->sr);
+        PhClearReference(&string);
 
         PhSetValueKeyUlong(keyHandle, L"NoModify", TRUE);
         PhSetValueKeyUlong(keyHandle, L"NoRepair", TRUE);
 
         NtClose(keyHandle);
     }
+
+    PhDeleteImageVersionInfo(&versionInfo);
 
     return status;
 }
@@ -146,16 +329,23 @@ PPH_STRING SetupFindInstallDirectory(
 
     if (PhIsNullOrEmptyString(setupInstallPath))
     {
-        static CONST PH_STRINGREF programW6432 = PH_STRINGREF_INIT(L"%ProgramW6432%\\SystemInformer\\");
-        static CONST PH_STRINGREF programFiles = PH_STRINGREF_INIT(L"%ProgramFiles%\\SystemInformer\\");
-        SYSTEM_INFO info;
-
-        GetNativeSystemInfo(&info);
-
-        if (info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64)
-            setupInstallPath = PhExpandEnvironmentStrings(&programW6432);
+#if defined(_M_AMD64) || defined(_M_ARM64)
+        setupInstallPath = PhGetKnownFolderPathZ(&FOLDERID_ProgramFiles, L"\\SystemInformer\\");
+#elif defined(_M_IX86)
+        if (PhIsExecutingInWow64())
+        {
+            // 32-bit process on 64-bit
+            //setupInstallPath = PhExpandEnvironmentStringsZ(L"%ProgramW6432%\\SystemInformer\\");
+            setupInstallPath = PhCreateString(L"C:\\Program Files\\SystemInformer\\");
+        }
         else
-            setupInstallPath = PhExpandEnvironmentStrings(&programFiles);
+        {
+            // 32-bit only
+            setupInstallPath = PhGetKnownFolderPathZ(&FOLDERID_ProgramFiles, L"\\SystemInformer\\");
+        }
+#else
+#error Unsupported architecture
+#endif
     }
 
     if (PhIsNullOrEmptyString(setupInstallPath))
@@ -637,6 +827,7 @@ VOID SetupDeleteWindowsOptions(
         NtClose(keyHandle);
     }
 
+    SetupDeleteLaunchTMDebuggerIfeo();
     SetupDeleteAppCompatFlagsLayersEntry();
 
     if (NT_SUCCESS(PhOpenKey(
@@ -653,12 +844,13 @@ VOID SetupDeleteWindowsOptions(
 }
 
 /**
- * Checks if the Task Manager Image File Execution Options key has a debugger value.
+ * Checks if an Image File Execution Options key has a System Informer debugger value.
  *
- * \return TRUE if a debugger value exists, otherwise FALSE.
+ * \param KeyName The IFEO key name.
+ * \return TRUE if a System Informer debugger value exists, otherwise FALSE.
  */
-BOOLEAN SetupHasTaskMgrDebuggerIfeo(
-    VOID
+BOOLEAN SetupHasDebuggerIfeo(
+    _In_ PCPH_STRINGREF KeyName
     )
 {
     BOOLEAN hasDebugger = FALSE;
@@ -668,22 +860,92 @@ BOOLEAN SetupHasTaskMgrDebuggerIfeo(
         &keyHandle,
         KEY_READ | KEY_WOW64_64KEY,
         PH_KEY_LOCAL_MACHINE,
-        &TaskmgrIfeoKeyName,
+        KeyName,
         0
         )))
     {
+        static CONST PH_STRINGREF fileName = PH_STRINGREF_INIT(L"\\SystemInformer.exe");
         PPH_STRING debuggerValue;
 
         debuggerValue = PhQueryRegistryStringZ(keyHandle, L"Debugger");
 
+        // A debugger belonging to another application is not ours to report or re-create.
+
         if (!PhIsNullOrEmptyString(debuggerValue))
-            hasDebugger = TRUE;
+            hasDebugger = PhFindStringInStringRef(&debuggerValue->sr, &fileName, TRUE) != SIZE_MAX;
 
         PhClearReference(&debuggerValue);
         NtClose(keyHandle);
     }
 
     return hasDebugger;
+}
+
+/**
+ * Creates an Image File Execution Options debugger value pointing to System Informer.
+ *
+ * \param Context The setup context.
+ * \param KeyName The IFEO key name.
+ * \return Successful or errant status.
+ */
+NTSTATUS SetupCreateDebuggerIfeo(
+    _In_ PPH_SETUP_CONTEXT Context,
+    _In_ PCPH_STRINGREF KeyName
+    )
+{
+    NTSTATUS status;
+    HANDLE keyHandle;
+
+    status = PhCreateKey(
+        &keyHandle,
+        KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+        PH_KEY_LOCAL_MACHINE,
+        KeyName,
+        OBJ_OPENIF,
+        0,
+        NULL
+        );
+
+    if (NT_SUCCESS(status))
+    {
+        PPH_STRING clientPathString;
+        PPH_STRING commandLineString;
+
+        if (clientPathString = SetupCreateFullPath(Context->SetupInstallPath, L"\\SystemInformer.exe"))
+        {
+            if (commandLineString = PhQuoteCommandLine(&clientPathString->sr, TRUE))
+            {
+                status = PhSetValueKeyStringZ(keyHandle, L"Debugger", &commandLineString->sr);
+                PhDereferenceObject(commandLineString);
+            }
+            else
+            {
+                status = STATUS_NO_MEMORY;
+            }
+
+            PhDereferenceObject(clientPathString);
+        }
+        else
+        {
+            status = STATUS_NO_MEMORY;
+        }
+
+        NtClose(keyHandle);
+    }
+
+    return status;
+}
+
+/**
+ * Checks if the Task Manager Image File Execution Options key has a debugger value.
+ *
+ * \return TRUE if a debugger value exists, otherwise FALSE.
+ */
+BOOLEAN SetupHasTaskMgrDebuggerIfeo(
+    VOID
+    )
+{
+    return SetupHasDebuggerIfeo(&TaskmgrIfeoKeyName);
 }
 
 /**
@@ -696,14 +958,157 @@ NTSTATUS SetupCreateTaskMgrDebuggerIfeo(
     _In_ PPH_SETUP_CONTEXT Context
     )
 {
+    return SetupCreateDebuggerIfeo(Context, &TaskmgrIfeoKeyName);
+}
+
+/**
+ * Checks if the LaunchTM Image File Execution Options key has a debugger value.
+ *
+ * \remarks LaunchTM.exe is started by Ctrl+Shift+Esc and the secure attention
+ * sequence menu and in turn launches taskmgr.exe.
+ * \return TRUE if a debugger value exists, otherwise FALSE.
+ */
+BOOLEAN SetupHasLaunchTMDebuggerIfeo(
+    VOID
+    )
+{
+    return SetupHasDebuggerIfeo(&LaunchTMIfeoKeyName);
+}
+
+/**
+ * Creates the LaunchTM Image File Execution Options debugger value.
+ *
+ * \param Context The setup context.
+ * \return Successful or errant status.
+ */
+NTSTATUS SetupCreateLaunchTMDebuggerIfeo(
+    _In_ PPH_SETUP_CONTEXT Context
+    )
+{
+    return SetupCreateDebuggerIfeo(Context, &LaunchTMIfeoKeyName);
+}
+
+/**
+ * Deletes the LaunchTM Image File Execution Options debugger value.
+ *
+ * \remarks Only the System Informer debugger value is removed, the key itself
+ * and any other options or third-party debuggers are left intact.
+ */
+VOID SetupDeleteLaunchTMDebuggerIfeo(
+    VOID
+    )
+{
+    HANDLE keyHandle;
+
+    if (!SetupHasDebuggerIfeo(&LaunchTMIfeoKeyName))
+        return;
+
+    if (NT_SUCCESS(PhOpenKey(
+        &keyHandle,
+        KEY_SET_VALUE | KEY_WOW64_64KEY,
+        PH_KEY_LOCAL_MACHINE,
+        &LaunchTMIfeoKeyName,
+        0
+        )))
+    {
+        PhDeleteValueKeyZ(keyHandle, L"Debugger");
+        NtClose(keyHandle);
+    }
+}
+
+typedef struct _SETUP_AUTORUN_QUERY_CONTEXT
+{
+    BOOLEAN Found;
+    BOOLEAN Hidden;
+} SETUP_AUTORUN_QUERY_CONTEXT, *PSETUP_AUTORUN_QUERY_CONTEXT;
+
+/**
+ * Callback for enumerating auto-run keys.
+ *
+ * \param RootDirectory The root directory handle.
+ * \param Information The key value full information.
+ * \param Context The query context.
+ * \return TRUE to continue enumeration, FALSE to stop.
+ */
+_Function_class_(PH_ENUM_KEY_CALLBACK)
+BOOLEAN NTAPI SetupQueryAutoRunKeyCallback(
+    _In_ HANDLE RootDirectory,
+    _In_ PKEY_VALUE_FULL_INFORMATION Information,
+    _In_opt_ PVOID Context
+    )
+{
+    if (Context && Information->Type == REG_SZ)
+    {
+        static CONST PH_STRINGREF fileName = PH_STRINGREF_INIT(L"\\SystemInformer.exe");
+        static CONST PH_STRINGREF hidden = PH_STRINGREF_INIT(L"-hide");
+        PSETUP_AUTORUN_QUERY_CONTEXT context = Context;
+        PH_STRINGREF value;
+
+        value.Length = Information->DataLength;
+        value.Buffer = PTR_ADD_OFFSET(Information, Information->DataOffset);
+
+        if (PhFindStringInStringRef(&value, &fileName, TRUE) != SIZE_MAX)
+        {
+            context->Found = TRUE;
+            context->Hidden = PhFindStringInStringRef(&value, &hidden, TRUE) != SIZE_MAX;
+
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+/**
+ * Checks if the startup entry that starts System Informer when the user logs on exists.
+ *
+ * \param Hidden Set to TRUE when the entry starts the application hidden.
+ * \return TRUE if a startup entry exists, otherwise FALSE.
+ */
+BOOLEAN SetupHasAutoRunEntry(
+    _Out_ PBOOLEAN Hidden
+    )
+{
+    SETUP_AUTORUN_QUERY_CONTEXT context = { 0 };
+    HANDLE keyHandle;
+
+    if (NT_SUCCESS(PhOpenKey(
+        &keyHandle,
+        KEY_READ,
+        PH_KEY_CURRENT_USER,
+        &CurrentUserRunKeyName,
+        0
+        )))
+    {
+        PhEnumerateValueKey(keyHandle, KeyValueFullInformation, SetupQueryAutoRunKeyCallback, &context);
+        NtClose(keyHandle);
+    }
+
+    *Hidden = context.Hidden;
+
+    return context.Found;
+}
+
+/**
+ * Creates the startup entry that starts System Informer when the user logs on.
+ *
+ * \param Context The setup context.
+ * \param Hidden TRUE to start the application hidden.
+ * \return Successful or errant status.
+ */
+NTSTATUS SetupCreateAutoRunEntry(
+    _In_ PPH_SETUP_CONTEXT Context,
+    _In_ BOOLEAN Hidden
+    )
+{
     NTSTATUS status;
     HANDLE keyHandle;
 
     status = PhCreateKey(
         &keyHandle,
-        KEY_ALL_ACCESS | KEY_WOW64_64KEY,
-        PH_KEY_LOCAL_MACHINE,
-        &TaskmgrIfeoKeyName,
+        KEY_WRITE,
+        PH_KEY_CURRENT_USER,
+        &CurrentUserRunKeyName,
         OBJ_OPENIF,
         0,
         NULL
@@ -711,6 +1116,7 @@ NTSTATUS SetupCreateTaskMgrDebuggerIfeo(
 
     if (NT_SUCCESS(status))
     {
+        static CONST PH_STRINGREF valueName = PH_STRINGREF_INIT(L"System Informer");
         PPH_STRING clientPathString;
         PPH_STRING value;
 
@@ -721,7 +1127,7 @@ NTSTATUS SetupCreateTaskMgrDebuggerIfeo(
             return STATUS_NO_MEMORY;
         }
 
-        value = PhFormatString(L"\"%s\"", PhGetString(clientPathString));
+        value = PhQuoteCommandLine(&clientPathString->sr, TRUE);
         if (!value)
         {
             PhDereferenceObject(clientPathString);
@@ -729,9 +1135,14 @@ NTSTATUS SetupCreateTaskMgrDebuggerIfeo(
             return STATUS_NO_MEMORY;
         }
 
-        status = PhSetValueKeyZ(
+        if (Hidden)
+        {
+            PhMoveReference(&value, PhConcatStringRefZ(&value->sr, L" -hide"));
+        }
+
+        status = PhSetValueKey(
             keyHandle,
-            L"Debugger",
+            &valueName,
             REG_SZ,
             value->Buffer,
             (ULONG)value->Length + sizeof(UNICODE_NULL)
@@ -741,6 +1152,131 @@ NTSTATUS SetupCreateTaskMgrDebuggerIfeo(
         PhDereferenceObject(clientPathString);
         NtClose(keyHandle);
     }
+
+    return status;
+}
+
+typedef struct _SETUP_AUTORUN_REPAIR_CONTEXT
+{
+    PPH_STRING FileName;
+} SETUP_AUTORUN_REPAIR_CONTEXT, *PSETUP_AUTORUN_REPAIR_CONTEXT;
+
+/**
+ * Callback for enumerating and re-pointing auto-run keys.
+ *
+ * \param RootDirectory The root directory handle.
+ * \param Information The key value full information.
+ * \param Context The repair context.
+ * \return TRUE to continue enumeration, FALSE to stop.
+ */
+_Function_class_(PH_ENUM_KEY_CALLBACK)
+BOOLEAN NTAPI SetupRepairAutoRunKeyCallback(
+    _In_ HANDLE RootDirectory,
+    _In_ PKEY_VALUE_FULL_INFORMATION Information,
+    _In_opt_ PVOID Context
+    )
+{
+    static CONST PH_STRINGREF fileName = PH_STRINGREF_INIT(L"\\SystemInformer.exe");
+    static CONST PH_STRINGREF space = PH_STRINGREF_INIT(L" ");
+    PSETUP_AUTORUN_REPAIR_CONTEXT context = Context;
+    PH_STRINGREF entryFileName;
+    PH_STRINGREF entryArguments;
+    PPH_STRING entryFullFileName;
+    PPH_STRING entryValue;
+    PH_STRINGREF name;
+    PH_STRINGREF value;
+
+    if (!Context || Information->Type != REG_SZ)
+        return TRUE;
+
+    value.Length = Information->DataLength;
+    value.Buffer = PTR_ADD_OFFSET(Information, Information->DataOffset);
+
+    if (value.Length >= sizeof(UNICODE_NULL) &&
+        value.Buffer[value.Length / sizeof(WCHAR) - 1] == UNICODE_NULL)
+    {
+        value.Length -= sizeof(UNICODE_NULL);
+    }
+
+    if (PhFindStringInStringRef(&value, &fileName, TRUE) == SIZE_MAX)
+        return TRUE;
+    if (!PhParseCommandLineFuzzy(&value, &entryFileName, &entryArguments, &entryFullFileName))
+        return TRUE;
+
+    if (entryFullFileName)
+    {
+        BOOLEAN current;
+
+        current = PhEqualString(entryFullFileName, context->FileName, TRUE);
+        PhDereferenceObject(entryFullFileName);
+
+        if (current)
+            return FALSE;
+    }
+
+    // The entry starts an executable that is no longer the installed one. Re-point it at the
+    // installation directory and keep the arguments the entry was created with.
+
+    entryValue = PhQuoteCommandLine(&context->FileName->sr, TRUE);
+
+    if (!entryValue)
+        return FALSE;
+
+    if (entryArguments.Length)
+    {
+        PhMoveReference(&entryValue, PhConcatStringRef3(&entryValue->sr, &space, &entryArguments));
+    }
+
+    name.Length = Information->NameLength;
+    name.Buffer = Information->Name;
+
+    PhSetValueKey(
+        RootDirectory,
+        &name,
+        REG_SZ,
+        entryValue->Buffer,
+        (ULONG)entryValue->Length + sizeof(UNICODE_NULL)
+        );
+
+    PhDereferenceObject(entryValue);
+
+    return FALSE;
+}
+
+/**
+ * Re-points an existing startup entry at the current installation directory.
+ *
+ * \param Context The setup context.
+ * \return Successful or errant status.
+ */
+NTSTATUS SetupRepairAutoRunEntry(
+    _In_ PPH_SETUP_CONTEXT Context
+    )
+{
+    NTSTATUS status;
+    SETUP_AUTORUN_REPAIR_CONTEXT context;
+    HANDLE keyHandle;
+
+    context.FileName = SetupCreateFullPath(Context->SetupInstallPath, L"\\SystemInformer.exe");
+
+    if (!context.FileName)
+        return STATUS_NO_MEMORY;
+
+    status = PhOpenKey(
+        &keyHandle,
+        KEY_READ | KEY_WRITE,
+        PH_KEY_CURRENT_USER,
+        &CurrentUserRunKeyName,
+        0
+        );
+
+    if (NT_SUCCESS(status))
+    {
+        status = PhEnumerateValueKey(keyHandle, KeyValueFullInformation, SetupRepairAutoRunKeyCallback, &context);
+        NtClose(keyHandle);
+    }
+
+    PhDereferenceObject(context.FileName);
 
     return status;
 }
@@ -785,8 +1321,8 @@ NTSTATUS SetupCreateLocalDumpsKey(
         {
             // Set DumpCount (REG_DWORD) = 10
             PhSetValueKeyUlong(keyLocalHandle, L"DumpCount", 10);
-            // Set DumpFolder (REG_EXPAND_SZ) = %APPDATA%\SystemInformer\CrashDumps
-            PhSetExpandKeyString(keyLocalHandle, L"DumpFolder", L"%APPDATA%\\SystemInformer\\CrashDumps");
+            // Set DumpFolder (REG_EXPAND_SZ) = %PROGRAMDATA%\SystemInformer\CrashDumps
+            PhSetExpandKeyString(keyLocalHandle, L"DumpFolder", L"%PROGRAMDATA%\\SystemInformer\\CrashDumps");
             // Set DumpType (REG_DWORD) = 1 (mini dump)
             PhSetValueKeyUlong(keyLocalHandle, L"DumpType", 1);
 
@@ -839,50 +1375,91 @@ VOID SetupDeleteLocalDumpsKey(
  * Creates desktop and start menu shortcuts.
  *
  * \param Context The setup context.
+ * \param UpdateDesktopShortcut Whether to create the desktop shortcut.
  */
 VOID SetupCreateShortcuts(
-    _In_ PPH_SETUP_CONTEXT Context
+    _In_ PPH_SETUP_CONTEXT Context,
+    _In_ BOOLEAN UpdateDesktopShortcut
     )
 {
     PPH_STRING string;
     PPH_STRING clientPathString;
+    PPH_STRING folderSuffix;
     HRESULT status;
 
-    if (string = PhGetKnownFolderPathZ(&FOLDERID_ProgramData, L"\\Microsoft\\Windows\\Start Menu\\Programs\\System Informer.lnk"))
+    if (Context->SetupCreateStartMenuShortcuts)
     {
-        if (clientPathString = SetupCreateFullPath(Context->SetupInstallPath, L"\\SystemInformer.exe"))
+        if (!PhIsNullOrEmptyString(Context->SetupStartMenuFolderName))
         {
-            status = SetupCreateLink(
-                PhGetString(string),
-                PhGetString(clientPathString),
-                PhGetString(Context->SetupInstallPath),
-                L"SystemInformer"
-                );
+            folderSuffix = PhFormatString(L"\\%s", PhGetString(Context->SetupStartMenuFolderName));
 
-            PhDereferenceObject(clientPathString);
+            if (string = PhGetKnownFolderPath(&FOLDERID_CommonPrograms, &folderSuffix->sr))
+            {
+                PhCreateDirectoryWin32(&string->sr);
+                PhDereferenceObject(string);
+            }
+
+            PhMoveReference(
+                &folderSuffix,
+                PhFormatString(L"\\%s\\System Informer.lnk", PhGetString(Context->SetupStartMenuFolderName))
+                );
+        }
+        else
+        {
+            folderSuffix = PhCreateString(L"\\System Informer.lnk");
         }
 
-        PhDereferenceObject(string);
-    }
-
-    if (string = PhGetKnownFolderPathZ(&FOLDERID_ProgramData, L"\\Microsoft\\Windows\\Start Menu\\Programs\\PE Viewer.lnk"))
-    {
-        if (clientPathString = SetupCreateFullPath(Context->SetupInstallPath, L"\\peview.exe"))
+        if (string = PhGetKnownFolderPath(&FOLDERID_CommonPrograms, &folderSuffix->sr))
         {
-            status = SetupCreateLink(
-                PhGetString(string),
-                PhGetString(clientPathString),
-                PhGetString(Context->SetupInstallPath),
-                L"SystemInformer_PEViewer"
-                );
+            if (clientPathString = SetupCreateFullPath(Context->SetupInstallPath, L"\\SystemInformer.exe"))
+            {
+                status = SetupCreateLink(
+                    PhGetString(string),
+                    PhGetString(clientPathString),
+                    PhGetString(Context->SetupInstallPath),
+                    L"SystemInformer"
+                    );
 
-            PhDereferenceObject(clientPathString);
+                PhDereferenceObject(clientPathString);
+            }
+
+            PhDereferenceObject(string);
         }
 
-        PhDereferenceObject(string);
+        if (!PhIsNullOrEmptyString(Context->SetupStartMenuFolderName))
+        {
+            PhMoveReference(
+                &folderSuffix,
+                PhFormatString(L"\\%s\\PE Viewer.lnk", PhGetString(Context->SetupStartMenuFolderName))
+                );
+        }
+        else
+        {
+            PhMoveReference(&folderSuffix, PhCreateString(L"\\PE Viewer.lnk"));
+        }
+
+        if (string = PhGetKnownFolderPath(&FOLDERID_CommonPrograms, &folderSuffix->sr))
+        {
+            if (clientPathString = SetupCreateFullPath(Context->SetupInstallPath, L"\\peview.exe"))
+            {
+                status = SetupCreateLink(
+                    PhGetString(string),
+                    PhGetString(clientPathString),
+                    PhGetString(Context->SetupInstallPath),
+                    L"SystemInformer_PEViewer"
+                    );
+
+                PhDereferenceObject(clientPathString);
+            }
+
+            PhDereferenceObject(string);
+        }
+
+        PhDereferenceObject(folderSuffix);
     }
 
-    if (string = PhGetKnownFolderPathZ(&FOLDERID_PublicDesktop, L"\\System Informer.lnk"))
+    if (UpdateDesktopShortcut && Context->SetupCreateDesktopShortcut &&
+        (string = PhGetKnownFolderPathZ(&FOLDERID_PublicDesktop, L"\\System Informer.lnk")))
     {
         if (clientPathString = SetupCreateFullPath(Context->SetupInstallPath, L"\\SystemInformer.exe"))
         {
@@ -904,30 +1481,133 @@ VOID SetupCreateShortcuts(
     // PhGetKnownLocation(CSIDL_COMMON_PROGRAMS, L"\\PE Viewer.lnk")
 }
 
+_Function_class_(PH_ENUM_DIRECTORY_FILE)
+static BOOLEAN CALLBACK SetupCheckEmptyDirectoryCallback(
+    _In_ HANDLE RootDirectory,
+    _In_ PFILE_DIRECTORY_INFORMATION Information,
+    _In_ PVOID Context
+    )
+{
+    PH_STRINGREF fileName;
+
+    fileName.Buffer = Information->FileName;
+    fileName.Length = Information->FileNameLength;
+
+    if (PhEqualStringRef2(&fileName, L".", FALSE) ||
+        PhEqualStringRef2(&fileName, L"..", FALSE))
+    {
+        return TRUE;
+    }
+
+    *(PBOOLEAN)Context = FALSE;
+    return FALSE;
+}
+
+VOID SetupDeleteDirectoryIfEmpty(
+    _In_ PPH_STRING DirectoryPath
+    )
+{
+    HANDLE directoryHandle;
+
+    if (NT_SUCCESS(PhCreateFileWin32(
+        &directoryHandle,
+        PhGetString(DirectoryPath),
+        FILE_LIST_DIRECTORY | DELETE | SYNCHRONIZE,
+        FILE_ATTRIBUTE_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT
+        )))
+    {
+        BOOLEAN directoryEmpty = TRUE;
+
+        if (NT_SUCCESS(PhEnumDirectoryFile(
+            directoryHandle,
+            NULL,
+            SetupCheckEmptyDirectoryCallback,
+            &directoryEmpty
+            )) && directoryEmpty)
+        {
+            PhSetFileDelete(directoryHandle);
+        }
+
+        NtClose(directoryHandle);
+    }
+}
+
 /**
  * Deletes desktop and start menu shortcuts.
  *
  * \param Context The setup context.
+ * \param UpdateDesktopShortcut Whether to delete the desktop shortcut.
+ * \param RemoveStartMenuFolder Whether to remove the previous folder when empty.
  */
 VOID SetupDeleteShortcuts(
-    _In_ PPH_SETUP_CONTEXT Context
+    _In_ PPH_SETUP_CONTEXT Context,
+    _In_ BOOLEAN UpdateDesktopShortcut,
+    _In_ BOOLEAN RemoveStartMenuFolder
     )
 {
     PPH_STRING string;
+    PPH_STRING folderSuffix;
+    PPH_STRING folderNames[] =
+    {
+        Context->SetupPreviousStartMenuFolderName,
+        Context->SetupStartMenuFolderName,
+    };
 
-    if (string = PhGetKnownFolderPathZ(&FOLDERID_ProgramData, L"\\Microsoft\\Windows\\Start Menu\\Programs\\System Informer.lnk"))
+    // Remove shortcuts created by older installers directly in Programs.
+    if (string = PhGetKnownFolderPathZ(&FOLDERID_CommonPrograms, L"\\System Informer.lnk"))
     {
         PhDeleteFileWin32(string->Buffer);
         PhDereferenceObject(string);
     }
 
-    if (string = PhGetKnownFolderPathZ(&FOLDERID_ProgramData, L"\\Microsoft\\Windows\\Start Menu\\Programs\\PE Viewer.lnk"))
+    if (string = PhGetKnownFolderPathZ(&FOLDERID_CommonPrograms, L"\\PE Viewer.lnk"))
     {
         PhDeleteFileWin32(string->Buffer);
         PhDereferenceObject(string);
     }
 
-    if (string = PhGetKnownFolderPathZ(&FOLDERID_PublicDesktop, L"\\System Informer.lnk"))
+    for (ULONG i = 0; i < RTL_NUMBER_OF(folderNames); i++)
+    {
+        if (PhIsNullOrEmptyString(folderNames[i]))
+            continue;
+
+        folderSuffix = PhFormatString(L"\\%s\\System Informer.lnk", PhGetString(folderNames[i]));
+
+        if (string = PhGetKnownFolderPath(&FOLDERID_CommonPrograms, &folderSuffix->sr))
+        {
+            PhDeleteFileWin32(string->Buffer);
+            PhDereferenceObject(string);
+        }
+
+        PhMoveReference(&folderSuffix, PhFormatString(L"\\%s\\PE Viewer.lnk", PhGetString(folderNames[i])));
+
+        if (string = PhGetKnownFolderPath(&FOLDERID_CommonPrograms, &folderSuffix->sr))
+        {
+            PhDeleteFileWin32(string->Buffer);
+            PhDereferenceObject(string);
+        }
+
+        PhDereferenceObject(folderSuffix);
+    }
+
+    if (RemoveStartMenuFolder && !PhIsNullOrEmptyString(Context->SetupPreviousStartMenuFolderName))
+    {
+        folderSuffix = PhFormatString(L"\\%s", PhGetString(Context->SetupPreviousStartMenuFolderName));
+
+        if (string = PhGetKnownFolderPath(&FOLDERID_CommonPrograms, &folderSuffix->sr))
+        {
+            SetupDeleteDirectoryIfEmpty(string);
+            PhDereferenceObject(string);
+        }
+
+        PhDereferenceObject(folderSuffix);
+    }
+
+    if (UpdateDesktopShortcut &&
+        (string = PhGetKnownFolderPathZ(&FOLDERID_PublicDesktop, L"\\System Informer.lnk")))
     {
         PhDeleteFileWin32(string->Buffer);
         PhDereferenceObject(string);
@@ -999,14 +1679,16 @@ NTSTATUS SetupUpgradeSettingsFile(
 
     // Current SystemInformer settings.xml path
     settingsFilePath = PhGetKnownFolderPathZ(&FOLDERID_RoamingAppData, L"\\SystemInformer\\settings.xml");
-    if (PhIsNullOrEmptyString(settingsFilePath)) {
+    if (PhIsNullOrEmptyString(settingsFilePath))
+    {
         status = STATUS_UNSUCCESSFUL;
         goto CleanupExit;
     }
 
     // If a SystemInformer settings.xml already exists, we assume it's up-to-date
     // and don't need to copy any legacy XML.
-    if (PhDoesFileExistWin32(PhGetString(settingsFilePath))) {
+    if (PhDoesFileExistWin32(PhGetString(settingsFilePath)))
+    {
         status = STATUS_SUCCESS; // Already upgraded or current, nothing to do.
         goto CleanupExit;
     }
@@ -1241,12 +1923,11 @@ BOOLEAN ConnectionAvailable(VOID)
 {
     INetworkListManager* networkListManager = NULL;
 
-    if (SUCCEEDED(CoCreateInstance(
+    if (SUCCEEDED(PhGetClassObject(
+        L"netprofm.dll",
         &CLSID_NetworkListManager,
-        NULL,
-        CLSCTX_ALL,
         &IID_INetworkListManager,
-        &networkListManager
+        (PVOID*)&networkListManager
         )))
     {
         VARIANT_BOOL isConnected = VARIANT_FALSE;
@@ -1290,7 +1971,8 @@ HRESULT SetupCreateLink(
     IPropertyStore* propertyStorePtr = NULL; // Initialize to NULL for safety
     LPWSTR pwszVal = NULL; // Initialize to NULL for safety
 
-    status = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, &shellLinkPtr);
+    // CLSID_ShellLink is served by windows.storage.dll, not shell32.dll, so resolve it through COM.
+    status = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (PVOID*)&shellLinkPtr);
     if (FAILED(status))
         goto CleanupExit;
 
@@ -1641,7 +2323,7 @@ static NTSTATUS NTAPI PhpPreviousInstancesCallback(
         if (hwnd)
         {
             PhEndWindowSession(hwnd);
-            //SendMessageTimeout(hwnd, WM_QUIT, 0, 0, SMTO_BLOCK, 5000, NULL);
+            //PhSendMessageTimeout(hwnd, WM_QUIT, 0, 0, 5000, NULL);
         }
 
         if (processHandle)
@@ -1736,7 +2418,25 @@ static BOOLEAN CALLBACK SetupCheckDirectoryCallback(
 
                     if (baseDirectory = PhGetBaseDirectory(fileName))
                     {
-                        if (PhStartsWithString(context->SetupInstallPath, baseDirectory, TRUE))
+                        PPH_STRING installPath;
+
+                        // PhGetBaseDirectory strips the trailing separator, so append one to
+                        // both paths before the prefix test. Otherwise a process running from
+                        // "...\SystemInformer" matches an install path of "...\SystemInformerOld".
+
+                        if (!PhEndsWithString2(baseDirectory, L"\\", TRUE))
+                        {
+                            PhMoveReference(&baseDirectory, PhConcatStrings2(PhGetString(baseDirectory), L"\\"));
+                        }
+
+                        installPath = PhReferenceObject(context->SetupInstallPath);
+
+                        if (!PhEndsWithString2(installPath, L"\\", TRUE))
+                        {
+                            PhMoveReference(&installPath, PhConcatStrings2(PhGetString(installPath), L"\\"));
+                        }
+
+                        if (PhStartsWithString(installPath, baseDirectory, TRUE))
                         {
                             HANDLE processHandle;
 
@@ -1755,7 +2455,7 @@ static BOOLEAN CALLBACK SetupCheckDirectoryCallback(
                                     ))
                                 {
                                     PhEndWindowSession(windowHandle);
-                                    //SendMessageTimeout(windowHandle, WM_QUIT, 0, 0, SMTO_BLOCK, 5000, NULL);
+                                    //PhSendMessageTimeout(windowHandle, WM_QUIT, 0, 0, 5000, NULL);
                                 }
 
                                 status = NtTerminateProcess(processHandle, 1);
@@ -1770,6 +2470,7 @@ static BOOLEAN CALLBACK SetupCheckDirectoryCallback(
                             }
                         }
 
+                        PhDereferenceObject(installPath);
                         PhDereferenceObject(baseDirectory);
                     }
 
@@ -1790,7 +2491,6 @@ static BOOLEAN CALLBACK SetupCheckDirectoryCallback(
  * Shuts down all running instances of the application.
  *
  * \param Context The setup context.
- *
  * \return Successful or errant status.
  */
 NTSTATUS SetupShutdownApplication(
@@ -1800,15 +2500,14 @@ NTSTATUS SetupShutdownApplication(
     NTSTATUS status;
     HANDLE directoryHandle;
 
-    //
-    // N.B. Since the current Canary build (3.2.25136.1352) doesn't create the
-    // mutants we need to do both methods to shut down the application. (jxy-s)
-    // 1. Enumerate the mutants.
-    // 2. Enumerate directory with PhGetProcessIdsUsingFile.
-    //
-
     PhEnumDirectoryObjects(
         PhGetNamespaceHandle(),
+        PhpPreviousInstancesCallback,
+        NULL
+        );
+
+    PhEnumDirectoryObjects(
+        PhGetNamespaceHandle2(),
         PhpPreviousInstancesCallback,
         NULL
         );
@@ -1972,7 +2671,9 @@ NTSTATUS SetupWriteFileAtomic(
 {
     NTSTATUS status;
     PPH_STRING sessionId;
-    PPH_STRING stagingName;
+    PPH_STRING stagingName = NULL;
+    PCWSTR writeName;
+    BOOLEAN finalExists;
     HANDLE fileHandle = NULL;
     LARGE_INTEGER allocationSize;
     IO_STATUS_BLOCK isb;
@@ -1980,12 +2681,25 @@ NTSTATUS SetupWriteFileAtomic(
     if (!(sessionId = SetupGetSessionId(Context)))
         return STATUS_NO_MEMORY;
 
-    stagingName = PhFormatString(L"%s.%s.new", PhGetString(FinalName), PhGetString(sessionId));
+    finalExists = PhDoesFileExistWin32(PhGetString(FinalName));
+
+    if (finalExists)
+    {
+        stagingName = PhConcatStrings(4, PhGetString(FinalName), L".", PhGetString(sessionId), L".new");
+
+        if (!stagingName)
+        {
+            status = STATUS_NO_MEMORY;
+            goto CleanupExit;
+        }
+    }
+
+    writeName = finalExists ? PhGetString(stagingName) : PhGetString(FinalName);
     allocationSize.QuadPart = BufferLength;
 
     status = PhCreateFileWin32Ex(
         &fileHandle,
-        PhGetString(stagingName),
+        writeName,
         FILE_GENERIC_WRITE | DELETE,
         &allocationSize,
         FILE_ATTRIBUTE_NORMAL,
@@ -2054,8 +2768,18 @@ NTSTATUS SetupCommitFile(
     if (!(sessionId = SetupGetSessionId(Context)))
         return STATUS_NO_MEMORY;
 
-    stagingName = PhFormatString(L"%s.%s.new", PhGetString(FinalName), PhGetString(sessionId));
-    backupName = PhFormatString(L"%s.%s.bak", PhGetString(FinalName), PhGetString(sessionId));
+    stagingName = PhConcatStrings(4, PhGetString(FinalName), L".", PhGetString(sessionId), L".new");
+    backupName = PhConcatStrings(4, PhGetString(FinalName), L".", PhGetString(sessionId), L".bak");
+
+    if (!PhDoesFileExistWin32(PhGetString(stagingName)))
+    {
+        if (PhDoesFileExistWin32(PhGetString(FinalName)) &&
+            !PhDoesFileExistWin32(PhGetString(backupName)))
+        {
+            status = STATUS_SUCCESS;
+            goto CleanupExit;
+        }
+    }
 
     // Remove any stale .bak left by a previous failed install. An explicit delete
     // is more reliable than relying solely on ReplaceIfExists: it clears read-only
@@ -2082,7 +2806,7 @@ NTSTATUS SetupCommitFile(
         status = PhCreateFileWin32Ex(
             &targetHandle,
             PhGetString(FinalName),
-            FILE_GENERIC_WRITE | DELETE,
+            DELETE | SYNCHRONIZE,
             NULL,
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -2093,11 +2817,20 @@ NTSTATUS SetupCommitFile(
 
         if (NT_SUCCESS(status))
         {
-            PPH_STRING baseName = PhGetBaseName(backupName);
+            PPH_STRING baseName;
 
-            status = PhSetFileRename(targetHandle, NULL, TRUE, &baseName->sr);
+            if (baseName = PhGetBaseName(backupName))
+            {
+                status = PhSetFileRename(
+                    targetHandle,
+                    NULL,
+                    TRUE,
+                    &baseName->sr
+                    );
 
-            PhDereferenceObject(baseName);
+                PhDereferenceObject(baseName);
+            }
+
             NtClose(targetHandle);
         }
 
@@ -2112,7 +2845,7 @@ NTSTATUS SetupCommitFile(
     status = PhCreateFileWin32Ex(
         &fileHandle,
         PhGetString(stagingName),
-        FILE_GENERIC_WRITE | DELETE,
+        DELETE | SYNCHRONIZE,
         NULL,
         FILE_ATTRIBUTE_NORMAL,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -2161,12 +2894,17 @@ NTSTATUS SetupRollbackFile(
     PPH_STRING sessionId;
     PPH_STRING stagingName;
     PPH_STRING backupName;
+    BOOLEAN stagingExisted;
 
     if (!(sessionId = SetupGetSessionId(Context)))
         return STATUS_NO_MEMORY;
 
-    stagingName = PhFormatString(L"%s.%s.new", PhGetString(FinalName), PhGetString(sessionId));
-    backupName = PhFormatString(L"%s.%s.bak", PhGetString(FinalName), PhGetString(sessionId));
+    stagingName = PhConcatStrings(4, PhGetString(FinalName), L".", PhGetString(sessionId), L".new");
+    backupName = PhConcatStrings(4, PhGetString(FinalName), L".", PhGetString(sessionId), L".bak");
+
+    // A file whose .new still exists was never committed: its final name is still the original
+    // and must not be touched. (Checked before the delete below.)
+    stagingExisted = PhDoesFileExistWin32(PhGetString(stagingName));
 
     // Delete .new
     PhDeleteFileWin32(PhGetString(stagingName));
@@ -2179,7 +2917,7 @@ NTSTATUS SetupRollbackFile(
         if (NT_SUCCESS(PhCreateFileWin32Ex(
             &backupHandle,
             PhGetString(backupName),
-            DELETE,
+            DELETE | SYNCHRONIZE,
             NULL,
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -2188,9 +2926,21 @@ NTSTATUS SetupRollbackFile(
             NULL
             )))
         {
-            PhSetFileRename(backupHandle, NULL, TRUE, &FinalName->sr);
+            PPH_STRING baseName;
+
+            if (baseName = PhGetBaseName(FinalName))
+            {
+                PhSetFileRename(backupHandle, NULL, TRUE, &baseName->sr);
+                PhDereferenceObject(baseName);
+            }
+
             NtClose(backupHandle);
         }
+    }
+    else if (!stagingExisted && PhDoesFileExistWin32(PhGetString(FinalName)))
+    {
+        // Committed without a backup means this file was newly created by the update.
+        PhDeleteFileWin32(PhGetString(FinalName));
     }
 
     if (backupName)
@@ -2224,15 +2974,232 @@ NTSTATUS SetupFinalizeFile(
     if (!(sessionId = SetupGetSessionId(Context)))
         return STATUS_NO_MEMORY;
 
-    backupName = PhFormatString(L"%s.%s.bak", PhGetString(FinalName), PhGetString(sessionId));
+    backupName = PhConcatStrings(4, PhGetString(FinalName), L".", PhGetString(sessionId), L".bak");
 
     // Delete .bak (best effort)
-    if (!PhDeleteFileWin32(PhGetString(backupName)))
+    if (PhDoesFileExistWin32(PhGetString(backupName)) &&
+        !NT_SUCCESS(PhDeleteFileWin32(PhGetString(backupName))))
     {
+        // The old file is still in use (e.g. a loaded ksi.dll).
         MoveFileEx(PhGetString(backupName), NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+        Context->NeedsReboot = TRUE;
     }
 
+    PhDereferenceObject(backupName);
+
     return STATUS_SUCCESS;
+}
+
+#define SETUP_UPDATE_LOCK_FILE L"\\update.lock"
+
+/**
+ * Creates the update lock file in the installation directory.
+ *
+ * The lock contains the setup session identifier so that an interrupted update
+ * can be detected and its .new/.bak files found again (see SetupRecoverIncompleteUpdate).
+ *
+ * \param Context The setup context.
+ * \return Successful or errant status.
+ */
+NTSTATUS SetupCreateUpdateLock(
+    _In_ PPH_SETUP_CONTEXT Context
+    )
+{
+    NTSTATUS status;
+    PPH_STRING sessionId;
+    PPH_STRING lockFileName;
+
+    if (!(sessionId = SetupGetSessionId(Context)))
+        return STATUS_NO_MEMORY;
+
+    lockFileName = SetupCreateFullPath(Context->SetupInstallPath, SETUP_UPDATE_LOCK_FILE);
+    status = SetupOverwriteFile(lockFileName, sessionId->Buffer, (ULONG)sessionId->Length);
+    PhDereferenceObject(lockFileName);
+
+    return status;
+}
+
+/**
+ * Removes the update lock file from the installation directory.
+ *
+ * \param Context The setup context.
+ */
+VOID SetupDeleteUpdateLock(
+    _In_ PPH_SETUP_CONTEXT Context
+    )
+{
+    PPH_STRING lockFileName;
+
+    lockFileName = SetupCreateFullPath(Context->SetupInstallPath, SETUP_UPDATE_LOCK_FILE);
+
+    if (PhDoesFileExistWin32(PhGetString(lockFileName)) &&
+        !NT_SUCCESS(PhDeleteFileWin32(PhGetString(lockFileName))))
+    {
+        MoveFileEx(PhGetString(lockFileName), NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+
+    PhDereferenceObject(lockFileName);
+}
+
+typedef struct _SETUP_RECOVER_CONTEXT
+{
+    PPH_STRING Directory; // with a trailing separator
+    PPH_STRING BackupSuffix; // ".<sid>.bak"
+    PPH_STRING StagingSuffix; // ".<sid>.new"
+} SETUP_RECOVER_CONTEXT, *PSETUP_RECOVER_CONTEXT;
+
+_Function_class_(PH_ENUM_DIRECTORY_FILE)
+static BOOLEAN SetupRecoverDirectoryCallback(
+    _In_ HANDLE RootDirectory,
+    _In_ PFILE_DIRECTORY_INFORMATION Information,
+    _In_ PVOID Context
+    )
+{
+    PSETUP_RECOVER_CONTEXT context = Context;
+    PH_STRINGREF fileName;
+    PPH_STRING fullPath;
+
+    fileName.Buffer = Information->FileName;
+    fileName.Length = Information->FileNameLength;
+
+    if (PATH_IS_WIN32_RELATIVE_PREFIX(&fileName))
+        return TRUE;
+
+    fullPath = PhConcatStringRef2(&context->Directory->sr, &fileName);
+
+    if (FlagOn(Information->FileAttributes, FILE_ATTRIBUTE_DIRECTORY))
+    {
+        if (!FlagOn(Information->FileAttributes, FILE_ATTRIBUTE_REPARSE_POINT))
+        {
+            SETUP_RECOVER_CONTEXT child = *context;
+            HANDLE directoryHandle;
+
+            child.Directory = PhConcatStringRef2(&fullPath->sr, &PhNtPathSeparatorString);
+
+            if (NT_SUCCESS(PhCreateFileWin32(
+                &directoryHandle,
+                PhGetString(fullPath),
+                FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                FILE_ATTRIBUTE_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT
+                )))
+            {
+                PhEnumDirectoryFile(directoryHandle, NULL, SetupRecoverDirectoryCallback, &child);
+                NtClose(directoryHandle);
+            }
+
+            PhDereferenceObject(child.Directory);
+        }
+    }
+    else if (PhEndsWithString(fullPath, context->BackupSuffix, TRUE))
+    {
+        // file.<sid>.bak -> file (replaces the partially committed new file, if any)
+        PPH_STRING finalName = PhSubstring(fullPath, 0, fullPath->Length / sizeof(WCHAR) - context->BackupSuffix->Length / sizeof(WCHAR));
+
+        PhMoveFileWin32(PhGetString(fullPath), PhGetString(finalName), FALSE);
+        PhDereferenceObject(finalName);
+    }
+    else if (PhEndsWithString(fullPath, context->StagingSuffix, TRUE))
+    {
+        PhDeleteFileWin32(PhGetString(fullPath));
+    }
+
+    PhDereferenceObject(fullPath);
+
+    return TRUE;
+}
+
+/**
+ * Detects a half-updated installation (update.lock present) and rolls it back.
+ *
+ * Restores every file.<sid>.bak and removes every file.<sid>.new and the staging directory
+ * left by an interrupted update, then removes the lock. Files that were newly created by the
+ * interrupted update (no backup exists) can't be identified and are left in place.
+ *
+ * \param Context The setup context.
+ */
+VOID SetupRecoverIncompleteUpdate(
+    _In_ PPH_SETUP_CONTEXT Context
+    )
+{
+    PPH_STRING lockFileName;
+    HANDLE lockHandle;
+    WCHAR buffer[64];
+    ULONG bytesRead = 0;
+    SETUP_RECOVER_CONTEXT recover;
+    HANDLE directoryHandle;
+    PPH_STRING sessionId;
+    PPH_STRING stagingDirectory;
+
+    if (PhIsNullOrEmptyString(Context->SetupInstallPath))
+        return;
+
+    lockFileName = SetupCreateFullPath(Context->SetupInstallPath, SETUP_UPDATE_LOCK_FILE);
+
+    if (!PhDoesFileExistWin32(PhGetString(lockFileName)))
+    {
+        PhDereferenceObject(lockFileName);
+        return;
+    }
+
+    if (NT_SUCCESS(PhCreateFileWin32(
+        &lockHandle,
+        PhGetString(lockFileName),
+        FILE_GENERIC_READ,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+        )))
+    {
+        PhReadFile(lockHandle, buffer, sizeof(buffer) - sizeof(UNICODE_NULL), NULL, &bytesRead);
+        NtClose(lockHandle);
+    }
+
+    PhDereferenceObject(lockFileName);
+
+    // The session id is 8 hex characters; ignore anything else (never build a name from junk).
+    if (bytesRead != 8 * sizeof(WCHAR))
+    {
+        SetupDeleteUpdateLock(Context);
+        return;
+    }
+
+    sessionId = PhCreateStringEx(buffer, bytesRead);
+    recover.Directory = SetupCreateFullPath(Context->SetupInstallPath, L"");
+
+    if (!PhEndsWithStringRef(&recover.Directory->sr, &PhNtPathSeparatorString, FALSE))
+        PhMoveReference(&recover.Directory, PhConcatStringRef2(&recover.Directory->sr, &PhNtPathSeparatorString));
+
+    recover.BackupSuffix = PhFormatString(L".%s.bak", PhGetString(sessionId));
+    recover.StagingSuffix = PhFormatString(L".%s.new", PhGetString(sessionId));
+
+    if (NT_SUCCESS(PhCreateFileWin32(
+        &directoryHandle,
+        PhGetString(recover.Directory),
+        FILE_LIST_DIRECTORY | SYNCHRONIZE,
+        FILE_ATTRIBUTE_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT
+        )))
+    {
+        PhEnumDirectoryFile(directoryHandle, NULL, SetupRecoverDirectoryCallback, &recover);
+        NtClose(directoryHandle);
+    }
+
+    stagingDirectory = PhFormatString(L"%supdate.%s.staging", PhGetString(recover.Directory), PhGetString(sessionId));
+    PhDeleteDirectoryWin32(&stagingDirectory->sr);
+    PhDereferenceObject(stagingDirectory);
+
+    SetupDeleteUpdateLock(Context);
+
+    PhDereferenceObject(recover.StagingSuffix);
+    PhDereferenceObject(recover.BackupSuffix);
+    PhDereferenceObject(recover.Directory);
+    PhDereferenceObject(sessionId);
 }
 
 /**
@@ -2294,7 +3261,7 @@ NTSTATUS SetupHashFile(
         if (!NT_SUCCESS(status))
             goto CleanupExit;
 
-        PhUpdateHash(&hashContext, buffer, (ULONG)iosb.Information);
+        PhUpdateHash(&hashContext, buffer, iosb.Information);
         bytesRemaining -= (ULONG)iosb.Information;
     }
 

@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2025
+ *     dmex    2025-2026
  *
  */
 
@@ -410,7 +410,7 @@ typedef struct FWPM_NET_EVENT_INTERNAL_
  *   R9  = &enumHandle        (local HANDLE, zero-initialised)
  * =========================================================================*/
 DECLSPEC_IMPORT
-DWORD
+ULONG
 WINAPI
 FwpmNetEventCreateEnumHandleEx(
     _In_ HANDLE EngineHandle,
@@ -440,8 +440,7 @@ FwpmNetEventEnum5_(
     _Out_ PULONG NumEntriesReturned
     );
 
-typeof(&FwpmNetEventCreateEnumHandleEx) FwpmNetEventCreateEnumHandleEx_I;
-typeof(&FwpmNetEventEnum5_) FwpmNetEventEnum5_I;
-
+EXTERN_C typeof(&FwpmNetEventCreateEnumHandleEx) FwpmNetEventCreateEnumHandleEx_I;
+EXTERN_C typeof(&FwpmNetEventEnum5_) FwpmNetEventEnum5_I;
 
 #endif

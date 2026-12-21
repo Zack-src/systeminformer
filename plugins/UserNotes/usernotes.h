@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2011-2015
- *     dmex    2016-2024
+ *     dmex    2016-2026
  *
  */
 
@@ -18,6 +18,8 @@
 #include <settings.h>
 
 #include "db.h"
+
+#include <usernotesintf.h>
 #include "resource.h"
 
 #define INTENT_PROCESS_COMMENT 0x1

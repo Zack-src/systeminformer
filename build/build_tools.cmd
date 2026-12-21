@@ -12,17 +12,19 @@ set "ExitCode=0"
 set "IsCI=false"
 set "SuppressPause=false"
 set "TIB=false"
+set "TLG=auto"
 set "DOTNET_CLI_TELEMETRY_OPTOUT=1"
 set "VSINSTALLPATH="
-set "PublishProfile="
+set "VS_ARM64_SUPPORT=false"
+set "CBT_PLATFORMS=x86;x64"
 set "VCVARS_ARCH=amd64"
-set "PublishPlatform=x64"
 set "CustomBuildTool=tools\CustomBuildTool\bin\Release\%PROCESSOR_ARCHITECTURE%\CustomBuildTool.exe"
 
 if /i "%~1"=="INIT" set "SuppressPause=true"
 
 REM Run the main script flow and capture the final exit code.
 call :DetectCi
+call :ConfigureTerminalLogger
 call :Main
 if errorlevel 1 set "ExitCode=%errorlevel%"
 
@@ -39,6 +41,9 @@ REM ----------------------------------------------------------------------------
 call :FindVisualStudio
 if errorlevel 1 exit /b %errorlevel%
 
+call :DetectArm64Support
+if errorlevel 1 exit /b %errorlevel%
+
 call :CleanupPath "tools\CustomBuildTool\bin"
 if errorlevel 1 exit /b %errorlevel%
 call :CleanupPath "tools\CustomBuildTool\obj"
@@ -46,26 +51,26 @@ if errorlevel 1 exit /b %errorlevel%
 call :CleanupPath "tools\CustomBuildTool\.vs"
 if errorlevel 1 exit /b %errorlevel%
 
-if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
-    set "VCVARS_ARCH=arm64"
-    set "PublishProfile=Properties\PublishProfiles\arm64.pubxml"
-    set "PublishPlatform=ARM64"
-)
-if not defined PublishProfile set "PublishProfile=Properties\PublishProfiles\amd64.pubxml"
-
+REM Target ARM64 when supported; the host toolset is picked from the machine arch.
+if /i "%VS_ARM64_SUPPORT%"=="true" (call :ResolveVcVarsArch arm64) else (call :ResolveVcVarsArch x64)
+if /i "%VS_ARM64_SUPPORT%"=="true" set "CBT_PLATFORMS=x86;x64;ARM64"
 call :SetupVcVars "%VCVARS_ARCH%"
 if errorlevel 1 exit /b %errorlevel%
 
-call :RunDotnetPublish "%PublishProfile%" "%PublishPlatform%"
+call :RunMsBuildPublish "%CBT_PLATFORMS%" "%CBT_PLATFORMS%"
 if errorlevel 1 exit /b %errorlevel%
 
 call :CleanupPath "tools\CustomBuildTool\bin\ARM64"
 if errorlevel 1 exit /b %errorlevel%
 call :CleanupPath "tools\CustomBuildTool\bin\x64"
 if errorlevel 1 exit /b %errorlevel%
+call :CleanupPath "tools\CustomBuildTool\bin\x86"
+if errorlevel 1 exit /b %errorlevel%
 call :CleanupPath "tools\CustomBuildTool\bin\Release\net9.0-windows-arm64"
 if errorlevel 1 exit /b %errorlevel%
 call :CleanupPath "tools\CustomBuildTool\bin\Release\net9.0-windows-x64"
+if errorlevel 1 exit /b %errorlevel%
+call :CleanupPath "tools\CustomBuildTool\bin\Release\net9.0-windows-x86"
 if errorlevel 1 exit /b %errorlevel%
 call :CleanupPath "tools\CustomBuildTool\obj"
 if errorlevel 1 exit /b %errorlevel%
@@ -87,17 +92,17 @@ echo:
 exit /b 0
 
 REM -----------------------------------------------------------------------------
-REM Function: RunDotnetPublish
-REM Description: Publishes the CustomBuildTool project for the active architecture.
+REM Function: RunMsBuildPublish
+REM Description: Publishes the CustomBuildTool solution for the active architecture.
 REM Parameters:
-REM   %~1 - Publish profile path.
-REM   %~2 - MSBuild Platform (x64, ARM64). Required under .NET SDK 10+ where the
-REM         pubxml's <Platform> no longer propagates through solution-level publish
-REM         and the project's conditional PropertyGroups would otherwise evaluate
-REM         against a default that conflicts with the profile's RuntimeIdentifier.
+REM   %~1 - Semicolon-separated platform list (e.g. "x86;x64;ARM64").
+REM   %~2 - Friendly label shown in output.
 REM -----------------------------------------------------------------------------
-:RunDotnetPublish
-dotnet publish tools\CustomBuildTool\CustomBuildTool.sln -c Release /p:Platform=%~2 /p:PublishProfile=%~1 /p:ContinuousIntegrationBuild=%TIB%
+:RunMsBuildPublish
+set "TargetPlatforms=%~1"
+echo:
+echo Building CustomBuildTool.sln [%~2]
+dotnet msbuild -mt -p:UseClStructuredOutput=false -restore /m /graph tools\CustomBuildTool\CustomBuildTool.csproj -t:All -p:BuildAllTarget=Publish -p:Configuration=Release -p:Platform=x86 -p:BuildTargetConfigurations=Release -p:ContinuousIntegrationBuild=%TIB% -p:RestoreUseStaticGraphEvaluation=true -p:CopyRetryCount=10 -p:CopyRetryDelayMilliseconds=500 -terminalLogger:%TLG%
 exit /b %errorlevel%
 
 REM -----------------------------------------------------------------------------
@@ -128,6 +133,53 @@ if not defined VSINSTALLPATH if defined WindowsSdkDir set "VSINSTALLPATH=%Window
 if defined VSINSTALLPATH exit /b 0
 echo No Visual Studio installation detected.
 exit /b 1
+
+REM -----------------------------------------------------------------------------
+REM Function: DetectArm64Support
+REM Description: Checks whether the detected Visual Studio install has ARM64 VC tools.
+REM -----------------------------------------------------------------------------
+:DetectArm64Support
+if /i "%EnterpriseWDK%"=="true" (
+    REM EWDK shells are single-arch; the launched arch is exposed via Platform.
+    if /i "%Platform%"=="arm64" set "VS_ARM64_SUPPORT=true"
+    exit /b 0
+)
+if not exist "%VSWHERE%" exit /b 0
+for /f "usebackq tokens=*" %%a in (`call "%VSWHERE%" -latest -prerelease -products * -requires "Microsoft.VisualStudio.Component.VC.Tools.ARM64" -property installationPath`) do (
+   set "VS_ARM64_SUPPORT=true"
+)
+exit /b 0
+
+REM -----------------------------------------------------------------------------
+REM Function: ResolveVcVarsArch
+REM Description: Resolves the vcvarsall argument for the requested target, using
+REM              the native host toolset (amd64 or arm64) when it is installed.
+REM Parameters:
+REM   %~1 - Target architecture (x86, x64, arm64).
+REM Sets:
+REM   VCVARS_HOST - Host toolset selected for vcvarsall (amd64 or arm64).
+REM   VCVARS_ARCH - vcvarsall architecture argument (e.g. amd64, arm64_x64).
+REM -----------------------------------------------------------------------------
+:ResolveVcVarsArch
+set "VCVARS_HOST=amd64"
+set "VCVARS_TARGET=%~1"
+if /i "%VCVARS_TARGET%"=="amd64" set "VCVARS_TARGET=x64"
+if /i "%VCVARS_TARGET%"=="win32" set "VCVARS_TARGET=x86"
+REM PROCESSOR_ARCHITEW6432 reports the real machine arch when the shell is emulated.
+set "VCVARS_MACHINE=%PROCESSOR_ARCHITECTURE%"
+if defined PROCESSOR_ARCHITEW6432 set "VCVARS_MACHINE=%PROCESSOR_ARCHITEW6432%"
+if /i "%VCVARS_MACHINE%"=="ARM64" (
+    REM Only select the ARM64-hosted toolset when Visual Studio has it installed.
+    for /d %%D in ("%VSINSTALLPATH%\VC\Tools\MSVC\*") do (
+        if exist "%%~D\bin\Hostarm64\" set "VCVARS_HOST=arm64"
+    )
+)
+if /i "%VCVARS_HOST%"=="arm64" (
+    if /i "%VCVARS_TARGET%"=="arm64" (set "VCVARS_ARCH=arm64") else (set "VCVARS_ARCH=arm64_%VCVARS_TARGET%")
+) else (
+    if /i "%VCVARS_TARGET%"=="x64" (set "VCVARS_ARCH=amd64") else (set "VCVARS_ARCH=amd64_%VCVARS_TARGET%")
+)
+exit /b 0
 
 REM -----------------------------------------------------------------------------
 REM Function: SetupVcVars
@@ -164,7 +216,16 @@ REM ----------------------------------------------------------------------------
 :DetectCi
 if /i "%GITHUB_ACTIONS%"=="true" set "IsCI=true"
 if /i "%TF_BUILD%"=="true" set "IsCI=true"
+if /i "%GITLAB_CI%"=="true" set "IsCI=true"
 if /i "%IsCI%"=="true" set "TIB=true"
+exit /b 0
+
+REM -----------------------------------------------------------------------------
+REM Function: ConfigureTerminalLogger
+REM Description: Disables the terminal logger when running under CI.
+REM -----------------------------------------------------------------------------
+:ConfigureTerminalLogger
+if /i "%IsCI%"=="true" set "TLG=off"
 exit /b 0
 
 REM -----------------------------------------------------------------------------
@@ -176,3 +237,4 @@ set "STDIN_REDIRECTED=False"
 for /f %%i in ('powershell -NoProfile -Command "[Console]::IsInputRedirected"') do set "STDIN_REDIRECTED=%%i"
 if /i not "%STDIN_REDIRECTED%"=="True" pause
 exit /b 0
+

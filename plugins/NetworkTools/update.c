@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2016-2024
+ *     dmex    2016-2026
  *
  */
 
@@ -112,6 +112,50 @@ PPH_STRING GeoLiteDatabaseNameFormatString(
     case 1:
         return PhFormatString(Format, L"City");
     }
+}
+
+/**
+ * Validates a server-supplied download file name (from the Content-Disposition
+ * header) is a safe single path component before it is appended to the cache
+ * directory. Rejects path separators, traversal, reserved and control characters.
+ *
+ * \param FileName The file name to validate.
+ * \return TRUE if the file name is a safe leaf name, FALSE otherwise.
+ */
+BOOLEAN GeoLiteValidateFileName(
+    _In_ PPH_STRING FileName
+    )
+{
+    SIZE_T length;
+    SIZE_T i;
+
+    if (PhIsNullOrEmptyString(FileName))
+        return FALSE;
+
+    length = FileName->Length / sizeof(WCHAR);
+
+    if (length >= 255)
+        return FALSE;
+
+    for (i = 0; i < length; i++)
+    {
+        WCHAR c = FileName->Buffer[i];
+
+        // Reject path separators, reserved characters and controls.
+        if (c == L'\\' || c == L'/' || c == L':' ||
+            c == L'*' || c == L'?' || c == L'"' ||
+            c == L'<' || c == L'>' || c == L'|' ||
+            c < 32)
+        {
+            return FALSE;
+        }
+
+        // Reject path traversal.
+        if (c == L'.' && (i + 1) < length && FileName->Buffer[i + 1] == L'.')
+            return FALSE;
+    }
+
+    return TRUE;
 }
 
 NTSTATUS ExtractUpdateToFile(
@@ -283,6 +327,14 @@ BOOLEAN GeoLiteDownloadUpdateToFile(
         goto CleanupExit;
     }
 
+    // Reject a server-supplied name that is not a safe leaf (path traversal, separators).
+
+    if (!GeoLiteValidateFileName(httpHeaderFileName))
+    {
+        status = STATUS_FAIL_CHECK;
+        goto CleanupExit;
+    }
+
     // Create temporary file in the cache directory.
 
     PhMoveReference(&httpHeaderFileName, PhCreateCacheFile(Context->PortableMode, httpHeaderFileName, FALSE));
@@ -317,12 +369,12 @@ BOOLEAN GeoLiteDownloadUpdateToFile(
         ULONG64 timeTicks;
         ULONG64 timeBitsPerSecond;
         ULONG bytesDownloaded = 0;
-        ULONG bytesTotalDownloaded = 0;
+        ULONG64 bytesTotalDownloaded = 0;
         IO_STATUS_BLOCK isb;
         BYTE buffer[PAGE_SIZE];
 
         memset(buffer, 0, sizeof(buffer));
-        PhQuerySystemTime(&timeStart);
+        PhQueryUnbiasedInterruptTime(&timeStart);
 
         while (TRUE)
         {
@@ -368,16 +420,20 @@ BOOLEAN GeoLiteDownloadUpdateToFile(
             PhUpdateHash(&hashContext, buffer, bytesDownloaded);
 
             // Query the current time
-            PhQuerySystemTime(&timeNow);
+            PhQueryUnbiasedInterruptTime(&timeNow);
 
             // Calculate the number of ticks
-            bytesTotalDownloaded += (ULONG)isb.Information;
-            timeTicks = (timeNow.QuadPart - timeStart.QuadPart) / PH_TICKS_PER_SEC;
-            timeBitsPerSecond = bytesTotalDownloaded / __max(timeTicks, 1);
+            bytesTotalDownloaded += (ULONG64)isb.Information;
+            timeTicks = (ULONG64)(timeNow.QuadPart - timeStart.QuadPart);
+            timeBitsPerSecond = 0;
+            PhMultiplyDivide128(bytesTotalDownloaded, PH_TICKS_PER_SEC, timeTicks, 0, &timeBitsPerSecond);
 
             // Update download status (TODO: Update on timer callback)
             {
-                ULONG percent = PhMultiplyDivide(bytesTotalDownloaded, 100, httpContentLength);
+                ULONG64 percentValue = 0;
+
+                PhMultiplyDivide128(bytesTotalDownloaded, 100, httpContentLength, 0, &percentValue);
+                ULONG percent = (ULONG)percentValue;
                 PH_FORMAT format[9];
                 WCHAR string[MAX_PATH];
 
@@ -626,6 +682,7 @@ LRESULT CALLBACK GeoLiteDialogSubclassProc(
                 ShowWindow(WindowHandle, SW_RESTORE);
             else
                 ShowWindow(WindowHandle, SW_SHOW);
+            PhUpdateWindow(WindowHandle);
 
             SetForegroundWindow(WindowHandle);
         }

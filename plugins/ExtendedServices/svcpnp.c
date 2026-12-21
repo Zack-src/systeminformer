@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2022-2023
+ *     dmex    2022-2026
  *
  */
 
@@ -19,6 +19,7 @@ typedef struct _PNP_SERVICE_CONTEXT
 {
     HWND WindowHandle;
     HWND ListViewHandle;
+    HFONT WindowFont;
     PPH_SERVICE_ITEM ServiceItem;
     HIMAGELIST ImageList;
 } PNP_SERVICE_CONTEXT, *PPNP_SERVICE_CONTEXT;
@@ -149,7 +150,7 @@ BOOLEAN HardwareDeviceShowProperties(
         _In_ HWND hwndStub,
         _In_ HINSTANCE hAppInstance,
         _In_ PCWSTR lpCmdLine,
-        _In_ INT nCmdShow
+        _In_ LONG nCmdShow
         );
 
     //ULONG (WINAPI *DeviceAdvancedPropertiesW_I)(
@@ -202,48 +203,32 @@ BOOLEAN HardwareDeviceOpenKey(
     _In_ ULONG KeyIndex
     )
 {
-    CONFIGRET result;
-    DEVINST deviceInstanceHandle;
-    ULONG keyIndex;
-    HKEY keyHandle;
-
-    result = CM_Locate_DevNode(
-        &deviceInstanceHandle,
-        DeviceInstance->Buffer,
-        CM_LOCATE_DEVNODE_PHANTOM
-        );
-
-    if (result != CR_SUCCESS)
-    {
-        PhShowStatus(ParentWindow, L"Failed to locate the device.", 0, CM_MapCrToWin32Err(result, ERROR_UNKNOWN_PROPERTY));
-        return FALSE;
-    }
+    ULONG keyFlags;
+    HANDLE keyHandle;
 
     switch (KeyIndex)
     {
     case 4:
     default:
-        keyIndex = CM_REGISTRY_HARDWARE;
+        keyFlags = PH_DEVKEY_HARDWARE;
         break;
     case 5:
-        keyIndex = CM_REGISTRY_SOFTWARE;
+        keyFlags = PH_DEVKEY_SOFTWARE;
         break;
     case 6:
-        keyIndex = CM_REGISTRY_USER;
+        keyFlags = PH_DEVKEY_USER;
         break;
     case 7:
-        keyIndex = CM_REGISTRY_CONFIG;
+        keyFlags = PH_DEVKEY_CONFIG;
         break;
     }
 
-    if (CM_Open_DevInst_Key(
-        deviceInstanceHandle,
+    if (NT_SUCCESS(PhDevOpenObjectKey(
+        DeviceInstance,
         KEY_READ,
-        0,
-        RegDisposition_OpenExisting,
-        &keyHandle,
-        keyIndex
-        ) == CR_SUCCESS)
+        keyFlags,
+        &keyHandle
+        )))
     {
         PPH_STRING bestObjectName = NULL;
 
@@ -259,7 +244,7 @@ BOOLEAN HardwareDeviceOpenKey(
 
         if (bestObjectName)
         {
-            // HKLM\SYSTEM\ControlSet\Control\Class\ += DEVPKEY_Device_Driver
+            PhMoveReference(&bestObjectName, PhFormatNativeKeyName(bestObjectName));
             PhShellOpenKey2(ParentWindow, bestObjectName);
             PhDereferenceObject(bestObjectName);
         }
@@ -343,8 +328,8 @@ VOID EspShowDeviceInstanceMenu(
 
 VOID EspLoadDeviceInstanceImage(
     _In_ PPNP_SERVICE_CONTEXT Context,
-    _In_ GUID DeviceClass,
-    _In_ INT ItemIndex
+    _In_ PCGUID DeviceClass,
+    _In_ LONG ItemIndex
     )
 {
     HICON largeIcon;
@@ -359,7 +344,7 @@ VOID EspLoadDeviceInstanceImage(
         { DEVPKEY_DeviceClass_IconPath, DEVPROP_STORE_SYSTEM, NULL },
     };
 
-    classGuidString = PhFormatGuid(&DeviceClass);
+    classGuidString = PhFormatGuid(DeviceClass);
 
     if (!classGuidString)
         return;
@@ -419,7 +404,7 @@ VOID EspLoadDeviceInstanceImage(
                 if (PhExtractIconEx(
                     &dllIconPath->sr,
                     FALSE,
-                    (INT)index,
+                    (LONG)index,
                     PhGetSystemMetrics(SM_CXICON, dpiValue),
                     PhGetSystemMetrics(SM_CYICON, dpiValue),
                     0,
@@ -430,7 +415,7 @@ VOID EspLoadDeviceInstanceImage(
                 {
                     if (Context->ImageList)
                     {
-                        INT imageIndex = PhImageListAddIcon(Context->ImageList, largeIcon);
+                        LONG imageIndex = PhImageListAddIcon(Context->ImageList, largeIcon);
                         PhSetListViewItemImageIndex(Context->ListViewHandle, ItemIndex, imageIndex);
                         DestroyIcon(largeIcon);
                     }
@@ -573,7 +558,7 @@ BOOLEAN EspEnumerateDriverPnpDevicesAlt(
             0
             ) == CR_SUCCESS)
         {
-            INT lvItemIndex = PhAddListViewGroupItem(
+            LONG lvItemIndex = PhAddListViewGroupItem(
                 Context->ListViewHandle,
                 devicePresent ? 0 : 1,
                 MAXINT,
@@ -581,7 +566,7 @@ BOOLEAN EspEnumerateDriverPnpDevicesAlt(
                 PhCreateString(deviceIdentifier)
                 );
 
-            EspLoadDeviceInstanceImage(Context, classGuid, lvItemIndex);
+            EspLoadDeviceInstanceImage(Context, &classGuid, lvItemIndex);
         }
     }
 
@@ -641,7 +626,7 @@ BOOLEAN EspEnumerateDriverPnpDevices(
         for (ULONG i = 0; i < deviceCount; i++)
         {
             DEV_OBJECT device = deviceObjects[i];
-            INT lvItemIndex;
+            LONG lvItemIndex;
             PPH_STRING deviceName;
             PH_STRINGREF deviceInterface;
             PH_STRINGREF displayName;
@@ -658,7 +643,7 @@ BOOLEAN EspEnumerateDriverPnpDevices(
             displayName.Buffer = device.pProperties[1].Buffer;
             deviceObjectName.Length = device.pProperties[2].BufferSize;
             deviceObjectName.Buffer = device.pProperties[2].Buffer;
-            memcpy_s(&classGuid, sizeof(GUID), device.pProperties[3].Buffer, device.pProperties[3].BufferSize);
+            RtlCopyMemory_s(&classGuid, sizeof(GUID), device.pProperties[3].Buffer, device.pProperties[3].BufferSize);
             present = *(PDEVPROP_BOOLEAN)device.pProperties[4].Buffer == DEVPROP_TRUE;
 
             // TODO: USBXHCI service: %1 USB %2 eXtensible Host Controller - %3 (Microsoft);(ASMedia,3.0,1.0)
@@ -691,7 +676,7 @@ BOOLEAN EspEnumerateDriverPnpDevices(
                 PhGetString(deviceName),
                 PhCreateString2(&deviceInterface)
                 );
-            EspLoadDeviceInstanceImage(Context, classGuid, lvItemIndex);
+            EspLoadDeviceInstanceImage(Context, &classGuid, lvItemIndex);
 
             if (deviceName) PhDereferenceObject(deviceName);
         }
@@ -706,7 +691,7 @@ VOID EspFreeListViewDiskDriveEntries(
     _In_ PPNP_SERVICE_CONTEXT Context
     )
 {
-    INT index = INT_ERROR;
+    LONG index = INT_ERROR;
 
     while ((index = PhFindListViewItemByFlags(Context->ListViewHandle, index, LVNI_ALL)) != INT_ERROR)
     {
@@ -759,6 +744,8 @@ INT_PTR CALLBACK EspPnPServiceDlgProc(
             PhSetControlTheme(context->ListViewHandle, L"explorer");
             PhAddListViewColumn(context->ListViewHandle, 0, 0, 0, LVCFMT_LEFT, 350, L"PnP Devices");
             PhSetExtendedListView(context->ListViewHandle);
+            context->WindowFont = PhCreateTreeWindowFont(PhGetWindowDpi(WindowHandle));
+            SetWindowFont(context->ListViewHandle, context->WindowFont, FALSE);
             ExtendedListView_SetColumnWidth(context->ListViewHandle, 0, ELVSCW_AUTOSIZE_REMAININGSPACE);
             if (PhWindowsVersion > WINDOWS_7)
                 ListView_EnableGroupView(context->ListViewHandle, TRUE);
@@ -802,7 +789,18 @@ INT_PTR CALLBACK EspPnPServiceDlgProc(
 
             EspFreeListViewDiskDriveEntries(context);
 
+            if (context->WindowFont)
+                DeleteFont(context->WindowFont);
+
             PhFree(context);
+        }
+        break;
+    case WM_DPICHANGED_AFTERPARENT:
+        {
+            HFONT windowFont;
+
+            if (windowFont = PhCreateTreeWindowFont(PhGetWindowDpi(WindowHandle)))
+                PhSwapReferenceFont(&context->WindowFont, context->ListViewHandle, windowFont, TRUE);
         }
         break;
     case WM_SIZE:

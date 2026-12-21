@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010
- *     dmex    2020-2023
+ *     dmex    2020-2026
  *
  */
 
@@ -116,6 +116,7 @@ INT_PTR CALLBACK EspServiceDependenciesDlgProc(
                         context->ServiceListHandle = serviceListHandle;
                         EspLayoutServiceListControl(WindowHandle, serviceListHandle);
                         ShowWindow(serviceListHandle, SW_SHOW);
+                        PhUpdateWindow(serviceListHandle);
                     }
 
                     PhFree(serviceConfig);
@@ -134,6 +135,7 @@ INT_PTR CALLBACK EspServiceDependenciesDlgProc(
                     )->Buffer);
 
                 ShowWindow(GetDlgItem(WindowHandle, IDC_SERVICES_LAYOUT), SW_SHOW);
+                PhUpdateWindow(GetDlgItem(WindowHandle, IDC_SERVICES_LAYOUT));
                 PhClearReference(&errorMessage);
             }
 
@@ -250,6 +252,7 @@ INT_PTR CALLBACK EspServiceDependenciesDlgProc(
                         context->ServiceListHandle = serviceListHandle;
                         EspLayoutServiceListControl(WindowHandle, serviceListHandle);
                         ShowWindow(serviceListHandle, SW_SHOW);
+                        PhUpdateWindow(serviceListHandle);
                     }
 
                     PhFree(dependentServices);
@@ -268,6 +271,7 @@ INT_PTR CALLBACK EspServiceDependenciesDlgProc(
                     )->Buffer);
 
                 ShowWindow(GetDlgItem(WindowHandle, IDC_SERVICES_LAYOUT), SW_SHOW);
+                PhUpdateWindow(GetDlgItem(WindowHandle, IDC_SERVICES_LAYOUT));
                 PhClearReference(&errorMessage);
             }
 

@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2011-2013
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -104,9 +104,9 @@ VOID PhInitializeHandleList(
 
     TreeNew_SetRedraw(hwnd, TRUE);
 
-    TreeNew_SetSort(hwnd, 0, AscendingSortOrder);
-
     PhCmInitializeManager(&Context->Cm, hwnd, PHHNTLC_MAXIMUM, PhpHandleTreeNewPostSortFunction);
+
+    TreeNew_SetSort(hwnd, 0, AscendingSortOrder);
 
     PhInitializeTreeNewFilterSupport(&Context->TreeFilterSupport, hwnd, Context->NodeList);
 }
@@ -601,7 +601,7 @@ BOOLEAN NTAPI PhpHandleTreeNewCallback(
                     }
                     else
                     {
-                        PhInitializeStringRef(&getCellText->Text, L"Resolving....");
+                        PhInitializeStringRef(&getCellText->Text, L"Resolving...");
                     }
                 }
                 break;
@@ -613,7 +613,9 @@ BOOLEAN NTAPI PhpHandleTreeNewCallback(
             case PHHNTLC_OBJECTADDRESS:
                 {
                     if (handleItem->Object)
+                    {
                         PhInitializeStringRefLongHint(&getCellText->Text, handleItem->ObjectString);
+                    }
                 }
                 break;
             case PHHNTLC_ATTRIBUTES:
@@ -668,7 +670,7 @@ BOOLEAN NTAPI PhpHandleTreeNewCallback(
                     }
                     else
                     {
-                        PhInitializeStringRef(&getCellText->Text, L"Resolving....");
+                        PhInitializeStringRef(&getCellText->Text, L"Resolving...");
                     }
                 }
                 break;
@@ -779,7 +781,7 @@ BOOLEAN NTAPI PhpHandleTreeNewCallback(
             switch (keyEvent->VirtualKey)
             {
             case 'C':
-                if (GetKeyState(VK_CONTROL) < 0)
+                if (PhGetKeyState(VK_CONTROL))
                     SendMessage(context->ParentWindowHandle, WM_COMMAND, ID_HANDLE_COPY, 0);
                 break;
             case VK_DELETE:
@@ -787,7 +789,7 @@ BOOLEAN NTAPI PhpHandleTreeNewCallback(
                 SendMessage(context->ParentWindowHandle, WM_COMMAND, ID_HANDLE_CLOSE, 1);
                 break;
             case VK_RETURN:
-                if (GetKeyState(VK_CONTROL) >= 0)
+                if (!PhGetKeyState(VK_CONTROL))
                     SendMessage(context->ParentWindowHandle, WM_COMMAND, ID_HANDLE_PROPERTIES, 0);
                 else
                     SendMessage(context->ParentWindowHandle, WM_COMMAND, ID_HANDLE_OBJECTPROPERTIES1, 0);

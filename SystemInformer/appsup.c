@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -25,6 +25,54 @@
 #include <phsvccl.h>
 #include <thirdparty.h>
 #include <phconsole.h>
+
+VOID PhApplyThemeModeWithColors(
+    _In_ ULONG Mode,
+    _In_opt_ HWND RootWindow
+    )
+{
+    if (Mode == PhThemeModeCustom)
+    {
+        PH_WINDOW_THEME_PALETTE palette;
+
+        // Seed the Custom palette from the dark base (via PhApplyThemeMode), then
+        // composite the user's per-color settings onto it so the applied palette
+        // - and the background brush derived from it - reflect the saved colors.
+        PhApplyThemeMode(PhThemeModeCustom, NULL);
+        palette = *PhGetWindowThemePalette();
+        palette.ForegroundColor = PhGetIntegerSetting(SETTING_THEME_WINDOW_FOREGROUND_COLOR);
+        palette.BackgroundColor = PhGetIntegerSetting(SETTING_THEME_WINDOW_BACKGROUND_COLOR);
+        palette.Background2Color = PhGetIntegerSetting(SETTING_THEME_WINDOW_BACKGROUND2_COLOR);
+        palette.HighlightColor = PhGetIntegerSetting(SETTING_THEME_WINDOW_HIGHLIGHT_COLOR);
+        palette.Highlight2Color = PhGetIntegerSetting(SETTING_THEME_WINDOW_HIGHLIGHT2_COLOR);
+        palette.TextColor = PhGetIntegerSetting(SETTING_THEME_WINDOW_TEXT_COLOR);
+        PhSetWindowThemePalette(PhWindowThemeCustom1, &palette);
+
+        if (RootWindow)
+            PhReInitializeWindowTheme(RootWindow);
+    }
+    else
+    {
+        PhApplyThemeMode(Mode, RootWindow);
+    }
+}
+
+BOOLEAN PhIsThemeModeDark(
+    _In_ ULONG Mode
+    )
+{
+    switch (Mode)
+    {
+    case PhThemeModeDark:
+    case PhThemeModeCustom:
+        return TRUE;
+    case PhThemeModeExplorer: // follows the Windows light/dark preference
+    case PhThemeModeAutomatic:
+        return PhQueryWindowsUseDarkMode();
+    }
+
+    return FALSE;
+}
 
 /**
  * Determines whether a process is suspended.
@@ -163,7 +211,8 @@ static_assert(RTL_NUMBER_OF(PhProtectedSignerStrings) == PsProtectedSignerMax, "
 
 PPH_STRING PhGetProcessProtectionString(
     _In_ PS_PROTECTION Protection,
-    _In_ BOOLEAN IsSecureProcess
+    _In_ BOOLEAN IsSecureProcess,
+    _In_ BOOLEAN IsTamperProtected
     )
 {
     if (Protection.Level)
@@ -224,6 +273,7 @@ PPH_STRING PhGetProcessProtectionString(
     else
     {
         static PPH_STRING PhpProtectionSecureIUMString = NULL;
+        static PPH_STRING PhpProtectionAntiTamperString = NULL;
 
         if (!PhpProtectionSecureIUMString)
             PhpProtectionSecureIUMString = PhCreateString(L"Secure (IUM)");
@@ -231,6 +281,14 @@ PPH_STRING PhGetProcessProtectionString(
         if (IsSecureProcess)
         {
             return PhReferenceObject(PhpProtectionSecureIUMString);
+        }
+
+        if (!PhpProtectionAntiTamperString)
+            PhpProtectionAntiTamperString = PhCreateString(L"Anti-tamper");
+
+        if (IsTamperProtected)
+        {
+            return PhReferenceObject(PhpProtectionAntiTamperString);
         }
     }
 
@@ -621,6 +679,8 @@ PH_KNOWN_PROCESS_TYPE PhGetProcessKnownTypeEx(
                 knownProcessType = WindowsLogonProcessType;
             else if (PhEqualStringRef2(&name, L"\\svchost.exe", TRUE))
                 knownProcessType = ServiceHostProcessType;
+            else if (PhEqualStringRef2(&name, L"\\rdpinit.exe", TRUE))
+                knownProcessType = ExplorerProcessType; // alt
             else if (PhEqualStringRef2(&name, L"\\rundll32.exe", TRUE))
                 knownProcessType = RunDllAsAppProcessType;
             else if (PhEqualStringRef2(&name, L"\\dllhost.exe", TRUE))
@@ -976,6 +1036,7 @@ VOID PhShellExecuteUserString(
     static CONST PH_STRINGREF replacementToken = PH_STRINGREF_INIT(L"%s");
     PPH_STRING applicationDirectory;
     PPH_STRING executeString;
+    PPH_STRING expandedString;
     PH_STRINGREF stringBefore;
     PH_STRINGREF stringAfter;
     PPH_STRING ntMessage;
@@ -1010,11 +1071,15 @@ VOID PhShellExecuteUserString(
     }
 
     // Expand environment strings. (dmex)
-    PhMoveReference(&executeString, PhExpandEnvironmentStrings(&executeString->sr));
+    if (expandedString = PhExpandEnvironmentStrings(&executeString->sr))
+    {
+        PhMoveReference(&executeString, expandedString);
+    }
 
     if (!(applicationDirectory = PhGetApplicationDirectoryWin32()))
     {
         PhShowStatus(WindowHandle, L"Unable to locate the application directory.", STATUS_NOT_FOUND, 0);
+        PhDereferenceObject(executeString);
         return;
     }
 
@@ -1583,11 +1648,10 @@ VOID PhpAppendCommandLineArgument(
 
     PhAppendStringBuilder2(StringBuilder, L" -");
     PhAppendStringBuilder2(StringBuilder, Name);
-    PhAppendStringBuilder2(StringBuilder, L" \"");
-    temp = PhEscapeCommandLinePart(Value);
+    PhAppendCharStringBuilder(StringBuilder, L' ');
+    temp = PhQuoteCommandLine(Value, TRUE);
     PhAppendStringBuilder(StringBuilder, &temp->sr);
     PhDereferenceObject(temp);
-    PhAppendCharStringBuilder(StringBuilder, L'\"');
 }
 
 NTSTATUS PhShellProcessHackerEx(

@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2011-2015
- *     dmex    2016-2023
+ *     dmex    2016-2026
  *
  */
 
@@ -93,7 +93,7 @@ BOOLEAN OptionsEnumDbCallback(
     _In_ PDB_ENUM_CONTEXT Context
     )
 {
-    INT lvItemIndex;
+    LONG lvItemIndex;
     WCHAR value[PH_INT64_STR_LEN_1];
 
     PhPrintUInt32(value, ++Context->Count);
@@ -166,6 +166,7 @@ INT_PTR CALLBACK OptionsDlgProc(
     )
 {
     static PH_LAYOUT_MANAGER LayoutManager;
+    static HFONT WindowFont = NULL;
 
     switch (WindowMessage)
     {
@@ -175,6 +176,10 @@ INT_PTR CALLBACK OptionsDlgProc(
 
             PhSetListViewStyle(listview, TRUE, TRUE);
             PhSetControlTheme(listview, L"explorer");
+
+            WindowFont = PhCreateTreeWindowFont(PhGetWindowDpi(WindowHandle));
+            SetWindowFont(listview, WindowFont, FALSE);
+
             PhAddListViewColumn(listview, 0, 0, 0, LVCFMT_LEFT, 40, L"#");
             PhAddListViewColumn(listview, 1, 1, 1, LVCFMT_LEFT, 100, L"Type");
             PhAddListViewColumn(listview, 2, 2, 2, LVCFMT_LEFT, 100, L"Name");
@@ -210,6 +215,20 @@ INT_PTR CALLBACK OptionsDlgProc(
             PhSaveListViewColumnsToSetting(SETTING_NAME_OPTIONS_DB_COLUMNS, GetDlgItem(WindowHandle, IDC_DBLIST));
 
             PhDeleteLayoutManager(&LayoutManager);
+
+            if (WindowFont)
+            {
+                DeleteFont(WindowFont);
+                WindowFont = NULL;
+            }
+        }
+        break;
+    case WM_DPICHANGED:
+        {
+            HFONT windowFont;
+
+            if (windowFont = PhCreateTreeWindowFont(LOWORD(wParam)))
+                PhSwapReferenceFont(&WindowFont, GetDlgItem(WindowHandle, IDC_DBLIST), windowFont, TRUE);
         }
         break;
     case WM_SIZE:
@@ -256,9 +275,7 @@ INT_PTR CALLBACK OptionsDlgProc(
                 if (point.x == -1 && point.y == -1)
                     PhGetListViewContextMenuPoint(listviewHandle, &point);
 
-                PhGetSelectedListViewItemParams(listviewHandle, &listviewItems, &numberOfItems);
-
-                if (numberOfItems != 0)
+                if (PhGetSelectedListViewItemParams(listviewHandle, &listviewItems, &numberOfItems))
                 {
                     menu = PhCreateEMenu();
                     PhInsertEMenuItem(menu, PhCreateEMenuItem(0, 1, L"&Delete", NULL, NULL), ULONG_MAX);
@@ -309,9 +326,8 @@ INT_PTR CALLBACK OptionsDlgProc(
 
                     PhDestroyEMenu(menu);
                 }
-
-                PhFree(listviewItems);
-            }
+                    PhFree(listviewItems);
+                }
         }
         break;
     case WM_CTLCOLORBTN:
@@ -324,3 +340,5 @@ INT_PTR CALLBACK OptionsDlgProc(
 
     return FALSE;
 }
+
+

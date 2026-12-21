@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2011-2015
- *     dmex    2016-2023
+ *     dmex    2016-2026
  *     jxy-s   2024
  *
  */
@@ -47,6 +47,11 @@ INT_PTR CALLBACK EtpNpuPanelDialogProc(
     _In_ UINT WindowMessage,
     _In_ WPARAM wParam,
     _In_ LPARAM lParam
+    );
+
+VOID EtpGetNpuGraphRects(
+    _Out_writes_(6) RECT LabelRects[6],
+    _Out_writes_(6) RECT GraphRects[6]
     );
 
 VOID EtpCreateNpuGraphs(

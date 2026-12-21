@@ -6,65 +6,30 @@
  * Authors:
  *
  *     wj32    2011
- *     dmex    2016-2024
+ *     dmex    2016-2026
  *
  */
 
 #include "wndexp.h"
 #include <commdlg.h>
 
-typedef struct _WINDOWS_CONTEXT
-{
-    HWND TreeNewHandle;
-    HWND SearchBoxHandle;
-    HFONT TreeWindowFont;
-
-    HWND FindWindowButtonHandle;
-    WNDPROC FindWindowButtonWindowProc;
-    PH_CALLBACK_REGISTRATION WindowNotifyCallbackRegistration;
-
-    WE_WINDOW_TREE_CONTEXT TreeContext;
-    WE_WINDOW_SELECTOR Selector;
-
-    PH_LAYOUT_MANAGER LayoutManager;
-
-    HWND HighlightingWindow;
-    ULONG HighlightingWindowCount;
-
-    BOOLEAN TargetingWindow;
-    BOOLEAN TargetingCurrentWindowDraw;
-    BOOLEAN TargetingCompleted;
-    HWND TargetingCurrentWindow;
-} WINDOWS_CONTEXT, *PWINDOWS_CONTEXT;
-
-typedef struct _WE_WINDOW_ENUM_CONTEXT
-{
-    _In_ PWINDOWS_CONTEXT WindowContext;
-    _In_ PWE_WINDOW_NODE RootNode;
-    _In_opt_ HANDLE FilterProcessId;
-    _In_opt_ HANDLE FilterThreadId;
-} WE_WINDOW_ENUM_CONTEXT, *PWE_WINDOW_ENUM_CONTEXT;
-
 INT_PTR CALLBACK WepWindowsDlgProc(
-    _In_ HWND hwndDlg,
-    _In_ UINT uMsg,
+    _In_ HWND WindowHandle,
+    _In_ UINT WindowMessage,
     _In_ WPARAM wParam,
     _In_ LPARAM lParam
     );
 
 INT_PTR CALLBACK WepWindowsPageProc(
-    _In_ HWND hwndDlg,
-    _In_ UINT uMsg,
+    _In_ HWND WindowHandle,
+    _In_ UINT WindowMessage,
     _In_ WPARAM wParam,
     _In_ LPARAM lParam
     );
 
-VOID WepAddEnumChildWindows(
-    _In_ PWINDOWS_CONTEXT Context,
-    _In_opt_ PWE_WINDOW_NODE ParentNode,
-    _In_ HWND hwnd,
-    _In_opt_ HANDLE FilterProcessId,
-    _In_opt_ HANDLE FilterThreadId
+VOID WepRemoveWindowNode(
+    _In_ PWE_WINDOW_NODE WindowNode,
+    _In_opt_ PWE_WINDOW_TREE_CONTEXT Context
     );
 
 HWND WepWindowsDialogHandle = NULL;
@@ -127,12 +92,16 @@ VOID WeShowWindowsDialog(
     {
         PWINDOWS_CONTEXT context;
 
-        context = PhAllocateZero(sizeof(WINDOWS_CONTEXT));
-        memcpy(&context->Selector, Selector, sizeof(WE_WINDOW_SELECTOR));
+        context = PhCreateAlloc(sizeof(WINDOWS_CONTEXT));
+        memset(context, 0, sizeof(WINDOWS_CONTEXT));
+        RtlCopyMemory(&context->Selector, Selector, sizeof(WE_WINDOW_SELECTOR));
+        context->ColorNew = PhGetIntegerSetting(L"ColorNew");
+        context->ColorRemoved = PhGetIntegerSetting(L"ColorRemoved");
+        context->HighlightingDuration = PhGetIntegerSetting(L"HighlightingDuration");
 
         if (!NT_SUCCESS(PhCreateThreadEx(&WepWindowsDialogThreadHandle, WepShowWindowsDialogThread, context)))
         {
-            PhFree(context);
+            PhDereferenceObject(context);
             PhShowError2(ParentWindowHandle, L"Unable to create the window.", L"%s", L"");
             return;
         }
@@ -150,8 +119,12 @@ VOID WeShowWindowsPropPage(
 {
     PWINDOWS_CONTEXT context;
 
-    context = PhAllocateZero(sizeof(WINDOWS_CONTEXT));
-    memcpy(&context->Selector, Selector, sizeof(WE_WINDOW_SELECTOR));
+    context = PhCreateAlloc(sizeof(WINDOWS_CONTEXT));
+    memset(context, 0, sizeof(WINDOWS_CONTEXT));
+    RtlCopyMemory(&context->Selector, Selector, sizeof(WE_WINDOW_SELECTOR));
+    context->ColorNew = PhGetIntegerSetting(L"ColorNew");
+    context->ColorRemoved = PhGetIntegerSetting(L"ColorRemoved");
+    context->HighlightingDuration = PhGetIntegerSetting(L"HighlightingDuration");
 
     PhAddProcessPropPage(
         Context->PropContext,
@@ -171,391 +144,372 @@ VOID WepDeleteWindowSelector(
     }
 }
 
-VOID WepFillWindowInfo(
-    _In_ PWE_WINDOW_TREE_CONTEXT Context,
-    _In_ PWE_WINDOW_NODE Node
-    )
-{
-    PPH_STRING windowText;
-
-    PhPrintPointer(Node->WindowHandleString, Node->WindowHandle);
-    GetClassName(Node->WindowHandle, Node->WindowClass, RTL_NUMBER_OF(Node->WindowClass));
-
-    if (PhGetWindowTextEx(Node->WindowHandle, PH_GET_WINDOW_TEXT_INTERNAL, &windowText) > 0)
-        PhMoveReference(&Node->WindowText, windowText);
-
-    if (PhIsNullOrEmptyString(Node->WindowText))
-        PhMoveReference(&Node->WindowText, PhReferenceEmptyString());
-
-    PhGetWindowClientId(Node->WindowHandle, &Node->ClientId);
-    Node->ThreadString = PhGetClientIdName(&Node->ClientId);
-
-    Node->WindowVisible = !!IsWindowVisible(Node->WindowHandle);
-    Node->HasChildren = !!FindWindowEx(Node->WindowHandle, NULL, NULL, NULL);
-
-    if (Node->ClientId.UniqueProcess)
-    {
-        PPH_PROCESS_ITEM processItem;
-        PVOID instanceHandle;
-        PPH_STRING fileName;
-
-        if (processItem = PhReferenceProcessItem(Node->ClientId.UniqueProcess))
-        {
-            if (processItem->QueryHandle)
-            {
-                if (!(instanceHandle = (PVOID)GetWindowLongPtr(Node->WindowHandle, GWLP_HINSTANCE)))
-                {
-                    instanceHandle = (PVOID)GetClassLongPtr(Node->WindowHandle, GCLP_HMODULE);
-                }
-
-                if (instanceHandle)
-                {
-                    if (NT_SUCCESS(PhGetProcessMappedFileName(processItem->QueryHandle, instanceHandle, &fileName)))
-                    {
-                        PhMoveReference(&fileName, PhGetFileName(fileName));
-                        PhSetReference(&Node->FileNameWin32, fileName);
-
-                        PhMoveReference(&fileName, PhGetBaseName(fileName));
-                        PhMoveReference(&Node->ModuleString, fileName);
-                    }
-                }
-            }
-
-            PhDereferenceObject(processItem);
-        }
-    }
-
-    if (Context->FilterSupport.FilterList) // Note: Apply filter after filling window node data. (dmex)
-        Node->Node.Visible = PhApplyTreeNewFiltersToNode(&Context->FilterSupport, &Node->Node);
-}
-
-PWE_WINDOW_NODE WepAddChildWindowNode(
-    _In_ PWE_WINDOW_TREE_CONTEXT Context,
-    _In_opt_ PWE_WINDOW_NODE ParentNode,
-    _In_ HWND WindowHandle
-    )
-{
-    PWE_WINDOW_NODE childNode;
-
-    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_ENUM_ALTERNATE))
-    {
-        if (childNode = WeFindWindowNode(Context, WindowHandle))
-            return childNode;
-    }
-
-    childNode = WeAddWindowNode(Context, WindowHandle);
-    WepFillWindowInfo(Context, childNode);
-
-    if (ParentNode)
-    {
-        // This is a child node.
-        childNode->Node.Expanded = TRUE;
-        childNode->Parent = ParentNode;
-
-        PhAddItemList(ParentNode->Children, childNode);
-    }
-    else
-    {
-        // This is a root node.
-        childNode->Node.Expanded = TRUE;
-
-        PhAddItemList(Context->NodeRootList, childNode);
-    }
-
-    return childNode;
-}
-
-_Function_class_(PH_WINDOW_ENUM_CALLBACK)
-BOOLEAN CALLBACK WepEnumChildWindowsProc(
-    _In_ HWND WindowHandle,
-    _In_ PVOID Context
-    )
-{
-    PWE_WINDOW_ENUM_CONTEXT context = (PWE_WINDOW_ENUM_CONTEXT)Context;
-    PWE_WINDOW_NODE childNode;
-    CLIENT_ID clientId;
-
-    if (!NT_SUCCESS(PhGetWindowClientId(WindowHandle, &clientId)))
-        return TRUE;
-
-    if (
-        (!context->FilterProcessId || clientId.UniqueProcess == context->FilterProcessId) &&
-        (!context->FilterThreadId || clientId.UniqueThread == context->FilterThreadId)
-        )
-    {
-        childNode = WepAddChildWindowNode(
-            &context->WindowContext->TreeContext,
-            context->RootNode,
-            WindowHandle
-            );
-
-        if (childNode->HasChildren)
-        {
-            WepAddEnumChildWindows(
-                context->WindowContext,
-                childNode,
-                WindowHandle,
-                context->FilterProcessId,
-                context->FilterThreadId
-                );
-        }
-    }
-
-    return TRUE;
-}
-
-VOID WepAddEnumChildWindows(
-    _In_ PWINDOWS_CONTEXT Context,
-    _In_opt_ PWE_WINDOW_NODE ParentNode,
-    _In_ HWND WindowHandle,
-    _In_opt_ HANDLE FilterProcessId,
-    _In_opt_ HANDLE FilterThreadId
-    )
-{
-    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_ENUM_ALTERNATE) && WindowHandle != HWND_MESSAGE)
-    {
-        WE_WINDOW_ENUM_CONTEXT enumContext;
-
-        enumContext.WindowContext = Context;
-        enumContext.RootNode = ParentNode;
-        enumContext.FilterProcessId = FilterProcessId;
-        enumContext.FilterThreadId = FilterThreadId;
-
-        PhEnumChildWindows(WindowHandle, WepEnumChildWindowsProc, &enumContext);
-    }
-    else
-    {
-        HWND childWindow = NULL;
-        ULONG i = 0;
-
-        // We use FindWindowEx because EnumWindows doesn't return Metro app windows.
-        // Set a reasonable limit to prevent infinite loops.
-        while (i < 0x4000 && (childWindow = FindWindowEx(WindowHandle, childWindow, NULL, NULL)))
-        {
-            CLIENT_ID clientId;
-
-            if (!NT_SUCCESS(PhGetWindowClientId(childWindow, &clientId)))
-                continue;
-
-            if (
-                (!FilterProcessId || clientId.UniqueProcess == FilterProcessId) &&
-                (!FilterThreadId || clientId.UniqueThread == FilterThreadId)
-                )
-            {
-                PWE_WINDOW_NODE childNode = WepAddChildWindowNode(&Context->TreeContext, ParentNode, childWindow);
-
-                if (WindowHandle == HWND_MESSAGE)
-                {
-                    childNode->WindowMessageOnly = TRUE;
-                }
-
-                if (childNode->HasChildren)
-                {
-                    WepAddEnumChildWindows(Context, childNode, childWindow, NULL, NULL);
-                }
-            }
-
-            i++;
-        }
-    }
-}
-
-BOOL CALLBACK WepEnumDesktopWindowsProc(
-    _In_ HWND hwnd,
-    _In_ LPARAM lParam
-    )
-{
-    PWINDOWS_CONTEXT context = (PWINDOWS_CONTEXT)lParam;
-
-    WepAddChildWindowNode(&context->TreeContext, NULL, hwnd);
-
-    return TRUE;
-}
-
-VOID WepAddDesktopWindows(
-    _In_ PWINDOWS_CONTEXT Context,
-    _In_ PWSTR DesktopName
-    )
-{
-    HDESK desktopHandle;
-
-    if (desktopHandle = OpenDesktop(DesktopName, 0, FALSE, DESKTOP_ENUMERATE))
-    {
-        EnumDesktopWindows(desktopHandle, WepEnumDesktopWindowsProc, (LPARAM)Context);
-        CloseDesktop(desktopHandle);
-    }
-}
-
 VOID WepRefreshWindows(
     _In_ PWINDOWS_CONTEXT Context
     )
 {
+    PhBoostProvider(&Context->ProviderRegistration, NULL);
+
     TreeNew_SetRedraw(Context->TreeNewHandle, FALSE);
     WeClearWindowTree(&Context->TreeContext);
-
-    switch (Context->Selector.Type)
+    WepAddEnumWindowsByViewMode(Context);
+    if (Context->TreeContext.ViewMode == WeWindowViewModeParentChild ||
+        Context->TreeContext.ViewMode == WeWindowViewModeOwner ||
+        Context->TreeContext.ViewMode == WeWindowViewModeZOrder)
     {
-    case WeWindowSelectorAll:
-        {
-            PWE_WINDOW_NODE desktopNode;
-
-            desktopNode = WeAddWindowNode(&Context->TreeContext, GetDesktopWindow());
-            WepFillWindowInfo(&Context->TreeContext, desktopNode);
-
-            PhAddItemList(Context->TreeContext.NodeRootList, desktopNode); // HACK
-
-            WepAddEnumChildWindows(
-                Context,
-                desktopNode,
-                desktopNode->WindowHandle,
-                NULL,
-                NULL
-                );
-
-            WepAddEnumChildWindows(
-                Context,
-                desktopNode,
-                HWND_MESSAGE,
-                NULL,
-                NULL
-                );
-
-            desktopNode->HasChildren = TRUE;
-        }
-        break;
-    case WeWindowSelectorThread:
-        {
-            WepAddEnumChildWindows(
-                Context,
-                NULL,
-                GetDesktopWindow(),
-                NULL,
-                Context->Selector.Thread.ThreadId
-                );
-
-            WepAddEnumChildWindows(
-                Context,
-                NULL,
-                HWND_MESSAGE,
-                NULL,
-                Context->Selector.Thread.ThreadId
-                );
-        }
-        break;
-    case WeWindowSelectorProcess:
-        {
-            WepAddEnumChildWindows(
-                Context,
-                NULL,
-                GetDesktopWindow(),
-                Context->Selector.Process.ProcessId,
-                NULL
-                );
-
-            WepAddEnumChildWindows(
-                Context,
-                NULL,
-                HWND_MESSAGE,
-                Context->Selector.Process.ProcessId,
-                NULL
-                );
-        }
-        break;
-    case WeWindowSelectorDesktop:
-        {
-            WepAddDesktopWindows(
-                Context,
-                PhGetString(Context->Selector.Desktop.DesktopName)
-                );
-        }
-        break;
+        WeExpandAllWindowNodes(&Context->TreeContext, TRUE);
     }
-
     TreeNew_NodesStructured(Context->TreeNewHandle);
     TreeNew_SetRedraw(Context->TreeNewHandle, TRUE);
+    PhInvalidateRect(Context->TreeNewHandle, NULL, FALSE);
 }
 
-PPH_STRING WepGetWindowTitleForSelector(
-    _In_ PWE_WINDOW_SELECTOR Selector
+//VOID WepEnumerateParentChildWindows(
+//    _In_ PWINDOWS_CONTEXT Context,
+//    _In_opt_ HANDLE FilterProcessId,
+//    _In_opt_ HANDLE FilterThreadId
+//    )
+//{
+//    // This logic is adapted from the commented-out WepRefreshWindows block
+//    switch (Context->Selector.Type)
+//    {
+//    case WeWindowSelectorAll:
+//        {
+//            PWE_WINDOW_NODE desktopNode;
+//            PWE_WINDOW_ITEM windowItem;
+//
+//            windowItem = WeCreateWindowItem(GetDesktopWindow());
+//            windowItem->ParentHandle = NULL;
+//
+//            PhGetWindowClientId(windowItem->WindowHandle, &windowItem->ClientId);
+//            windowItem->WindowVisible = !!IsWindowVisible(windowItem->WindowHandle);
+//
+//            // Populate window text and class for desktop window
+//            {
+//                ULONG windowTextLength = 0;
+//                WCHAR windowText[0x100];
+//
+//                if (NT_SUCCESS(PhGetClassName(
+//                    windowItem->WindowHandle,
+//                    windowText,
+//                    RTL_NUMBER_OF(windowText),
+//                    &windowTextLength
+//                    )) && windowTextLength != 0)
+//                {
+//                    windowItem->WindowClassText = PhCreateStringEx(windowText, windowTextLength * sizeof(WCHAR));
+//                }
+//
+//                if (NT_SUCCESS(PhGetWindowTextToBuffer(
+//                    windowItem->WindowHandle,
+//                    PH_GET_WINDOW_TEXT_INTERNAL,
+//                    windowText,
+//                    RTL_NUMBER_OF(windowText),
+//                    &windowTextLength
+//                    )) && windowTextLength != 0)
+//                {
+//                    windowItem->WindowText = PhCreateStringEx(windowText, windowTextLength * sizeof(WCHAR));
+//                }
+//            }
+//
+//            desktopNode = WeAddWindowNode(&Context->TreeContext, windowItem, 0);
+//
+//            if (windowItem->WindowText)
+//                PhDereferenceObject(windowItem->WindowText);
+//
+//            WepFillWindowInfo(&Context->TreeContext, desktopNode);
+//
+//            // Recursively add child windows of the desktop
+//            WepAddEnumChildWindows(
+//                Context,
+//                desktopNode,
+//                desktopNode->WindowHandle,
+//                NULL,
+//                NULL
+//                );
+//
+//            // Add message-only windows
+//            WepAddEnumChildWindows(
+//                Context,
+//                desktopNode,
+//                HWND_MESSAGE,
+//                NULL,
+//                NULL
+//                );
+//
+//            desktopNode->HasChildren = TRUE;
+//        }
+//        break;
+//    case WeWindowSelectorThread:
+//        {
+//            WepAddEnumChildWindows(
+//                Context,
+//                NULL,
+//                GetDesktopWindow(),
+//                NULL,
+//                Context->Selector.Thread.ThreadId
+//                );
+//
+//            WepAddEnumChildWindows(
+//                Context,
+//                NULL,
+//                HWND_MESSAGE,
+//                NULL,
+//                Context->Selector.Thread.ThreadId
+//                );
+//        }
+//        break;
+//    case WeWindowSelectorProcess:
+//        {
+//            WepAddEnumChildWindows(
+//                Context,
+//                NULL,
+//                GetDesktopWindow(),
+//                Context->Selector.Process.ProcessId,
+//                NULL
+//                );
+//
+//            WepAddEnumChildWindows(
+//                Context,
+//                NULL,
+//                HWND_MESSAGE,
+//                Context->Selector.Process.ProcessId,
+//                NULL
+//                );
+//        }
+//        break;
+//    case WeWindowSelectorDesktop:
+//        {
+//            WepAddDesktopWindows(
+//                Context,
+//                PhGetString(Context->Selector.Desktop.DesktopName)
+//                );
+//        }
+//        break;
+//    }
+//}
+//
+//VOID WepEnumerateZOrderWindows(
+//    _In_ PWINDOWS_CONTEXT Context,
+//    _In_opt_ HANDLE FilterProcessId,
+//    _In_opt_ HANDLE FilterThreadId
+//    )
+//{
+//    HWND currentWindow = GetWindow(GetDesktopWindow(), GW_CHILD); // Get the topmost top-level window
+//
+//    while (currentWindow)
+//    {
+//        CLIENT_ID clientId;
+//        if (!NT_SUCCESS(PhGetWindowClientId(currentWindow, &clientId)))
+//        {
+//            currentWindow = GetWindow(currentWindow, GW_HWNDNEXT);
+//            continue;
+//        }
+//
+//        if (
+//            (!FilterProcessId || clientId.UniqueProcess == FilterProcessId) &&
+//            (!FilterThreadId || clientId.UniqueThread == FilterThreadId)
+//            )
+//        {
+//            // Add currentWindow as a root node. In Z-order view, all top-level windows are "siblings" conceptually.
+//            // The TreeNew callback will handle GW_HWNDNEXT for displaying sub-items.
+//            PWE_WINDOW_NODE windowNode = WepAddChildWindowNode(&Context->TreeContext, NULL, currentWindow);
+//            if (windowNode)
+//            {
+//                // Set HasChildren to TRUE if there's a next window in Z-order
+//                windowNode->HasChildren = (GetWindow(currentWindow, GW_HWNDNEXT) != NULL);
+//            }
+//        }
+//        currentWindow = GetWindow(currentWindow, GW_HWNDNEXT);
+//    }
+//}
+
+// Helper function to find or create a node for an HWND
+//PWE_WINDOW_NODE WepGetOrCreateWindowNode(
+//    _In_ PWINDOWS_CONTEXT Context,
+//    _In_ HWND WindowHandle
+//    )
+//{
+//    PWE_WINDOW_NODE node = WeFindWindowNode(&Context->TreeContext, WindowHandle);
+//    if (!node)
+//    {
+//        PWE_WINDOW_ITEM windowItem = WeCreateWindowItem(WindowHandle);
+//        PhGetWindowClientId(WindowHandle, &windowItem->ClientId);
+//        windowItem->WindowVisible = !!IsWindowVisible(WindowHandle);
+//
+//        // Populate text and class for the new window item
+//        {
+//            ULONG windowTextLength = 0;
+//            WCHAR windowText[0x100];
+//
+//            if (NT_SUCCESS(PhGetClassName(
+//                WindowHandle,
+//                windowText,
+//                RTL_NUMBER_OF(windowText),
+//                &windowTextLength
+//                )) && windowTextLength != 0)
+//            {
+//                windowItem->WindowClassText = PhCreateStringEx(windowText, windowTextLength * sizeof(WCHAR));
+//            }
+//
+//            if (NT_SUCCESS(PhGetWindowTextToBuffer(
+//                WindowHandle,
+//                PH_GET_WINDOW_TEXT_INTERNAL,
+//                windowText,
+//                RTL_NUMBER_OF(windowText),
+//                &windowTextLength
+//                )) && windowTextLength != 0)
+//            {
+//                windowItem->WindowText = PhCreateStringEx(windowText, windowTextLength * sizeof(WCHAR));
+//            }
+//        }
+//
+//        node = WeAddWindowNode(&Context->TreeContext, windowItem, 0); // Add as root for now, parent will be set later
+//        if (windowItem->WindowText)
+//            PhDereferenceObject(windowItem->WindowText);
+//        WepFillWindowInfo(&Context->TreeContext, node);
+//    }
+//    return node;
+//}
+
+//VOID WepEnumerateOwnerChainWindows(
+//    _In_ PWINDOWS_CONTEXT Context,
+//    _In_opt_ HANDLE FilterProcessId,
+//    _In_opt_ HANDLE FilterThreadId
+//    )
+//{
+//    // First pass: Add all top-level windows to NodeList and NodeRootList (temporarily as roots)
+//    // Then second pass: Identify owner-owned relationships and adjust parent/children lists
+//
+//    PPH_LIST allTopLevelWindows = PhCreateList(100);
+//    HWND currentWindow = GetWindow(GetDesktopWindow(), GW_CHILD); // Get the topmost top-level window
+//
+//    while (currentWindow)
+//    {
+//        CLIENT_ID clientId;
+//        if (!NT_SUCCESS(PhGetWindowClientId(currentWindow, &clientId)))
+//        {
+//            currentWindow = GetWindow(currentWindow, GW_HWNDNEXT);
+//            continue;
+//        }
+//
+//        if (
+//            (!FilterProcessId || clientId.UniqueProcess == FilterProcessId) &&
+//            (!FilterThreadId || clientId.UniqueThread == FilterThreadId)
+//            )
+//        {
+//            PhAddItemList(allTopLevelWindows, currentWindow);
+//            // We'll create nodes for these in the next pass
+//        }
+//        currentWindow = GetWindow(currentWindow, GW_HWNDNEXT);
+//    }
+//
+//    // Now process these windows to build owner-chain hierarchy
+//    for (ULONG i = 0; i < allTopLevelWindows->Count; i++)
+//    {
+//        HWND windowHandle = (HWND)allTopLevelWindows->Items[i];
+//        HWND ownerHandle = GetWindow(windowHandle, GW_OWNER);
+//
+//        PWE_WINDOW_NODE windowNode = WepGetOrCreateWindowNode(Context, windowHandle);
+//
+//        if (ownerHandle && ownerHandle != GetDesktopWindow()) // Check for a valid owner
+//        {
+//            PWE_WINDOW_NODE ownerNode = WepGetOrCreateWindowNode(Context, ownerHandle);
+//            if (ownerNode)
+//            {
+//                // Remove from root list if it was added as a root initially
+//                ULONG index;
+//                if ((index = PhFindItemList(Context->TreeContext.NodeRootList, windowNode)) != ULONG_MAX)
+//                {
+//                    PhRemoveItemList(Context->TreeContext.NodeRootList, index);
+//                }
+//
+//                // Set parent and add to children list for owner-owned relationship
+//                // For owner chain, Node->Children will represent owned windows
+//                if (!windowNode->WindowItem->ParentHandle) // Only set if not already parented (e.g. from GW_CHILD)
+//                    windowNode->WindowItem->ParentHandle = ownerHandle;
+//
+//                windowNode->Parent = ownerNode; // This sets the logical parent for the tree
+//                if (PhFindItemList(ownerNode->Children, windowNode) == ULONG_MAX) // Avoid duplicates
+//                    PhAddItemList(ownerNode->Children, windowNode);
+//                ownerNode->HasChildren = TRUE;
+//            }
+//        }
+//        else
+//        {
+//            // Ensure it's in the root list if it has no owner or owner is desktop
+//            ULONG index;
+//            if ((index = PhFindItemList(Context->TreeContext.NodeRootList, windowNode)) == ULONG_MAX)
+//            {
+//                 PhAddItemList(Context->TreeContext.NodeRootList, windowNode);
+//            }
+//        }
+//    }
+//    PhDereferenceObject(allTopLevelWindows); // Free the temporary list
+//}
+//
+//PPH_STRING WepGetWindowTitleForSelector(
+//    _In_ PWE_WINDOW_SELECTOR Selector
+//    )
+//{
+//    switch (Selector->Type)
+//    {
+//    case WeWindowSelectorAll:
+//        {
+//            return PhCreateString(L"Windows - All");
+//        }
+//        break;
+//    case WeWindowSelectorThread:
+//        {
+//            return PhFormatString(L"Windows - Thread %lu", HandleToUlong(Selector->Thread.ThreadId));
+//        }
+//        break;
+//    case WeWindowSelectorProcess:
+//        {
+//            CLIENT_ID clientId;
+//
+//            clientId.UniqueProcess = Selector->Process.ProcessId;
+//            clientId.UniqueThread = NULL;
+//
+//            return PhConcatStrings2(L"Windows - ", PH_AUTO_T(PH_STRING, PhGetClientIdName(&clientId))->Buffer);
+//        }
+//        break;
+//    case WeWindowSelectorDesktop:
+//        {
+//            return PhFormatString(L"Windows - Desktop \"%s\"", Selector->Desktop.DesktopName->Buffer);
+//        }
+//        break;
+//    default:
+//        return PhCreateString(L"Windows");
+//    }
+//}
+//
+
+static VOID SelectDefaultImeWindowColor(
+    _In_ HWND WindowHandle,
+    _Inout_ PWE_WINDOW_TREE_CONTEXT TreeContext
     )
 {
-    switch (Selector->Type)
+    static COLORREF customColors[16] = { 0 };
+    CHOOSECOLOR chooseColor = { sizeof(CHOOSECOLOR) };
+
+    chooseColor.hwndOwner = WindowHandle;
+    chooseColor.rgbResult = TreeContext->DefaultImeWindowColor;
+    chooseColor.lpCustColors = customColors;
+    chooseColor.Flags = CC_ANYCOLOR | CC_FULLOPEN | CC_SOLIDCOLOR | CC_RGBINIT;
+
+    if (ChooseColor(&chooseColor))
     {
-    case WeWindowSelectorAll:
-        {
-            return PhCreateString(L"Windows - All");
-        }
-        break;
-    case WeWindowSelectorThread:
-        {
-            return PhFormatString(L"Windows - Thread %lu", HandleToUlong(Selector->Thread.ThreadId));
-        }
-        break;
-    case WeWindowSelectorProcess:
-        {
-            CLIENT_ID clientId;
-
-            clientId.UniqueProcess = Selector->Process.ProcessId;
-            clientId.UniqueThread = NULL;
-
-            return PhConcatStrings2(L"Windows - ", PH_AUTO_T(PH_STRING, PhGetClientIdName(&clientId))->Buffer);
-        }
-        break;
-    case WeWindowSelectorDesktop:
-        {
-            return PhFormatString(L"Windows - Desktop \"%s\"", Selector->Desktop.DesktopName->Buffer);
-        }
-        break;
-    default:
-        return PhCreateString(L"Windows");
+        PhSetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_DEFAULTIME_COLOR, chooseColor.rgbResult);
+        TreeContext->DefaultImeWindowColor = chooseColor.rgbResult;
+        WeInvalidateWindowTreeColors(TreeContext);
     }
 }
 
-VOID DrawWindowBorderForTargeting(
-    _In_ HWND hWnd
-    )
-{
-    RECT rect;
-    HDC hdc;
-    LONG dpiValue;
-
-    GetWindowRect(hWnd, &rect);
-    hdc = GetWindowDC(hWnd);
-
-    if (hdc)
-    {
-        INT penWidth;
-        INT oldDc;
-        HPEN pen;
-        HBRUSH brush;
-
-        dpiValue = PhGetWindowDpi(hWnd);
-        penWidth = PhGetSystemMetrics(SM_CXBORDER, dpiValue) * 3;
-
-        oldDc = SaveDC(hdc);
-
-        // Get an inversion effect.
-        SetROP2(hdc, R2_NOT);
-
-        pen = CreatePen(PS_INSIDEFRAME, penWidth, RGB(0x00, 0x00, 0x00));
-        SelectPen(hdc, pen);
-
-        brush = GetStockBrush(NULL_BRUSH);
-        SelectBrush(hdc, brush);
-
-        // Draw the rectangle.
-        Rectangle(hdc, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
-
-        // Cleanup.
-        DeletePen(pen);
-
-        RestoreDC(hdc, oldDc);
-        ReleaseDC(hWnd, hdc);
-    }
-}
 
 PPH_EMENU WepCreateWindowMenu(
-    _In_ PPH_EMENU WindowMenu
+    _In_ PPH_EMENU WindowMenu,
+    _In_ BOOLEAN IncludeProperties,
+    _In_ BOOLEAN IncludeCopy
     )
 {
     PPH_EMENU_ITEM menuItem;
@@ -594,142 +548,373 @@ PPH_EMENU WepCreateWindowMenu(
     PhInsertEMenuItem(WindowMenu, PhCreateEMenuItem(0, ID_WINDOW_HIGHLIGHT, L"Highlight", NULL, NULL), ULONG_MAX);
     PhInsertEMenuItem(WindowMenu, PhCreateEMenuItem(0, ID_WINDOW_GOTOPROCESS, L"Go to process...", NULL, NULL), ULONG_MAX);
     PhInsertEMenuItem(WindowMenu, PhCreateEMenuItem(0, ID_WINDOW_GOTOTHREAD, L"Go to thread...", NULL, NULL), ULONG_MAX);
-    PhInsertEMenuItem(WindowMenu, PhCreateEMenuItem(0, ID_WINDOW_PROPERTIES, L"Properties", NULL, NULL), ULONG_MAX);
+    if (IncludeProperties)
+        PhInsertEMenuItem(WindowMenu, PhCreateEMenuItem(0, ID_WINDOW_PROPERTIES, L"Properties", NULL, NULL), ULONG_MAX);
 
-    PhInsertEMenuItem(WindowMenu, PhCreateEMenuSeparator(), ULONG_MAX);
-    PhInsertEMenuItem(WindowMenu, PhCreateEMenuItem(0, ID_WINDOW_COPY, L"Copy\bCtrl+C", NULL, NULL), ULONG_MAX);
+    if (IncludeCopy)
+    {
+        PhInsertEMenuItem(WindowMenu, PhCreateEMenuSeparator(), ULONG_MAX);
+        PhInsertEMenuItem(WindowMenu, PhCreateEMenuItem(0, ID_WINDOW_COPY, L"Copy\bCtrl+C", NULL, NULL), ULONG_MAX);
+    }
 
     return WindowMenu;
 }
 
+VOID WepSetWindowMenuState(
+    _In_ PPH_EMENU WindowMenu,
+    _In_ HWND WindowHandle
+    )
+{
+    WINDOWPLACEMENT placement = { sizeof(WINDOWPLACEMENT) };
+    BYTE alpha;
+    ULONG flags;
+    ULONG i;
+    ULONG id;
+
+    GetWindowPlacement(WindowHandle, &placement);
+
+    if (placement.showCmd == SW_MINIMIZE)
+        PhSetFlagsEMenuItem(WindowMenu, ID_WINDOW_MINIMIZE, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
+    else if (placement.showCmd == SW_MAXIMIZE)
+        PhSetFlagsEMenuItem(WindowMenu, ID_WINDOW_MAXIMIZE, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
+    else if (placement.showCmd == SW_NORMAL)
+        PhSetFlagsEMenuItem(WindowMenu, ID_WINDOW_RESTORE, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
+
+    PhSetFlagsEMenuItem(WindowMenu, ID_WINDOW_VISIBLE, PH_EMENU_CHECKED,
+        WeIsWindowEffectivelyVisible(WindowHandle) ? PH_EMENU_CHECKED : 0);
+    PhSetFlagsEMenuItem(WindowMenu, ID_WINDOW_ENABLED, PH_EMENU_CHECKED,
+        IsWindowEnabled(WindowHandle) ? PH_EMENU_CHECKED : 0);
+    PhSetFlagsEMenuItem(WindowMenu, ID_WINDOW_ALWAYSONTOP, PH_EMENU_CHECKED,
+        (PhGetWindowStyleEx(WindowHandle) & WS_EX_TOPMOST) ? PH_EMENU_CHECKED : 0);
+
+    if (GetLayeredWindowAttributes(WindowHandle, NULL, &alpha, &flags))
+    {
+        if (!(flags & LWA_ALPHA))
+            alpha = 255;
+    }
+    else
+    {
+        alpha = 255;
+    }
+
+    if (alpha == 255)
+    {
+        id = ID_OPACITY_OPAQUE;
+    }
+    else
+    {
+        id = 0;
+
+        for (i = 0; i < 10; i++)
+        {
+            if (alpha == (BYTE)(255 * (i + 1) / 10))
+            {
+                id = ID_OPACITY_10 + i;
+                break;
+            }
+        }
+    }
+
+    if (id != 0)
+    {
+        PhSetFlagsEMenuItem(WindowMenu, id, PH_EMENU_CHECKED | PH_EMENU_RADIOCHECK,
+            PH_EMENU_CHECKED | PH_EMENU_RADIOCHECK);
+    }
+}
+
+BOOLEAN WepExecuteWindowCommand(
+    _In_ HWND ParentWindowHandle,
+    _In_ HWND WindowHandle,
+    _In_ ULONG CommandId
+    )
+{
+    CLIENT_ID clientId;
+
+    if (!IsWindow(WindowHandle))
+        return FALSE;
+
+    switch (CommandId)
+    {
+    case ID_WINDOW_BRINGTOFRONT:
+        {
+            WINDOWPLACEMENT placement = { sizeof(WINDOWPLACEMENT) };
+
+            if (GetWindowPlacement(WindowHandle, &placement) &&
+                (placement.showCmd == SW_SHOWMINIMIZED || placement.showCmd == SW_MINIMIZE))
+            {
+                ShowWindowAsync(WindowHandle, SW_RESTORE);
+            }
+
+            SetForegroundWindow(WindowHandle);
+        }
+        break;
+    case ID_WINDOW_RESTORE:
+        ShowWindowAsync(WindowHandle, SW_RESTORE);
+        break;
+    case ID_WINDOW_MINIMIZE:
+        ShowWindowAsync(WindowHandle, SW_MINIMIZE);
+        break;
+    case ID_WINDOW_MAXIMIZE:
+        ShowWindowAsync(WindowHandle, SW_MAXIMIZE);
+        break;
+    case ID_WINDOW_CLOSE:
+        PostMessage(WindowHandle, WM_CLOSE, 0, 0);
+        break;
+    case ID_WINDOW_DESTROY:
+        {
+            NTSTATUS status;
+
+            if (!NT_SUCCESS(PhGetWindowClientId(WindowHandle, &clientId)))
+                return FALSE;
+
+            status = WeDestroyRemoteWindow(WindowHandle, clientId.UniqueProcess);
+
+            if (!NT_SUCCESS(status))
+                PhShowStatus(ParentWindowHandle, L"Unable to destroy the window.", status, 0);
+        }
+        break;
+    case ID_WINDOW_VISIBLE:
+        {
+            if (WeIsWindowEffectivelyVisible(WindowHandle))
+            {
+                ShowWindowAsync(WindowHandle, SW_HIDE);
+            }
+            else
+            {
+                BOOLEAN showParents = TRUE;
+                HWND parentWindow = GetParent(WindowHandle);
+
+                while (parentWindow && parentWindow != GetDesktopWindow())
+                {
+                    if (!IsWindowVisible(parentWindow))
+                    {
+                        showParents = MessageBoxW(
+                            ParentWindowHandle,
+                            L"The parent window(s) of this window are currently invisible.\n\n"
+                            L"Do you want to make the parent window(s) visible along with this window?",
+                            L"Confirm Parent Visibility Change",
+                            MB_YESNO | MB_ICONQUESTION
+                            ) == IDYES;
+                        break;
+                    }
+
+                    parentWindow = GetParent(parentWindow);
+                }
+
+                ShowWindowAsync(WindowHandle, SW_SHOW);
+
+                if (showParents)
+                {
+                    parentWindow = GetParent(WindowHandle);
+
+                    while (parentWindow && parentWindow != GetDesktopWindow())
+                    {
+                        if (!IsWindowVisible(parentWindow))
+                            ShowWindowAsync(parentWindow, SW_SHOW);
+
+                        parentWindow = GetParent(parentWindow);
+                    }
+                }
+            }
+        }
+        break;
+    case ID_WINDOW_ENABLED:
+        EnableWindow(WindowHandle, !IsWindowEnabled(WindowHandle));
+        break;
+    case ID_WINDOW_ALWAYSONTOP:
+        SetWindowPos(
+            WindowHandle,
+            (PhGetWindowStyleEx(WindowHandle) & WS_EX_TOPMOST) ? HWND_NOTOPMOST : HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+            );
+        break;
+    case ID_OPACITY_10:
+    case ID_OPACITY_20:
+    case ID_OPACITY_30:
+    case ID_OPACITY_40:
+    case ID_OPACITY_50:
+    case ID_OPACITY_60:
+    case ID_OPACITY_70:
+    case ID_OPACITY_80:
+    case ID_OPACITY_90:
+    case ID_OPACITY_OPAQUE:
+        {
+            ULONG opacity = CommandId - ID_OPACITY_10 + 1;
+
+            if (opacity == 10)
+            {
+                PhSetWindowExStyle(WindowHandle, WS_EX_LAYERED, 0);
+                RedrawWindow(WindowHandle, NULL, NULL, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+            }
+            else
+            {
+                PhSetWindowExStyle(WindowHandle, WS_EX_LAYERED, WS_EX_LAYERED);
+                SetLayeredWindowAttributes(WindowHandle, 0, (BYTE)(255 * opacity / 10), LWA_ALPHA);
+            }
+        }
+        break;
+    case ID_WINDOW_GOTOTHREAD:
+        {
+            PPH_PROCESS_ITEM processItem;
+            PPH_PROCESS_PROPCONTEXT propContext;
+
+            if (!NT_SUCCESS(PhGetWindowClientId(WindowHandle, &clientId)))
+                return FALSE;
+
+            if (processItem = PhReferenceProcessItem(clientId.UniqueProcess))
+            {
+                if (propContext = PhCreateProcessPropContext(NULL, processItem))
+                {
+                    PhSetSelectThreadIdProcessPropContext(propContext, clientId.UniqueThread);
+                    PhShowProcessProperties(propContext);
+                    PhDereferenceObject(propContext);
+                }
+
+                PhDereferenceObject(processItem);
+            }
+            else
+            {
+                PhShowError2(ParentWindowHandle, L"The process does not exist.", L"%s", L"");
+            }
+        }
+        break;
+    case ID_WINDOW_GOTOPROCESS:
+        {
+            PPH_PROCESS_ITEM processItem;
+            PPH_PROCESS_NODE processNode;
+
+            if (!NT_SUCCESS(PhGetWindowClientId(WindowHandle, &clientId)))
+                return FALSE;
+
+            if (processItem = PhReferenceProcessItem(clientId.UniqueProcess))
+            {
+                if (processNode = PhFindProcessNode(processItem->ProcessId))
+                {
+                    SystemInformer_SelectTabPage(0);
+                    SystemInformer_SelectProcessNode(processNode);
+                    SystemInformer_ToggleVisible(FALSE);
+                }
+
+                PhDereferenceObject(processItem);
+            }
+            else
+            {
+                PhShowError2(ParentWindowHandle, L"The process does not exist.", L"%s", L"");
+            }
+        }
+        break;
+    case ID_WINDOW_INSPECT:
+    case ID_WINDOW_OPENFILELOCATION:
+        {
+            PPH_PROCESS_ITEM processItem;
+            PPH_STRING fileName = NULL;
+
+            if (!NT_SUCCESS(PhGetWindowClientId(WindowHandle, &clientId)))
+                return FALSE;
+
+            if (processItem = PhReferenceProcessItem(clientId.UniqueProcess))
+            {
+                if (processItem->QueryHandle)
+                    PhGetProcessImageFileNameWin32(processItem->QueryHandle, &fileName);
+
+                PhDereferenceObject(processItem);
+            }
+
+            if (!PhIsNullOrEmptyString(fileName) && PhDoesFileExistWin32(fileName->Buffer))
+            {
+                PhShellExecuteUserString(
+                    ParentWindowHandle,
+                    CommandId == ID_WINDOW_INSPECT ? SETTING_PROGRAM_INSPECT_EXECUTABLES : SETTING_FILE_BROWSE_EXECUTABLE,
+                    fileName->Buffer,
+                    FALSE,
+                    CommandId == ID_WINDOW_INSPECT ?
+                        L"Make sure the PE Viewer executable file is present." :
+                        L"Make sure the Explorer executable file is present."
+                    );
+            }
+
+            PhClearReference(&fileName);
+        }
+        break;
+    case ID_WINDOW_SETDPI:
+        {
+            WeShowWindowDpiDialog(ParentWindowHandle, WindowHandle);
+        }
+        break;
+    default:
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 LRESULT CALLBACK WepFindWindowButtonSubclassProc(
-    _In_ HWND hwndDlg,
-    _In_ UINT uMsg,
+    _In_ HWND WindowHandle,
+    _In_ UINT WindowMessage,
     _In_ WPARAM wParam,
     _In_ LPARAM lParam
     )
 {
     WNDPROC oldWndProc;
 
-    if (!(oldWndProc = PhGetWindowContext(hwndDlg, PH_WINDOW_CONTEXT_DEFAULT)))
+    if (!(oldWndProc = PhGetWindowContext(WindowHandle, PH_WINDOW_CONTEXT_DEFAULT)))
         return 0;
 
-    switch (uMsg)
+    switch (WindowMessage)
     {
     case WM_NCDESTROY:
-        PhSetWindowProcedure(hwndDlg, oldWndProc);
-        PhRemoveWindowContext(hwndDlg, PH_WINDOW_CONTEXT_DEFAULT);
+        PhSetWindowProcedure(WindowHandle, oldWndProc);
+        PhRemoveWindowContext(WindowHandle, PH_WINDOW_CONTEXT_DEFAULT);
         break;
     case WM_LBUTTONDOWN:
-        PostMessage(GetParent(hwndDlg), WE_WM_FINDWINDOW, 0, 0);
+        PostMessage(GetParent(WindowHandle), WE_WM_FINDWINDOW, 0, 0);
         break;
     }
 
-    return CallWindowProc(oldWndProc, hwndDlg, uMsg, wParam, lParam);
+    return CallWindowProc(oldWndProc, WindowHandle, WindowMessage, wParam, lParam);
 }
 
-BOOLEAN WepWindowEndTask(
-    _In_ HWND WindowHandle,
-    _In_ BOOL Force
+VOID WeSnapshotModeStart(
+    _In_ HWND DialogHandle,
+    _In_ PWINDOWS_CONTEXT Context
     )
 {
-    static PH_INITONCE initOnce = PH_INITONCE_INIT;
-    static BOOL (WINAPI* EndTask_I)(
-        _In_ HWND WindowHandle,
-        _In_ BOOL ShutDown,
-        _In_ BOOL Force
-        );
+    CLIENT_ID clientId;
+    PWE_WINDOW_NODE windowNode;
+    HWND selectedWindow;
 
-    if (PhBeginInitOnce(&initOnce))
+    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_FIND_SNAPSHOT))
+        selectedWindow = PhSelectWindowFromScreenSnapshot();
+    else
+        selectedWindow = PhSelectWindowFromScreenTargeting(DialogHandle, TRUE);
+
+    // Process the selected window
+    if (selectedWindow && IsWindow(selectedWindow))
     {
-        HANDLE moduleHandle;
+        // Resolve ghost windows
+        HWND hungWindow = PhHungWindowFromGhostWindow(selectedWindow);
+        if (hungWindow)
+            selectedWindow = hungWindow;
 
-        if (moduleHandle = PhLoadLibrary(L"user32.dll"))
+        // Check if it's not our own process
+        if (NT_SUCCESS(PhGetWindowClientId(selectedWindow, &clientId)) &&
+            clientId.UniqueProcess != NtCurrentProcessId())
         {
-            EndTask_I = PhGetProcedureAddress(moduleHandle, "EndTask", 0);
+            // Find and select the window node in the tree
+            if (windowNode = WeFindWindowNode(&Context->TreeContext, selectedWindow))
+            {
+                WeSelectAndEnsureVisibleWindowNodes(&Context->TreeContext, &windowNode, 1);
+                SetFocus(Context->TreeNewHandle);
+            }
+            else
+            {
+                WeDeselectAllWindowNodes(&Context->TreeContext);
+            }
         }
-
-        PhEndInitOnce(&initOnce);
-    }
-
-    if (!EndTask_I)
-        return FALSE;
-
-    return !!EndTask_I(WindowHandle, FALSE, Force);
-}
-
-static VOID WepSetWindowToDpiForTesting(
-    _In_ HWND WindowHandle,
-    _In_ LONG WindowDPI
-    )
-{
-    static PH_INITONCE initOnce = PH_INITONCE_INIT;
-    static BOOL (WINAPI *NtUserForceWindowToDpiForTest_I)(
-        _In_ HWND hwnd,
-        _In_ UINT32 dpi
-        );
-
-    if (PhBeginInitOnce(&initOnce))
-    {
-        HANDLE baseAddress;
-
-        if (baseAddress = PhLoadLibrary(L"win32u.dll"))
-        {
-            NtUserForceWindowToDpiForTest_I = PhGetProcedureAddress(baseAddress, "NtUserForceWindowToDpiForTest", 0);
-        }
-
-        PhEndInitOnce(&initOnce);
-    }
-
-    if (NtUserForceWindowToDpiForTest_I)
-    {
-        NtUserForceWindowToDpiForTest_I(WindowHandle, WindowDPI);
-    }
-}
-
-VOID WepDestroyRemoteWindow(
-    _In_ HWND WindowHandle,
-    _In_ HWND TargetWindow,
-    _In_ HANDLE ProcessId
-    )
-{
-    NTSTATUS status = STATUS_UNSUCCESSFUL;
-    HANDLE processHandle = NULL;
-
-    // Windows 8 requires ALL_ACCESS for PLM execution requests. (dmex)
-    if (PhWindowsVersion >= WINDOWS_8 && PhWindowsVersion <= WINDOWS_8_1)
-    {
-        status = PhOpenProcess(
-            &processHandle,
-            PROCESS_ALL_ACCESS,
-            ProcessId
-            );
-    }
-
-    // Windows 10 and above require SET_LIMITED for PLM execution requests. (dmex)
-    if (!NT_SUCCESS(status))
-    {
-        status = PhOpenProcess(
-            &processHandle,
-            PROCESS_QUERY_INFORMATION | PROCESS_SET_LIMITED_INFORMATION |
-            PROCESS_VM_READ | SYNCHRONIZE,
-            ProcessId
-            );
-    }
-
-    if (NT_SUCCESS(status))
-    {
-        status = PhDestroyWindowRemote(
-            processHandle,
-            TargetWindow
-            );
-
-        NtClose(processHandle);
-    }
-
-    if (!NT_SUCCESS(status))
-    {
-        PhShowStatus(WindowHandle, L"Unable to destroy the window.", status, 0);
     }
 }
 
@@ -745,13 +930,76 @@ VOID NTAPI WepWindowNotifyEventChangeCallback(
     {
     case WM_DPICHANGED:
         {
-            if (Context->TreeWindowFont) DeleteFont(Context->TreeWindowFont);
-            Context->TreeWindowFont = PhDuplicateFont(SystemInformer_GetFont());
+            HFONT treeWindowFont;
 
-            SetWindowFont(Context->TreeNewHandle, Context->TreeWindowFont, TRUE);
+            if (treeWindowFont = PhCreateTreeWindowFont(PhGetWindowDpi(Context->WindowHandle)))
+                PhSwapReferenceFont(&Context->TreeWindowFont, Context->TreeNewHandle, treeWindowFont, TRUE);
         }
         break;
     }
+}
+
+_Function_class_(PH_CALLBACK_FUNCTION)
+VOID NTAPI WepWindowProviderAddedHandler(
+    _In_opt_ PVOID Parameter,
+    _In_opt_ PVOID Context
+    )
+{
+    PWINDOWS_CONTEXT context = Context;
+    PWE_WINDOW_ITEM windowItem = Parameter;
+
+    if (!(context && windowItem))
+        return;
+
+    PhReferenceObject(windowItem);
+    PhPushProviderEventQueue(&context->EventQueue, ProviderAddedEvent, windowItem, context->WindowProviderRunCount);
+}
+
+_Function_class_(PH_CALLBACK_FUNCTION)
+VOID NTAPI WepWindowProviderModifiedHandler(
+    _In_opt_ PVOID Parameter,
+    _In_opt_ PVOID Context
+    )
+{
+    PWINDOWS_CONTEXT context = Context;
+    PWE_WINDOW_ITEM windowItem = Parameter;
+
+    if (!(context && windowItem))
+        return;
+
+    PhReferenceObject(windowItem);
+    PhPushProviderEventQueue(&context->EventQueue, ProviderModifiedEvent, windowItem, context->WindowProviderRunCount);
+}
+
+_Function_class_(PH_CALLBACK_FUNCTION)
+VOID NTAPI WepWindowProviderRemovedHandler(
+    _In_opt_ PVOID Parameter,
+    _In_opt_ PVOID Context
+    )
+{
+    PWINDOWS_CONTEXT context = Context;
+    PWE_WINDOW_ITEM windowItem = Parameter;
+
+    if (!(context && windowItem))
+        return;
+
+    PhReferenceObject(windowItem);
+    PhPushProviderEventQueue(&context->EventQueue, ProviderRemovedEvent, windowItem, context->WindowProviderRunCount);
+}
+
+_Function_class_(PH_CALLBACK_FUNCTION)
+VOID NTAPI WepWindowProviderUpdatedHandler(
+    _In_opt_ PVOID Parameter,
+    _In_opt_ PVOID Context
+    )
+{
+    ULONG runCount = PtrToUlong(Parameter);
+    PWINDOWS_CONTEXT context = Context;
+
+    if (!context)
+        return;
+
+    PostMessage(context->WindowHandle, WE_WM_WINDOWS_UPDATED, (WPARAM)runCount, 0);
 }
 
 _Function_class_(PH_SEARCHCONTROL_CALLBACK)
@@ -779,8 +1027,6 @@ VOID NTAPI WepWindowsSearchControlCallback(
 
     PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
 
-    TreeNew_NodesStructured(context->TreeNewHandle);
-
     if (lastSelectedNode)
     {
         TreeNew_EnsureVisible(context->TreeNewHandle, &lastSelectedNode->Node);
@@ -788,38 +1034,69 @@ VOID NTAPI WepWindowsSearchControlCallback(
 }
 
 INT_PTR CALLBACK WepWindowsDlgProc(
-    _In_ HWND hwndDlg,
-    _In_ UINT uMsg,
+    _In_ HWND WindowHandle,
+    _In_ UINT WindowMessage,
     _In_ WPARAM wParam,
     _In_ LPARAM lParam
     )
 {
     PWINDOWS_CONTEXT context;
 
-    if (uMsg == WM_INITDIALOG)
+    if (WindowMessage == WM_INITDIALOG)
     {
         context = (PWINDOWS_CONTEXT)lParam;
-        PhSetWindowContext(hwndDlg, PH_WINDOW_CONTEXT_DEFAULT, context);
+        PhSetWindowContext(WindowHandle, PH_WINDOW_CONTEXT_DEFAULT, context);
     }
     else
     {
-        context = PhGetWindowContext(hwndDlg, PH_WINDOW_CONTEXT_DEFAULT);
-
-        if (uMsg == WM_DESTROY)
-            PhRemoveWindowContext(hwndDlg, PH_WINDOW_CONTEXT_DEFAULT);
+        context = PhGetWindowContext(WindowHandle, PH_WINDOW_CONTEXT_DEFAULT);
     }
 
     if (!context)
         return FALSE;
 
-    switch (uMsg)
+    switch (WindowMessage)
     {
     case WM_INITDIALOG:
         {
-            context->TreeNewHandle = GetDlgItem(hwndDlg, IDC_LIST);
-            context->SearchBoxHandle = GetDlgItem(hwndDlg, IDC_SEARCHEDIT);
-            context->FindWindowButtonHandle = GetDlgItem(hwndDlg, IDC_FINDWINDOW);
-            context->TreeWindowFont = PhDuplicateFont(SystemInformer_GetFont());
+            context->WindowHandle = WindowHandle;
+            context->TreeNewHandle = GetDlgItem(WindowHandle, IDC_LIST);
+            context->SearchBoxHandle = GetDlgItem(WindowHandle, IDC_SEARCHEDIT);
+            context->FindWindowButtonHandle = GetDlgItem(WindowHandle, IDC_FINDWINDOW);
+            context->PauseResumeButtonHandle = GetDlgItem(WindowHandle, IDC_PAUSERESUME);
+            context->TreeWindowFont = PhCreateTreeWindowFont(PhGetWindowDpi(WindowHandle));
+
+            WeInitializeWindowTree(WindowHandle, context->TreeNewHandle, &context->TreeContext);
+            context->TreeContext.ColorNew = context->ColorNew;
+            context->TreeContext.ColorRemoved = context->ColorRemoved;
+            TreeNew_SetEmptyText(context->TreeNewHandle, &WepEmptyWindowsText, 0);
+            SetWindowFont(context->TreeNewHandle, context->TreeWindowFont, TRUE);
+            WeInitializeWindowTreeImageList(&context->TreeContext, &context->Selector);
+
+            PhSetApplicationWindowIcon(WindowHandle);
+            //PhSetWindowText(WindowHandle, PH_AUTO_T(PH_STRING, WepGetWindowTitleForSelector(&context->Selector))->Buffer);
+
+            PhCreateSearchControl(
+                WindowHandle,
+                context->SearchBoxHandle,
+                L"Search Windows (Ctrl+K)",
+                WepWindowsSearchControlCallback,
+                context
+                );
+
+            PhInitializeLayoutManager(&context->LayoutManager, WindowHandle);
+            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_SEARCHEDIT), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
+            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_LIST), NULL, PH_ANCHOR_ALL);
+
+            if (PhValidWindowPlacementFromSetting(SETTING_NAME_WINDOWS_WINDOW_POSITION))
+                PhLoadWindowPlacementFromSetting(SETTING_NAME_WINDOWS_WINDOW_POSITION, SETTING_NAME_WINDOWS_WINDOW_SIZE, WindowHandle);
+            else
+                PhCenterWindow(WindowHandle, NULL);
+
+            // Subclass the button.
+            context->FindWindowButtonWindowProc = PhGetWindowProcedure(context->FindWindowButtonHandle);
+            PhSetWindowContext(context->FindWindowButtonHandle, PH_WINDOW_CONTEXT_DEFAULT, context->FindWindowButtonWindowProc);
+            PhSetWindowProcedure(context->FindWindowButtonHandle, WepFindWindowButtonSubclassProc);
 
             PhRegisterCallback(
                 PhGetGeneralCallback(GeneralCallbackWindowNotifyEvent),
@@ -828,89 +1105,365 @@ INT_PTR CALLBACK WepWindowsDlgProc(
                 &context->WindowNotifyCallbackRegistration
                 );
 
-            PhSetApplicationWindowIcon(hwndDlg);
-            PhSetWindowText(hwndDlg, PH_AUTO_T(PH_STRING, WepGetWindowTitleForSelector(&context->Selector))->Buffer);
+            {
+                ULONG updateInterval = PhGetIntegerSetting(L"UpdateInterval");
 
-            PhCreateSearchControl(
-                hwndDlg,
-                context->SearchBoxHandle,
-                L"Search Windows (Ctrl+K)",
-                WepWindowsSearchControlCallback,
-                context
-                );
+                if (updateInterval == 0)
+                    updateInterval = 1000;
 
-            WeInitializeWindowTree(hwndDlg, context->TreeNewHandle, &context->TreeContext);
-            TreeNew_SetEmptyText(context->TreeNewHandle, &WepEmptyWindowsText, 0);
-            SetWindowFont(context->TreeNewHandle, context->TreeWindowFont, TRUE);
-            WeInitializeWindowTreeImageList(&context->TreeContext, &context->Selector);
+                PhInitializeProviderEventQueue(&context->EventQueue, 100);
 
-            PhInitializeLayoutManager(&context->LayoutManager, hwndDlg);
-            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(hwndDlg, IDC_SEARCHEDIT), NULL, PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
-            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(hwndDlg, IDC_LIST), NULL, PH_ANCHOR_ALL);
+                context->WindowProvider = WeCreateWindowProvider();
+                PhRegisterCallback(
+                    &context->WindowProvider->WindowAddedEvent,
+                    WepWindowProviderAddedHandler,
+                    context,
+                    &context->WindowProviderAddedRegistration
+                    );
+                PhRegisterCallback(
+                    &context->WindowProvider->WindowModifiedEvent,
+                    WepWindowProviderModifiedHandler,
+                    context,
+                    &context->WindowProviderModifiedRegistration
+                    );
+                PhRegisterCallback(
+                    &context->WindowProvider->WindowRemovedEvent,
+                    WepWindowProviderRemovedHandler,
+                    context,
+                    &context->WindowProviderRemovedRegistration
+                    );
+                PhRegisterCallback(
+                    &context->WindowProvider->WindowUpdatedEvent,
+                    WepWindowProviderUpdatedHandler,
+                    context,
+                    &context->WindowProviderUpdatedRegistration
+                    );
 
-            if (PhValidWindowPlacementFromSetting(SETTING_NAME_WINDOWS_WINDOW_POSITION))
-                PhLoadWindowPlacementFromSetting(SETTING_NAME_WINDOWS_WINDOW_POSITION, SETTING_NAME_WINDOWS_WINDOW_SIZE, hwndDlg);
-            else
-                PhCenterWindow(hwndDlg, NULL);
+                PhInitializeProviderThread(&context->ProviderThread, updateInterval);
+                PhRegisterProvider(&context->ProviderThread, WeWindowProviderUpdate, context, &context->ProviderRegistration);
+                PhSetEnabledProvider(&context->ProviderRegistration, TRUE);
+                PhStartProviderThread(&context->ProviderThread);
+            }
 
-            // Subclass the button.
-            context->FindWindowButtonWindowProc = PhGetWindowProcedure(context->FindWindowButtonHandle);
-            PhSetWindowContext(context->FindWindowButtonHandle, PH_WINDOW_CONTEXT_DEFAULT, context->FindWindowButtonWindowProc);
-            PhSetWindowProcedure(context->FindWindowButtonHandle, WepFindWindowButtonSubclassProc);
+            WepRefreshWindows(context); // Initial refresh or provider boost
 
-            WepRefreshWindows(context);
+            //if (context->TreeContext.EnableStateHighlighting)
+            //    PhSetTimer(WindowHandle, PH_WINDOW_TIMER_DEFAULT, 100, NULL);
 
-            PhSetDialogFocus(hwndDlg, context->TreeNewHandle);
+            PhSetDialogFocus(WindowHandle, context->TreeNewHandle);
 
-            PhInitializeWindowTheme(hwndDlg, !!PhGetIntegerSetting(SETTING_ENABLE_THEME_SUPPORT));
+            PhInitializeWindowTheme(WindowHandle, !!PhGetIntegerSetting(SETTING_ENABLE_THEME_SUPPORT));
         }
         break;
     case WM_DESTROY:
         {
+            PhRemoveWindowContext(WindowHandle, PH_WINDOW_CONTEXT_DEFAULT);
+
             PhUnregisterCallback(PhGetGeneralCallback(GeneralCallbackWindowNotifyEvent), &context->WindowNotifyCallbackRegistration);
+
+            PhSetEnabledProvider(&context->ProviderRegistration, FALSE);
+            PhUnregisterProvider(&context->ProviderRegistration);
+            PhStopProviderThread(&context->ProviderThread);
+            PhDeleteProviderThread(&context->ProviderThread);
+
+            PhUnregisterCallback(&context->WindowProvider->WindowAddedEvent, &context->WindowProviderAddedRegistration);
+            PhUnregisterCallback(&context->WindowProvider->WindowModifiedEvent, &context->WindowProviderModifiedRegistration);
+            PhUnregisterCallback(&context->WindowProvider->WindowRemovedEvent, &context->WindowProviderRemovedRegistration);
+            PhUnregisterCallback(&context->WindowProvider->WindowUpdatedEvent, &context->WindowProviderUpdatedRegistration);
+
+            PhDeleteProviderEventQueue(&context->EventQueue);
+            WeDeleteWindowProvider(context->WindowProvider);
 
             if (context->TreeWindowFont)
             {
                 DeleteFont(context->TreeWindowFont);
             }
 
-            PhKillTimer(hwndDlg, PH_WINDOW_TIMER_DEFAULT);
+            PhKillTimer(WindowHandle, PH_WINDOW_TIMER_DEFAULT);
+            WeStopWindowHighlight(
+                &context->HighlightingOverlayWindow,
+                &context->HighlightingWindow,
+                &context->HighlightingWindowCount,
+                &context->HighlightingOverlay
+                );
 
-            PhSaveWindowPlacementToSetting(SETTING_NAME_WINDOWS_WINDOW_POSITION, SETTING_NAME_WINDOWS_WINDOW_SIZE, hwndDlg);
+            PhSaveWindowPlacementToSetting(SETTING_NAME_WINDOWS_WINDOW_POSITION, SETTING_NAME_WINDOWS_WINDOW_SIZE, WindowHandle);
 
             PhDeleteLayoutManager(&context->LayoutManager);
 
             WeDeleteWindowTree(&context->TreeContext);
             WepDeleteWindowSelector(&context->Selector);
-            PhFree(context);
+
+            PhDereferenceObject(context);
 
             PostQuitMessage(0);
         }
         break;
     case WM_PH_SHOW_DIALOG:
         {
-            if (IsMinimized(hwndDlg))
-                ShowWindow(hwndDlg, SW_RESTORE);
+            if (IsMinimized(WindowHandle))
+                ShowWindow(WindowHandle, SW_RESTORE);
             else
-                ShowWindow(hwndDlg, SW_SHOW);
+                ShowWindow(WindowHandle, SW_SHOW);
+            PhUpdateWindow(WindowHandle);
 
-            SetForegroundWindow(hwndDlg);
+            SetForegroundWindow(WindowHandle);
+
+            PhBoostProvider(&context->ProviderRegistration, NULL);
+        }
+        break;
+    case WE_WM_WINDOWS_UPDATED:
+        {
+            ULONG upToRunId = (ULONG)wParam;
+            PPH_PROVIDER_EVENT events;
+            ULONG count = 0;
+            ULONG i;
+
+            events = PhFlushProviderEventQueue(&context->EventQueue, upToRunId, &count);
+
+            WeTickWindowNodes(context, &context->TreeContext);
+
+            if (events)
+            {
+                TreeNew_SetRedraw(context->TreeNewHandle, FALSE);
+
+                for (i = 0; i < count; i++)
+                {
+                    PH_PROVIDER_EVENT_TYPE type = PH_PROVIDER_EVENT_TYPE(events[i]);
+                    PWE_WINDOW_ITEM windowItem = PH_PROVIDER_EVENT_OBJECT(events[i]);
+
+                    switch (type)
+                    {
+                    case ProviderAddedEvent:
+                        {
+                            PWE_WINDOW_NODE windowNode;
+
+                            if (windowNode = WeFindWindowNode(&context->TreeContext, windowItem->WindowHandle))
+                                WeUpdateWindowNode(windowNode, windowItem, &context->TreeContext);
+                            else
+                                WeAddWindowNode(&context->TreeContext, windowItem, events[i].RunId);
+
+                            PhDereferenceObject(windowItem);
+                        }
+                        break;
+                    case ProviderModifiedEvent:
+                        {
+                            PWE_WINDOW_NODE windowNode = WeFindWindowNode(&context->TreeContext, windowItem->WindowHandle);
+
+                            if (windowNode)
+                                WeUpdateWindowNode(windowNode, windowItem, &context->TreeContext);
+
+                            PhDereferenceObject(windowItem);
+                        }
+                        break;
+                    case ProviderRemovedEvent:
+                        {
+                            PWE_WINDOW_NODE windowNode = WeFindWindowNode(&context->TreeContext, windowItem->WindowHandle);
+
+                            if (windowNode)
+                                WeRemoveWindowNode(windowNode, &context->TreeContext);
+
+                            PhDereferenceObject(windowItem);
+                        }
+                        break;
+                    }
+                }
+
+                PhFree(events);
+            }
+
+            if (count != 0)
+            {
+                // Structure newly added nodes in the same cycle they were added. WeTickWindowNodes
+                // (called above, before these events) is what normally honors NeedsNodesStructured,
+                // so without this the new nodes wouldn't appear until the next provider tick - by
+                // which point PH_TICK_SH_STATE_TN has already aged out their "new item" highlight,
+                // making them appear instantly with no green.
+                if (NeedsNodesStructured)
+                {
+                    NeedsNodesStructured = FALSE;
+                    TreeNew_NodesStructured(context->TreeNewHandle);
+                }
+
+                TreeNew_SetRedraw(context->TreeNewHandle, TRUE);
+                PhInvalidateRect(context->TreeNewHandle, NULL, FALSE);
+            }
+
         }
         break;
     case WM_COMMAND:
         {
-            switch (GET_WM_COMMAND_ID(wParam, lParam))
+            ULONG commandId = GET_WM_COMMAND_ID(wParam, lParam);
+            PWE_WINDOW_NODE selectedNode = WeGetSelectedWindowNode(&context->TreeContext);
+
+            if (selectedNode && WepExecuteWindowCommand(WindowHandle, selectedNode->WindowHandle, commandId))
+            {
+                PhBoostProvider(&context->ProviderRegistration, NULL);
+                return TRUE;
+            }
+
+            switch (commandId)
             {
             case IDCANCEL:
-                DestroyWindow(hwndDlg);
+                DestroyWindow(WindowHandle);
                 break;
             case IDC_REFRESH:
                 {
                     WepRefreshWindows(context);
 
                     PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
+                }
+                break;
+            case IDC_OPTIONS:
+                {
+                    RECT rect;
+                    PPH_EMENU menu;
+                    PPH_EMENU_ITEM enumMessageOnlyItem;
+                    PPH_EMENU_ITEM enumNonVisibleItem;
+                    PPH_EMENU_ITEM highlightMessageOnlyItem;
+                    PPH_EMENU_ITEM highlightDefaultImeItem;
+                    PPH_EMENU_ITEM iconsItem;
+                    PPH_EMENU_ITEM desktopItem;
+                    PPH_EMENU_ITEM parentChildItem;
+                    PPH_EMENU_ITEM zOrderItem;
+                    PPH_EMENU_ITEM ownerItem;
+                    PPH_EMENU_ITEM findSnapshotItem;
+                    PPH_EMENU_ITEM selectedItem;
 
-                    TreeNew_NodesStructured(context->TreeNewHandle);
+                    PhGetWindowRect(GetDlgItem(WindowHandle, IDC_OPTIONS), &rect);
+
+                    menu = PhCreateEMenu();
+                    PhInsertEMenuItem(menu, enumMessageOnlyItem = PhCreateEMenuItem(0, ID_WINDOW_OPTIONS_ENUM_MESSAGEONLY, L"Enumerate message-only windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, enumNonVisibleItem = PhCreateEMenuItem(0, ID_WINDOW_OPTIONS_ENUM_NONVISIBLE, L"Enumerate non-visible windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+                    PhInsertEMenuItem(menu, highlightMessageOnlyItem = PhCreateEMenuItem(0, ID_WINDOW_OPTIONS_HIGHLIGHT_MESSAGEONLY, L"Highlight message-only windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, highlightDefaultImeItem = PhCreateEMenuItem(0, ID_WINDOW_OPTIONS_HIGHLIGHT_DEFAULTIME, L"Highlight default IME windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, ID_WINDOW_OPTIONS_HIGHLIGHT_DEFAULTIME_COLOR, L"Default IME highlight color...", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+                    PhInsertEMenuItem(menu, iconsItem = PhCreateEMenuItem(0, 1, L"Enable icons", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+                    PhInsertEMenuItem(menu, desktopItem = PhCreateEMenuItem(0, 3, L"Show desktop windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+                    PhInsertEMenuItem(menu, findSnapshotItem = PhCreateEMenuItem(0, ID_WINDOW_OPTIONS_FIND_SNAPSHOT, L"Use snapshot window finder", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+                    PhInsertEMenuItem(menu, parentChildItem = PhCreateEMenuItem(0, ID_VIEW_MODE_PARENTCHILD, L"Enumerate windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, zOrderItem = PhCreateEMenuItem(0, ID_VIEW_MODE_ZORDER, L"Enumerate windows by z-order", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, ownerItem = PhCreateEMenuItem(0, ID_VIEW_MODE_OWNER, L"Enumerate windows by owner", NULL, NULL), ULONG_MAX);
+
+                    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_ENUM_MESSAGEONLY))
+                        enumMessageOnlyItem->Flags |= PH_EMENU_CHECKED;
+                    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_ENUM_NONVISIBLE))
+                        enumNonVisibleItem->Flags |= PH_EMENU_CHECKED;
+                    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_MESSAGEONLY))
+                        highlightMessageOnlyItem->Flags |= PH_EMENU_CHECKED;
+                    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_DEFAULTIME))
+                        highlightDefaultImeItem->Flags |= PH_EMENU_CHECKED;
+                    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_ENABLE_ICONS))
+                        iconsItem->Flags |= PH_EMENU_CHECKED;
+                    if (PhGetIntegerSetting(SETTING_NAME_SHOW_DESKTOP_WINDOWS))
+                        desktopItem->Flags |= PH_EMENU_CHECKED;
+                    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_FIND_SNAPSHOT))
+                        findSnapshotItem->Flags |= PH_EMENU_CHECKED;
+
+                    PhSetFlagsEMenuItem(menu, ID_VIEW_MODE_PARENTCHILD, PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED,
+                        (context->TreeContext.ViewMode == WeWindowViewModeParentChild) ? (PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED) : 0);
+                    PhSetFlagsEMenuItem(menu, ID_VIEW_MODE_ZORDER, PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED,
+                        (context->TreeContext.ViewMode == WeWindowViewModeZOrder) ? (PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED) : 0);
+                    PhSetFlagsEMenuItem(menu, ID_VIEW_MODE_OWNER, PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED,
+                        (context->TreeContext.ViewMode == WeWindowViewModeOwner) ? (PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED) : 0);
+
+                    selectedItem = PhShowEMenu(
+                        menu,
+                        WindowHandle,
+                        PH_EMENU_SHOW_LEFTRIGHT,
+                        PH_ALIGN_LEFT | PH_ALIGN_TOP,
+                        rect.left,
+                        rect.bottom
+                        );
+
+                    if (selectedItem && selectedItem->Id)
+                    {
+                        switch (selectedItem->Id)
+                        {
+                        case ID_WINDOW_OPTIONS_ENUM_MESSAGEONLY:
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_WINDOW_ENUM_MESSAGEONLY);
+                                PhSetIntegerSetting(SETTING_NAME_WINDOW_ENUM_MESSAGEONLY, value);
+                                context->TreeContext.EnableMessageOnly = value;
+                                PhBoostProvider(&context->ProviderRegistration, NULL);
+                            }
+                            break;
+                        case ID_WINDOW_OPTIONS_ENUM_NONVISIBLE:
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_WINDOW_ENUM_NONVISIBLE);
+                                PhSetIntegerSetting(SETTING_NAME_WINDOW_ENUM_NONVISIBLE, value);
+                                context->TreeContext.EnableWindowVisible = value;
+                                // Let the background provider discover newly-included windows so they receive the
+                                // "new item" highlight. Already-tracked windows remain tracked if they become hidden.
+                                PhBoostProvider(&context->ProviderRegistration, NULL);
+                            }
+                            break;
+                        case ID_WINDOW_OPTIONS_HIGHLIGHT_MESSAGEONLY:
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_MESSAGEONLY);
+                                PhSetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_MESSAGEONLY, value);
+                                context->TreeContext.HighlightMessageOnly = value;
+                                WeInvalidateWindowTreeColors(&context->TreeContext);
+                            }
+                            break;
+                        case ID_WINDOW_OPTIONS_HIGHLIGHT_DEFAULTIME:
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_DEFAULTIME);
+                                PhSetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_DEFAULTIME, value);
+                                context->TreeContext.HighlightDefaultIme = value;
+                                WeInvalidateWindowTreeColors(&context->TreeContext);
+                            }
+                            break;
+                        case ID_WINDOW_OPTIONS_HIGHLIGHT_DEFAULTIME_COLOR:
+                            SelectDefaultImeWindowColor(WindowHandle, &context->TreeContext);
+                            break;
+                        case ID_WINDOW_OPTIONS_FIND_SNAPSHOT:
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_WINDOW_FIND_SNAPSHOT);
+                                PhSetIntegerSetting(SETTING_NAME_WINDOW_FIND_SNAPSHOT, value);
+                            }
+                            break;
+                        case 1: // Enable icons
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_WINDOW_ENABLE_ICONS);
+                                PhSetIntegerSetting(SETTING_NAME_WINDOW_ENABLE_ICONS, value);
+                                WeSetWindowTreeIconsEnabled(&context->TreeContext, value);
+                            }
+                            break;
+                        case 3: // Show desktop windows
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_SHOW_DESKTOP_WINDOWS);
+                                PhSetIntegerSetting(SETTING_NAME_SHOW_DESKTOP_WINDOWS, value);
+                               // WepRefreshWindows(context);
+                                PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
+                            }
+                            break;
+                        case ID_VIEW_MODE_PARENTCHILD:
+                        case ID_VIEW_MODE_ZORDER:
+                        case ID_VIEW_MODE_OWNER:
+                            {
+                                WE_WINDOW_VIEW_MODE newViewMode;
+                                if (selectedItem->Id == ID_VIEW_MODE_PARENTCHILD) newViewMode = WeWindowViewModeParentChild;
+                                else if (selectedItem->Id == ID_VIEW_MODE_ZORDER) newViewMode = WeWindowViewModeZOrder;
+                                else newViewMode = WeWindowViewModeOwner;
+
+                                if (context->TreeContext.ViewMode != newViewMode)
+                                {
+                                    context->TreeContext.ViewMode = newViewMode;
+                                    WepRefreshWindows(context);
+                                    PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
+                                }
+                            }
+                            break;
+                        }
+                    }
+
+                    PhDestroyEMenu(menu);
                 }
                 break;
             case ID_SHOWCONTEXTMENU:
@@ -927,80 +1480,13 @@ INT_PTR CALLBACK WepWindowsDlgProc(
                     if (numberOfWindows != 0)
                     {
                         menu = PhCreateEMenu();
-                        WepCreateWindowMenu(menu);
+                        WepCreateWindowMenu(menu, TRUE, TRUE);
                         PhInsertCopyCellEMenuItem(menu, ID_WINDOW_COPY, context->TreeNewHandle, contextMenuEvent->Column);
                         PhSetFlagsEMenuItem(menu, ID_WINDOW_PROPERTIES, PH_EMENU_DEFAULT, PH_EMENU_DEFAULT);
 
                         if (numberOfWindows == 1)
                         {
-                            WINDOWPLACEMENT placement = { sizeof(placement) };
-                            BYTE alpha;
-                            ULONG flags;
-                            ULONG i;
-                            ULONG id;
-
-                            // State
-
-                            GetWindowPlacement(windows[0]->WindowHandle, &placement);
-
-                            if (placement.showCmd == SW_MINIMIZE)
-                                PhSetFlagsEMenuItem(menu, ID_WINDOW_MINIMIZE, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
-                            else if (placement.showCmd == SW_MAXIMIZE)
-                                PhSetFlagsEMenuItem(menu, ID_WINDOW_MAXIMIZE, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
-                            else if (placement.showCmd == SW_NORMAL)
-                                PhSetFlagsEMenuItem(menu, ID_WINDOW_RESTORE, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
-
-                            // Visible
-
-                            PhSetFlagsEMenuItem(menu, ID_WINDOW_VISIBLE, PH_EMENU_CHECKED,
-                                (GetWindowLong(windows[0]->WindowHandle, GWL_STYLE) & WS_VISIBLE) ? PH_EMENU_CHECKED : 0);
-
-                            // Enabled
-
-                            PhSetFlagsEMenuItem(menu, ID_WINDOW_ENABLED, PH_EMENU_CHECKED,
-                                !(GetWindowLong(windows[0]->WindowHandle, GWL_STYLE) & WS_DISABLED) ? PH_EMENU_CHECKED : 0);
-
-                            // Always on Top
-
-                            PhSetFlagsEMenuItem(menu, ID_WINDOW_ALWAYSONTOP, PH_EMENU_CHECKED,
-                                (GetWindowLong(windows[0]->WindowHandle, GWL_EXSTYLE) & WS_EX_TOPMOST) ? PH_EMENU_CHECKED : 0);
-
-                            // Opacity
-
-                            if (GetLayeredWindowAttributes(windows[0]->WindowHandle, NULL, &alpha, &flags))
-                            {
-                                if (!(flags & LWA_ALPHA))
-                                    alpha = 255;
-                            }
-                            else
-                            {
-                                alpha = 255;
-                            }
-
-                            if (alpha == 255)
-                            {
-                                id = ID_OPACITY_OPAQUE;
-                            }
-                            else
-                            {
-                                id = 0;
-
-                                // Due to integer division, we cannot use simple arithmetic to calculate which menu item to check.
-                                for (i = 0; i < 10; i++)
-                                {
-                                    if (alpha == (BYTE)(255 * (i + 1) / 10))
-                                    {
-                                        id = ID_OPACITY_10 + i;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if (id != 0)
-                            {
-                                PhSetFlagsEMenuItem(menu, id, PH_EMENU_CHECKED | PH_EMENU_RADIOCHECK,
-                                    PH_EMENU_CHECKED | PH_EMENU_RADIOCHECK);
-                            }
+                            WepSetWindowMenuState(menu, windows[0]->WindowHandle);
                         }
                         else
                         {
@@ -1010,7 +1496,1070 @@ INT_PTR CALLBACK WepWindowsDlgProc(
 
                         selectedItem = PhShowEMenu(
                             menu,
-                            hwndDlg,
+                            WindowHandle,
+                            PH_EMENU_SHOW_SEND_COMMAND | PH_EMENU_SHOW_LEFTRIGHT,
+                            PH_ALIGN_LEFT | PH_ALIGN_TOP,
+                            contextMenuEvent->Location.x,
+                            contextMenuEvent->Location.y
+                            );
+
+                        if (selectedItem && selectedItem->Id != ULONG_MAX)
+                        {
+                            BOOLEAN handled = FALSE;
+
+                            handled = PhHandleCopyCellEMenuItem(selectedItem);
+                        }
+
+                        PhDestroyEMenu(menu);
+                    }
+                }
+                break;
+            case ID_WINDOW_BRINGTOFRONT:
+                {
+                    if (selectedNode)
+                    {
+                        WINDOWPLACEMENT placement = { sizeof(WINDOWPLACEMENT) };
+
+                        if (!GetWindowPlacement(selectedNode->WindowHandle, &placement))
+                            break;
+
+                        if (placement.showCmd == SW_SHOWMINIMIZED || placement.showCmd == SW_MINIMIZE)
+                        {
+                            ShowWindowAsync(selectedNode->WindowHandle, SW_RESTORE);
+                        }
+
+                        SetForegroundWindow(selectedNode->WindowHandle);
+                    }
+                }
+                break;
+            case ID_WINDOW_RESTORE:
+                {
+                    if (selectedNode)
+                    {
+                        ShowWindowAsync(selectedNode->WindowHandle, SW_RESTORE);
+                    }
+                }
+                break;
+            case ID_WINDOW_MINIMIZE:
+                {
+                    if (selectedNode)
+                    {
+                        ShowWindowAsync(selectedNode->WindowHandle, SW_MINIMIZE);
+                    }
+                }
+                break;
+            case ID_WINDOW_MAXIMIZE:
+                {
+                    if (selectedNode)
+                    {
+                        ShowWindowAsync(selectedNode->WindowHandle, SW_MAXIMIZE);
+                    }
+                }
+                break;
+            case ID_WINDOW_CLOSE:
+                {
+                    if (selectedNode)
+                    {
+                        //WeWindowEndTask(selectedNode->WindowHandle, TRUE);
+                        PostMessage(selectedNode->WindowHandle, WM_CLOSE, 0, 0);
+
+                    }
+                }
+                break;
+            case ID_WINDOW_ENABLED:
+                {
+                    if (selectedNode)
+                    {
+                        EnableWindow(selectedNode->WindowHandle, !IsWindowEnabled(selectedNode->WindowHandle));
+                    }
+                }
+                break;
+            case ID_WINDOW_ALWAYSONTOP:
+                {
+                    if (selectedNode)
+                    {
+                        LOGICAL topMost;
+
+                        topMost = PhGetWindowStyleEx(selectedNode->WindowHandle) & WS_EX_TOPMOST;
+                        SetWindowPos(
+                            selectedNode->WindowHandle,
+                            topMost ? HWND_NOTOPMOST : HWND_TOPMOST,
+                            0, 0, 0, 0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+                            );
+                    }
+                }
+                break;
+            case ID_OPACITY_10:
+            case ID_OPACITY_20:
+            case ID_OPACITY_30:
+            case ID_OPACITY_40:
+            case ID_OPACITY_50:
+            case ID_OPACITY_60:
+            case ID_OPACITY_70:
+            case ID_OPACITY_80:
+            case ID_OPACITY_90:
+            case ID_OPACITY_OPAQUE:
+                {
+                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
+                    {
+                        ULONG opacity;
+
+                        opacity = ((ULONG)LOWORD(wParam) - ID_OPACITY_10) + 1;
+
+                        if (opacity == 10)
+                        {
+                            // Remove the WS_EX_LAYERED bit since it is not needed.
+                            PhSetWindowExStyle(selectedNode->WindowHandle, WS_EX_LAYERED, 0);
+                            RedrawWindow(selectedNode->WindowHandle, NULL, NULL, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                        }
+                        else
+                        {
+                            // Add the WS_EX_LAYERED bit so opacity will work.
+                            PhSetWindowExStyle(selectedNode->WindowHandle, WS_EX_LAYERED, WS_EX_LAYERED);
+                            SetLayeredWindowAttributes(selectedNode->WindowHandle, 0, (BYTE)(255 * opacity / 10), LWA_ALPHA);
+                        }
+                    }
+                }
+                break;
+            case ID_WINDOW_HIGHLIGHT:
+                {
+                    if (selectedNode)
+                    {
+                        WeStartWindowHighlight(
+                            &context->HighlightingOverlayWindow,
+                            &context->HighlightingWindow,
+                            &context->HighlightingWindowCount,
+                            &context->HighlightingOverlay,
+                            selectedNode->WindowHandle
+                            );
+
+                        if (context->HighlightingWindowCount != 0)
+                            PhSetTimer(WindowHandle, PH_WINDOW_TIMER_DEFAULT, 100, NULL);
+                    }
+                }
+                break;
+            case ID_WINDOW_GOTOTHREAD:
+                {
+                    PPH_PROCESS_ITEM processItem;
+                    PPH_PROCESS_PROPCONTEXT propContext;
+
+                    if (selectedNode)
+                    {
+                        if (processItem = PhReferenceProcessItem(selectedNode->WindowItem->ClientId.UniqueProcess))
+                        {
+                            if (propContext = PhCreateProcessPropContext(NULL, processItem))
+                            {
+                                PhSetSelectThreadIdProcessPropContext(propContext, selectedNode->WindowItem->ClientId.UniqueThread);
+                                PhShowProcessProperties(propContext);
+                                PhDereferenceObject(propContext);
+                            }
+
+                            PhDereferenceObject(processItem);
+                        }
+                        else
+                        {
+                            PhShowError2(WindowHandle, L"The process does not exist.", L"%s", L"");
+                        }
+                    }
+                }
+                break;
+            case ID_WINDOW_GOTOPROCESS:
+                {
+                    PPH_PROCESS_ITEM processItem;
+                    PPH_PROCESS_NODE processNode;
+
+                    if (selectedNode)
+                    {
+                        if (processItem = PhReferenceProcessItem(selectedNode->WindowItem->ClientId.UniqueProcess))
+                        {
+                            if (processNode = PhFindProcessNode(processItem->ProcessId))
+                            {
+                                SystemInformer_SelectTabPage(0);
+                                SystemInformer_SelectProcessNode(processNode);
+                                SystemInformer_ToggleVisible(FALSE);
+                            }
+
+                            PhDereferenceObject(processItem);
+                        }
+                        else
+                        {
+                            PhShowError2(WindowHandle, L"The process does not exist.", L"%s", L"");
+                        }
+                    }
+                }
+                break;
+            case ID_WINDOW_INSPECT:
+                {
+                    if (selectedNode)
+                    {
+                        if (
+                            !PhIsNullOrEmptyString(selectedNode->FileNameWin32) &&
+                            PhDoesFileExistWin32(PhGetString(selectedNode->FileNameWin32))
+                            )
+                        {
+                            PhShellExecuteUserString(
+                                WindowHandle,
+                                SETTING_PROGRAM_INSPECT_EXECUTABLES,
+                                PhGetString(selectedNode->FileNameWin32),
+                                FALSE,
+                                L"Make sure the PE Viewer executable file is present."
+                                );
+                        }
+                    }
+                }
+                break;
+            case ID_WINDOW_OPENFILELOCATION:
+                {
+                    if (selectedNode)
+                    {
+                        if (
+                            !PhIsNullOrEmptyString(selectedNode->FileNameWin32) &&
+                            PhDoesFileExistWin32(PhGetString(selectedNode->FileNameWin32))
+                            )
+                        {
+                            PhShellExecuteUserString(
+                                WindowHandle,
+                                SETTING_FILE_BROWSE_EXECUTABLE,
+                                PhGetString(selectedNode->FileNameWin32),
+                                FALSE,
+                                L"Make sure the Explorer executable file is present."
+                                );
+                        }
+                    }
+                }
+                break;
+            case ID_WINDOW_PROPERTIES:
+                {
+                    if (selectedNode)
+                    {
+                        WeShowWindowProperties(
+                            WindowHandle,
+                            selectedNode->WindowHandle
+                            );
+                    }
+                }
+                break;
+            case ID_WINDOW_COPY:
+                {
+                    PPH_STRING text;
+
+                    text = PhGetTreeNewText(context->TreeNewHandle, 0);
+                    PhSetClipboardString(WindowHandle, &text->sr);
+                    PhDereferenceObject(text);
+                }
+                break;
+            case ID_WINDOW_SETDPI:
+                {
+                    if (selectedNode)
+                    {
+                        WeShowWindowDpiDialog(WindowHandle, selectedNode->WindowHandle);
+                    }
+                }
+                break;
+            case IDC_PAUSERESUME:
+                {
+                    context->ProviderPaused = !context->ProviderPaused;
+
+                    PhSetEnabledProvider(&context->ProviderRegistration, !context->ProviderPaused);
+
+                    if (context->ProviderPaused)
+                    {
+                        PhSetWindowText(context->PauseResumeButtonHandle, L"Resume");
+                    }
+                    else
+                    {
+                        PhSetWindowText(context->PauseResumeButtonHandle, L"Pause");
+                    }
+                }
+                break;
+            }
+        }
+        break;
+    case WM_KEYDOWN:
+        {
+            if (LOWORD(wParam) == 'K')
+            {
+                if (PhGetKeyState(VK_CONTROL))
+                {
+                    SetFocus(context->SearchBoxHandle);
+                    return TRUE;
+                }
+            }
+        }
+        break;
+    case WM_TIMER:
+        {
+            switch (wParam)
+            {
+            case PH_WINDOW_TIMER_DEFAULT:
+                {
+                    if (
+                        context->HighlightingWindowCount > 0 &&
+                        !WeUpdateWindowHighlight(
+                            &context->HighlightingOverlayWindow,
+                            &context->HighlightingWindow,
+                            &context->HighlightingWindowCount,
+                            &context->HighlightingOverlay
+                            )
+                        )
+                    {
+                        PhKillTimer(WindowHandle, PH_WINDOW_TIMER_DEFAULT);
+                    }
+
+                    //if (context->TreeContext.EnableStateHighlighting)
+                    //{
+                    //    PH_TICK_SH_STATE_TN(
+                    //        WE_WINDOW_NODE,
+                    //        ShState,
+                    //        context->TreeContext.NodeStateList,
+                    //        WepRemoveWindowNode,
+                    //        context->HighlightingDuration,
+                    //        context->TreeNewHandle,
+                    //        TRUE,
+                    //        NULL,
+                    //        &context->TreeContext
+                    //        );
+                    //}
+
+                    //if (context->TreeContext.NodeRestructure)
+                    //{
+                    //    TreeNew_NodesStructured(context->TreeNewHandle);
+                    //    context->TreeContext.NodeRestructure = FALSE;
+                    //}
+
+                    //if (context->HighlightingWindowCount > 0)
+                    //{
+                    //    WeInvertWindowBorder(context->HighlightingWindow);
+
+                    //    if (--context->HighlightingWindowCount == 0 && !context->TreeContext.EnableStateHighlighting)
+                    //    {
+                    //        PhKillTimer(WindowHandle, PH_WINDOW_TIMER_DEFAULT);
+                    //    }
+                    //}
+                }
+                break;
+            }
+        }
+        break;
+    case WM_SIZE:
+        {
+            PhLayoutManagerLayout(&context->LayoutManager);
+        }
+        break;
+    //case WM_PARENTNOTIFY:
+    //    {
+    //        PhSetWindowExStyle(context->FindWindowButtonHandle, WS_EX_NOPARENTNOTIFY, 0);
+    //
+    //        if (LOWORD(wParam) == WM_LBUTTONDOWN)
+    //        {
+    //            POINT point;
+    //
+    //            point.x = GET_X_LPARAM(lParam);
+    //            point.y = GET_Y_LPARAM(lParam);
+    //
+    //            if (ChildWindowFromPoint(WindowHandle, point) == context->FindWindowButtonHandle)
+    //            {
+    //                PostMessage(WindowHandle, WE_WM_FINDWINDOW, 0, 0);
+    //            }
+    //        }
+    //    }
+    //    break;
+    case WM_DPICHANGED:
+        {
+            HFONT treeWindowFont;
+
+            if (treeWindowFont = PhCreateTreeWindowFont(PhGetWindowDpi(WindowHandle)))
+                PhSwapReferenceFont(&context->TreeWindowFont, context->TreeNewHandle, treeWindowFont, TRUE);
+
+            PhLayoutManagerUpdate(&context->LayoutManager, LOWORD(wParam));
+            PhLayoutManagerLayout(&context->LayoutManager);
+        }
+        break;
+    case WE_WM_FINDWINDOW:
+        {
+            WeSnapshotModeStart(WindowHandle, context);
+        }
+        break;
+    case WM_MOUSEMOVE:
+        {
+            if (context->TargetingWindow)
+            {
+                POINT cursorPos;
+                HWND windowOverMouse;
+
+                if (!PhGetMessagePos(&cursorPos))
+                    break;
+
+                windowOverMouse = WindowFromPoint(cursorPos);
+
+                if (context->TargetingCurrentWindow != windowOverMouse)
+                {
+                    if (context->TargetingCurrentWindow && context->TargetingCurrentWindowDraw)
+                    {
+                        // Invert the old border (to remove it).
+                        WeDrawWindowBorderForTargeting(context->TargetingCurrentWindow);
+                    }
+
+                    if (windowOverMouse)
+                    {
+                        CLIENT_ID clientId;
+
+                        // Draw a rectangle over the current window (but not if it's one of our own).
+                        if (
+                            NT_SUCCESS(PhGetWindowClientId(windowOverMouse, &clientId)) &&
+                            clientId.UniqueProcess != NtCurrentProcessId()
+                            )
+                        {
+                            WeDrawWindowBorderForTargeting(windowOverMouse);
+                            context->TargetingCurrentWindowDraw = TRUE;
+                        }
+                        else
+                        {
+                            context->TargetingCurrentWindowDraw = FALSE;
+                        }
+                    }
+
+                    context->TargetingCurrentWindow = windowOverMouse;
+                }
+            }
+        }
+        break;
+    case WM_LBUTTONUP:
+        {
+            if (context->TargetingWindow)
+            {
+                CLIENT_ID clientId;
+
+                context->TargetingCompleted = TRUE;
+
+                // Reset the original cursor.
+                PhSetCursor(PhLoadCursor(NULL, IDC_ARROW));
+
+                // Bring the window back to the top, and preserve the Always on Top setting.
+                SetWindowPos(WindowHandle, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+
+                context->TargetingWindow = FALSE;
+                ReleaseCapture();
+
+                if (context->TargetingCurrentWindow && IsWindow(context->TargetingCurrentWindow))
+                {
+                    if (context->TargetingCurrentWindowDraw)
+                    {
+                        // Remove the border on the window we found.
+                        WeDrawWindowBorderForTargeting(context->TargetingCurrentWindow);
+                        context->TargetingCurrentWindowDraw = FALSE;
+                    }
+
+                    //if (ResolveGhostWindows)
+                    {
+                        HWND hungWindow = PhHungWindowFromGhostWindow(context->TargetingCurrentWindow);
+
+                        if (hungWindow)
+                            context->TargetingCurrentWindow = hungWindow;
+                    }
+
+                    if (
+                        NT_SUCCESS(PhGetWindowClientId(context->TargetingCurrentWindow, &clientId)) &&
+                        clientId.UniqueProcess != NtCurrentProcessId()
+                        )
+                    {
+                        PWE_WINDOW_NODE windowNode;
+
+                        if (windowNode = WeFindWindowNode(&context->TreeContext, context->TargetingCurrentWindow))
+                        {
+                            WeSelectAndEnsureVisibleWindowNodes(&context->TreeContext, &windowNode, 1);
+
+                            SetFocus(context->TreeNewHandle); // HACK (dmex)
+                        }
+                        else
+                        {
+                            WeDeselectAllWindowNodes(&context->TreeContext);
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        {
+            if (context->TargetingWindow && !context->TargetingCompleted)
+            {
+                // The user cancelled the targeting, probably by pressing the Esc key.
+
+                // Remove the border on the currently selected window.
+                if (context->TargetingCurrentWindow && IsWindow(context->TargetingCurrentWindow))
+                {
+                    if (context->TargetingCurrentWindowDraw)
+                    {
+                        // Remove the border on the window we found.
+                        WeDrawWindowBorderForTargeting(context->TargetingCurrentWindow);
+                        context->TargetingCurrentWindowDraw = FALSE;
+                    }
+                }
+
+                // Reset cursor
+                PhSetCursor(PhLoadCursor(NULL, IDC_ARROW));
+
+                SetWindowPos(WindowHandle, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+
+                context->TargetingWindow = FALSE;
+                context->TargetingCompleted = TRUE;
+            }
+        }
+        break;
+    case WM_CTLCOLORBTN:
+        return HANDLE_WM_CTLCOLORBTN(WindowHandle, wParam, lParam, PhWindowThemeControlColor);
+    case WM_CTLCOLORDLG:
+        return HANDLE_WM_CTLCOLORDLG(WindowHandle, wParam, lParam, PhWindowThemeControlColor);
+    case WM_CTLCOLORSTATIC:
+        return HANDLE_WM_CTLCOLORSTATIC(WindowHandle, wParam, lParam, PhWindowThemeControlColor);
+    }
+
+    return FALSE;
+}
+
+_Function_class_(PH_SEARCHCONTROL_CALLBACK)
+VOID NTAPI WepWindowsPageSearchControlCallback(
+    _In_ ULONG_PTR MatchHandle,
+    _In_opt_ PVOID Context
+    )
+{
+    PWINDOWS_CONTEXT context = Context;
+
+    assert(context);
+
+    context->TreeContext.SearchMatchHandle = MatchHandle;
+
+    if (!context->TreeContext.SearchMatchHandle)
+        WeExpandAllWindowNodes(&context->TreeContext, TRUE);
+
+    PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
+}
+
+INT_PTR CALLBACK WepWindowsPageProc(
+    _In_ HWND WindowHandle,
+    _In_ UINT WindowMessage,
+    _In_ WPARAM wParam,
+    _In_ LPARAM lParam
+    )
+{
+    PWINDOWS_CONTEXT context;
+    PPH_PROCESS_PROPPAGECONTEXT propPageContext;
+    PPH_PROCESS_ITEM processItem;
+
+    if (PhPropPageDlgProcHeader(WindowHandle, WindowMessage, lParam, NULL, &propPageContext, &processItem))
+    {
+        context = propPageContext->Context;
+    }
+    else
+    {
+        return FALSE;
+    }
+
+    switch (WindowMessage)
+    {
+    case WM_INITDIALOG:
+        {
+            context->WindowHandle = WindowHandle;
+            context->TreeNewHandle = GetDlgItem(WindowHandle, IDC_LIST);
+            context->SearchBoxHandle = GetDlgItem(WindowHandle, IDC_SEARCHEDIT);
+            context->FindWindowButtonHandle = GetDlgItem(WindowHandle, IDC_FINDWINDOW);
+            context->PauseResumeButtonHandle = GetDlgItem(WindowHandle, IDC_PAUSERESUME);
+            context->TreeWindowFont = PhCreateTreeWindowFont(PhGetWindowDpi(WindowHandle));
+
+            WeInitializeWindowTree(WindowHandle, context->TreeNewHandle, &context->TreeContext);
+            context->TreeContext.ColorNew = context->ColorNew;
+            context->TreeContext.ColorRemoved = context->ColorRemoved;
+            TreeNew_SetEmptyText(context->TreeNewHandle, &WepEmptyWindowsText, 0);
+            SetWindowFont(context->TreeNewHandle, context->TreeWindowFont, TRUE);
+            WeInitializeWindowTreeImageList(&context->TreeContext, &context->Selector);
+
+            PhSetApplicationWindowIcon(WindowHandle);
+            //PhSetWindowText(WindowHandle, PH_AUTO_T(PH_STRING, WepGetWindowTitleForSelector(&context->Selector))->Buffer);
+
+            PhCreateSearchControl(
+                WindowHandle,
+                context->SearchBoxHandle,
+                L"Search Windows (Ctrl+K)",
+                WepWindowsSearchControlCallback,
+                context
+                );
+
+            PhInitializeLayoutManager(&context->LayoutManager, WindowHandle);
+            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_SEARCHEDIT), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
+            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_LIST), NULL, PH_ANCHOR_ALL);
+
+            if (PhValidWindowPlacementFromSetting(SETTING_NAME_WINDOWS_WINDOW_POSITION))
+                PhLoadWindowPlacementFromSetting(SETTING_NAME_WINDOWS_WINDOW_POSITION, SETTING_NAME_WINDOWS_WINDOW_SIZE, WindowHandle);
+            else
+                PhCenterWindow(WindowHandle, NULL);
+
+            // Subclass the button.
+            context->FindWindowButtonWindowProc = PhGetWindowProcedure(context->FindWindowButtonHandle);
+            PhSetWindowContext(context->FindWindowButtonHandle, PH_WINDOW_CONTEXT_DEFAULT, context->FindWindowButtonWindowProc);
+            PhSetWindowProcedure(context->FindWindowButtonHandle, WepFindWindowButtonSubclassProc);
+
+            PhRegisterCallback(
+                PhGetGeneralCallback(GeneralCallbackWindowNotifyEvent),
+                WepWindowNotifyEventChangeCallback,
+                context,
+                &context->WindowNotifyCallbackRegistration
+                );
+
+            {
+                ULONG updateInterval = PhGetIntegerSetting(L"UpdateInterval");
+
+                if (updateInterval == 0)
+                    updateInterval = 1000;
+
+                PhInitializeProviderEventQueue(&context->EventQueue, 100);
+
+                context->WindowProvider = WeCreateWindowProvider();
+                PhRegisterCallback(
+                    &context->WindowProvider->WindowAddedEvent,
+                    WepWindowProviderAddedHandler,
+                    context,
+                    &context->WindowProviderAddedRegistration
+                    );
+                PhRegisterCallback(
+                    &context->WindowProvider->WindowModifiedEvent,
+                    WepWindowProviderModifiedHandler,
+                    context,
+                    &context->WindowProviderModifiedRegistration
+                    );
+                PhRegisterCallback(
+                    &context->WindowProvider->WindowRemovedEvent,
+                    WepWindowProviderRemovedHandler,
+                    context,
+                    &context->WindowProviderRemovedRegistration
+                    );
+                PhRegisterCallback(
+                    &context->WindowProvider->WindowUpdatedEvent,
+                    WepWindowProviderUpdatedHandler,
+                    context,
+                    &context->WindowProviderUpdatedRegistration
+                    );
+
+                PhInitializeProviderThread(&context->ProviderThread, updateInterval);
+                PhRegisterProvider(
+                    &context->ProviderThread,
+                    WeWindowProviderUpdate,
+                    context,
+                    &context->ProviderRegistration
+                    );
+                PhSetEnabledProvider(&context->ProviderRegistration, TRUE);
+                PhStartProviderThread(&context->ProviderThread);
+            }
+
+            WepRefreshWindows(context); // Initial refresh or provider boost
+
+            if (context->TreeContext.EnableStateHighlighting)
+                PhSetTimer(WindowHandle, PH_WINDOW_TIMER_DEFAULT, 100, NULL);
+
+            PhSetDialogFocus(WindowHandle, context->TreeNewHandle);
+
+            PhInitializeWindowTheme(WindowHandle, !!PhGetIntegerSetting(SETTING_ENABLE_THEME_SUPPORT));
+
+
+            //context->WindowHandle = WindowHandle;
+            //context->TreeNewHandle = GetDlgItem(WindowHandle, IDC_LIST);
+            //context->SearchBoxHandle = GetDlgItem(WindowHandle, IDC_SEARCHEDIT);
+            //context->FindWindowButtonHandle = GetDlgItem(WindowHandle, IDC_FINDWINDOW);
+
+            //PhCreateSearchControl(
+            //    WindowHandle,
+            //    context->SearchBoxHandle,
+            //    L"Search Windows (Ctrl+K)",
+            //    WepWindowsPageSearchControlCallback,
+            //    context
+            //    );
+
+            //// Initialize the tree FIRST before registering provider callbacks
+            //WeInitializeWindowTree(WindowHandle, context->TreeNewHandle, &context->TreeContext);
+            //context->TreeContext.ColorNew = context->ColorNew;
+            //context->TreeContext.ColorRemoved = context->ColorRemoved;
+            //TreeNew_SetEmptyText(context->TreeNewHandle, &WepEmptyWindowsText, 0);
+            //WeInitializeWindowTreeImageList(&context->TreeContext, &context->Selector);
+
+            ////if (context->EnableWindowProvider)
+            ////{
+            ////    PhRegisterCallback(
+            ////        &context->WindowProvider->WindowAddedEvent,
+            ////        WepWindowProviderAddedHandler,
+            ////        context,
+            ////        &context->WindowProviderAddedRegistration
+            ////        );
+            ////    PhRegisterCallback(
+            ////        &context->WindowProvider->WindowModifiedEvent,
+            ////        WepWindowProviderModifiedHandler,
+            ////        context,
+            ////        &context->WindowProviderModifiedRegistration
+            ////        );
+            ////    PhRegisterCallback(
+            ////        &context->WindowProvider->WindowRemovedEvent,
+            ////        WepWindowProviderRemovedHandler,
+            ////        context,
+            ////        &context->WindowProviderRemovedRegistration
+            ////        );
+            ////    PhRegisterCallback(
+            ////        &context->WindowProvider->WindowUpdatedEvent,
+            ////        WepWindowProviderUpdatedHandler,
+            ////        context,
+            ////        &context->WindowProviderUpdatedRegistration
+            ////        );
+
+            ////    // Now it's safe to start the provider thread
+            ////    PhStartProviderThread(&context->ProviderThread);
+            ////}
+
+            //PhInitializeLayoutManager(&context->LayoutManager, WindowHandle);
+            //PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_SEARCHEDIT), NULL, PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
+            //PhAddLayoutItem(&context->LayoutManager, GetDlgItem(WindowHandle, IDC_LIST), NULL, PH_ANCHOR_ALL);
+
+            //// Subclass the button.
+            //context->FindWindowButtonWindowProc = PhGetWindowProcedure(context->FindWindowButtonHandle);
+            //PhSetWindowContext(context->FindWindowButtonHandle, PH_WINDOW_CONTEXT_DEFAULT, context->FindWindowButtonWindowProc);
+            //PhSetWindowProcedure(context->FindWindowButtonHandle, WepFindWindowButtonSubclassProc);
+
+            //WepRefreshWindows(context);
+
+            //if (context->TreeContext.EnableStateHighlighting)
+            //    PhSetTimer(WindowHandle, PH_WINDOW_TIMER_DEFAULT, 100, NULL);
+
+            //PhInitializeWindowTheme(WindowHandle, !!PhGetIntegerSetting(SETTING_ENABLE_THEME_SUPPORT));
+        }
+        break;
+    case WM_DESTROY:
+        {
+            PhKillTimer(WindowHandle, PH_WINDOW_TIMER_DEFAULT);
+            WeStopWindowHighlight(
+                &context->HighlightingOverlayWindow,
+                &context->HighlightingWindow,
+                &context->HighlightingWindowCount,
+                &context->HighlightingOverlay
+                );
+
+            PhSetEnabledProvider(&context->ProviderRegistration, FALSE);
+            PhUnregisterProvider(&context->ProviderRegistration);
+
+            PhStopProviderThread(&context->ProviderThread);
+            PhDeleteProviderThread(&context->ProviderThread);
+
+            PhUnregisterCallback(&context->WindowProvider->WindowAddedEvent, &context->WindowProviderAddedRegistration);
+            PhUnregisterCallback(&context->WindowProvider->WindowModifiedEvent, &context->WindowProviderModifiedRegistration);
+            PhUnregisterCallback(&context->WindowProvider->WindowRemovedEvent, &context->WindowProviderRemovedRegistration);
+            PhUnregisterCallback(&context->WindowProvider->WindowUpdatedEvent, &context->WindowProviderUpdatedRegistration);
+
+            //PhUnregisterProvider(&context->ProviderRegistration);
+            PhDeleteProviderEventQueue(&context->EventQueue);
+            WeDeleteWindowProvider(context->WindowProvider);
+
+            PhUnregisterCallback(PhGetGeneralCallback(GeneralCallbackWindowNotifyEvent), &context->WindowNotifyCallbackRegistration);
+
+            //if (context->EnableWindowProvider)
+            //{
+            //    PhUnregisterCallback(&context->WindowProvider->WindowAddedEvent, &context->WindowProviderAddedRegistration);
+            //    PhUnregisterCallback(&context->WindowProvider->WindowModifiedEvent, &context->WindowProviderModifiedRegistration);
+            //    PhUnregisterCallback(&context->WindowProvider->WindowRemovedEvent, &context->WindowProviderRemovedRegistration);
+            //    PhUnregisterCallback(&context->WindowProvider->WindowUpdatedEvent, &context->WindowProviderUpdatedRegistration);
+
+            //    PhSetEnabledProvider(&context->ProviderRegistration, FALSE);
+            //    PhUnregisterProvider(&context->ProviderRegistration);
+            //    PhDeleteProviderEventQueue(&context->EventQueue);
+            //    WeDeleteWindowProvider(context->WindowProvider);
+            //}
+
+            PhDeleteLayoutManager(&context->LayoutManager);
+
+            WeDeleteWindowTree(&context->TreeContext);
+            WepDeleteWindowSelector(&context->Selector);
+            PhDereferenceObject(context);
+        }
+        break;
+    case WM_SHOWWINDOW:
+        {
+            if (PhBeginPropPageLayout(WindowHandle, propPageContext))
+                PhEndPropPageLayout(WindowHandle, propPageContext);
+        }
+        break;
+    case WE_WM_WINDOWS_UPDATED:
+        {
+            ULONG upToRunId = (ULONG)wParam;
+            PPH_PROVIDER_EVENT events;
+            ULONG count = 0;
+            ULONG i;
+
+            events = PhFlushProviderEventQueue(&context->EventQueue, upToRunId, &count);
+
+            WeTickWindowNodes(context, &context->TreeContext);
+
+            if (events)
+            {
+                TreeNew_SetRedraw(context->TreeNewHandle, FALSE);
+
+                for (i = 0; i < count; i++)
+                {
+                    PH_PROVIDER_EVENT_TYPE type = PH_PROVIDER_EVENT_TYPE(events[i]);
+                    PWE_WINDOW_ITEM windowItem = PH_PROVIDER_EVENT_OBJECT(events[i]);
+
+                    switch (type)
+                    {
+                    case ProviderAddedEvent:
+                        {
+                            PWE_WINDOW_NODE node;
+
+                            if (node = WeFindWindowNode(&context->TreeContext, windowItem->WindowHandle))
+                                WeUpdateWindowNode(node, windowItem, &context->TreeContext);
+                            else
+                                WeAddWindowNode(&context->TreeContext, windowItem, events[i].RunId);
+
+                            PhDereferenceObject(windowItem);
+                        }
+                        break;
+                    case ProviderModifiedEvent:
+                        {
+                            PWE_WINDOW_NODE node;
+
+                            if (node = WeFindWindowNode(&context->TreeContext, windowItem->WindowHandle))
+                            {
+                                WeUpdateWindowNode(node, windowItem, &context->TreeContext);
+                            }
+
+                            PhDereferenceObject(windowItem);
+                        }
+                        break;
+                    case ProviderRemovedEvent:
+                        {
+                            PWE_WINDOW_NODE node;
+
+                            if (node = WeFindWindowNode(&context->TreeContext, windowItem->WindowHandle))
+                            {
+                                WeRemoveWindowNode(node, &context->TreeContext);
+                            }
+
+                            PhDereferenceObject(windowItem);
+                        }
+                        break;
+                    }
+                }
+
+                PhFree(events);
+            }
+
+            if (count != 0)
+            {
+                // Structure newly added nodes in the same cycle they were added. WeTickWindowNodes
+                // (called above, before these events) is what normally honors NeedsNodesStructured,
+                // so without this the new nodes wouldn't appear until the next provider tick - by
+                // which point PH_TICK_SH_STATE_TN has already aged out their "new item" highlight,
+                // making them appear instantly with no green.
+                if (NeedsNodesStructured)
+                {
+                    NeedsNodesStructured = FALSE;
+                    TreeNew_NodesStructured(context->TreeNewHandle);
+                }
+
+                TreeNew_SetRedraw(context->TreeNewHandle, TRUE);
+                PhInvalidateRect(context->TreeNewHandle, NULL, FALSE);
+            }
+        }
+        break;
+    case WM_COMMAND:
+        {
+            ULONG commandId = GET_WM_COMMAND_ID(wParam, lParam);
+            PWE_WINDOW_NODE selectedNode = WeGetSelectedWindowNode(&context->TreeContext);
+
+            if (selectedNode && WepExecuteWindowCommand(WindowHandle, selectedNode->WindowHandle, commandId))
+            {
+                PhBoostProvider(&context->ProviderRegistration, NULL);
+                return TRUE;
+            }
+
+            switch (commandId)
+            {
+            case IDC_REFRESH:
+                {
+                    WepRefreshWindows(context);
+
+                    PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
+                }
+                break;
+            case IDC_OPTIONS:
+                {
+                    RECT rect;
+                    PPH_EMENU menu;
+                    PPH_EMENU_ITEM enumMessageOnlyItem;
+                    PPH_EMENU_ITEM enumNonVisibleItem;
+                    PPH_EMENU_ITEM highlightMessageOnlyItem;
+                    PPH_EMENU_ITEM highlightDefaultImeItem;
+                    PPH_EMENU_ITEM iconsItem;
+                    PPH_EMENU_ITEM desktopItem;
+                    PPH_EMENU_ITEM parentChildItem;
+                    PPH_EMENU_ITEM zOrderItem;
+                    PPH_EMENU_ITEM ownerItem;
+                    PPH_EMENU_ITEM selectedItem;
+
+                    PhGetWindowRect(GetDlgItem(WindowHandle, IDC_OPTIONS), &rect);
+
+                    menu = PhCreateEMenu();
+                    PhInsertEMenuItem(menu, enumMessageOnlyItem = PhCreateEMenuItem(0, ID_WINDOW_OPTIONS_ENUM_MESSAGEONLY, L"Enumerate message-only windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, enumNonVisibleItem = PhCreateEMenuItem(0, ID_WINDOW_OPTIONS_ENUM_NONVISIBLE, L"Enumerate non-visible windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+                    PhInsertEMenuItem(menu, highlightMessageOnlyItem = PhCreateEMenuItem(0, ID_WINDOW_OPTIONS_HIGHLIGHT_MESSAGEONLY, L"Highlight message-only windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, highlightDefaultImeItem = PhCreateEMenuItem(0, ID_WINDOW_OPTIONS_HIGHLIGHT_DEFAULTIME, L"Highlight default IME windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuItem(0, ID_WINDOW_OPTIONS_HIGHLIGHT_DEFAULTIME_COLOR, L"Default IME highlight color...", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+                    PhInsertEMenuItem(menu, iconsItem = PhCreateEMenuItem(0, 1, L"Enable icons", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+                    PhInsertEMenuItem(menu, desktopItem = PhCreateEMenuItem(0, 3, L"Show desktop windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, PhCreateEMenuSeparator(), ULONG_MAX);
+                    PhInsertEMenuItem(menu, parentChildItem = PhCreateEMenuItem(0, ID_VIEW_MODE_PARENTCHILD, L"Enumerate windows", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, zOrderItem = PhCreateEMenuItem(0, ID_VIEW_MODE_ZORDER, L"Enumerate windows by z-order", NULL, NULL), ULONG_MAX);
+                    PhInsertEMenuItem(menu, ownerItem = PhCreateEMenuItem(0, ID_VIEW_MODE_OWNER, L"Enumerate windows by owner", NULL, NULL), ULONG_MAX);
+
+                    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_ENUM_MESSAGEONLY))
+                        enumMessageOnlyItem->Flags |= PH_EMENU_CHECKED;
+                    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_ENUM_NONVISIBLE))
+                        enumNonVisibleItem->Flags |= PH_EMENU_CHECKED;
+                    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_MESSAGEONLY))
+                        highlightMessageOnlyItem->Flags |= PH_EMENU_CHECKED;
+                    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_DEFAULTIME))
+                        highlightDefaultImeItem->Flags |= PH_EMENU_CHECKED;
+                    if (PhGetIntegerSetting(SETTING_NAME_WINDOW_ENABLE_ICONS))
+                        iconsItem->Flags |= PH_EMENU_CHECKED;
+                    if (PhGetIntegerSetting(SETTING_NAME_SHOW_DESKTOP_WINDOWS))
+                        desktopItem->Flags |= PH_EMENU_CHECKED;
+
+                    PhSetFlagsEMenuItem(menu, ID_VIEW_MODE_PARENTCHILD, PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED,
+                        (context->TreeContext.ViewMode == WeWindowViewModeParentChild) ? (PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED) : 0);
+                    PhSetFlagsEMenuItem(menu, ID_VIEW_MODE_ZORDER, PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED,
+                        (context->TreeContext.ViewMode == WeWindowViewModeZOrder) ? (PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED) : 0);
+                    PhSetFlagsEMenuItem(menu, ID_VIEW_MODE_OWNER, PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED,
+                        (context->TreeContext.ViewMode == WeWindowViewModeOwner) ? (PH_EMENU_RADIOCHECK | PH_EMENU_CHECKED) : 0);
+
+                    selectedItem = PhShowEMenu(
+                        menu,
+                        WindowHandle,
+                        PH_EMENU_SHOW_LEFTRIGHT,
+                        PH_ALIGN_LEFT | PH_ALIGN_TOP,
+                        rect.left,
+                        rect.bottom
+                        );
+
+                    if (selectedItem && selectedItem->Id)
+                    {
+                        switch (selectedItem->Id)
+                        {
+                        case ID_WINDOW_OPTIONS_ENUM_MESSAGEONLY:
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_WINDOW_ENUM_MESSAGEONLY);
+                                PhSetIntegerSetting(SETTING_NAME_WINDOW_ENUM_MESSAGEONLY, value);
+                                context->TreeContext.EnableMessageOnly = value;
+                                PhBoostProvider(&context->ProviderRegistration, NULL);
+                            }
+                            break;
+                        case ID_WINDOW_OPTIONS_ENUM_NONVISIBLE:
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_WINDOW_ENUM_NONVISIBLE);
+                                PhSetIntegerSetting(SETTING_NAME_WINDOW_ENUM_NONVISIBLE, value);
+                                context->TreeContext.EnableWindowVisible = value;
+                                // Let the background provider discover newly-included windows so they receive the
+                                // "new item" highlight. Already-tracked windows remain tracked if they become hidden.
+                                PhBoostProvider(&context->ProviderRegistration, NULL);
+                            }
+                            break;
+                        case ID_WINDOW_OPTIONS_HIGHLIGHT_MESSAGEONLY:
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_MESSAGEONLY);
+                                PhSetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_MESSAGEONLY, value);
+                                context->TreeContext.HighlightMessageOnly = value;
+                                WeInvalidateWindowTreeColors(&context->TreeContext);
+                            }
+                            break;
+                        case ID_WINDOW_OPTIONS_HIGHLIGHT_DEFAULTIME:
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_DEFAULTIME);
+                                PhSetIntegerSetting(SETTING_NAME_WINDOW_HIGHLIGHT_DEFAULTIME, value);
+                                context->TreeContext.HighlightDefaultIme = value;
+                                WeInvalidateWindowTreeColors(&context->TreeContext);
+                            }
+                            break;
+                        case ID_WINDOW_OPTIONS_HIGHLIGHT_DEFAULTIME_COLOR:
+                            SelectDefaultImeWindowColor(WindowHandle, &context->TreeContext);
+                            break;
+                        case 1:
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_WINDOW_ENABLE_ICONS);
+                                PhSetIntegerSetting(SETTING_NAME_WINDOW_ENABLE_ICONS, value);
+                                WeSetWindowTreeIconsEnabled(&context->TreeContext, value);
+                            }
+                            break;
+                        case 3:
+                            {
+                                BOOLEAN value = !PhGetIntegerSetting(SETTING_NAME_SHOW_DESKTOP_WINDOWS);
+                                PhSetIntegerSetting(SETTING_NAME_SHOW_DESKTOP_WINDOWS, value);
+                                PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
+                            }
+                            break;
+                        case ID_VIEW_MODE_PARENTCHILD:
+                        case ID_VIEW_MODE_ZORDER:
+                        case ID_VIEW_MODE_OWNER:
+                            {
+                                WE_WINDOW_VIEW_MODE newViewMode;
+
+                                if (selectedItem->Id == ID_VIEW_MODE_PARENTCHILD)
+                                    newViewMode = WeWindowViewModeParentChild;
+                                else if (selectedItem->Id == ID_VIEW_MODE_ZORDER)
+                                    newViewMode = WeWindowViewModeZOrder;
+                                else
+                                    newViewMode = WeWindowViewModeOwner;
+
+                                if (context->TreeContext.ViewMode != newViewMode)
+                                {
+                                    context->TreeContext.ViewMode = newViewMode;
+                                    WepRefreshWindows(context);
+                                    PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
+                                }
+                            }
+                            break;
+                        }
+                    }
+
+                    PhDestroyEMenu(menu);
+                }
+                break;
+            case ID_SHOWCONTEXTMENU:
+                {
+                    PPH_TREENEW_CONTEXT_MENU contextMenuEvent = (PPH_TREENEW_CONTEXT_MENU)lParam;
+                    PWE_WINDOW_NODE *windows;
+                    ULONG numberOfWindows;
+                    PPH_EMENU menu;
+                    PPH_EMENU selectedItem;
+
+                    if (!WeGetSelectedWindowNodes(&context->TreeContext, &windows, &numberOfWindows))
+                        break;
+
+                    if (numberOfWindows != 0)
+                    {
+                        menu = PhCreateEMenu();
+                        WepCreateWindowMenu(menu, TRUE, TRUE);
+                        PhInsertCopyCellEMenuItem(menu, ID_WINDOW_COPY, context->TreeNewHandle, contextMenuEvent->Column);
+                        PhSetFlagsEMenuItem(menu, ID_WINDOW_PROPERTIES, PH_EMENU_DEFAULT, PH_EMENU_DEFAULT);
+
+                        if (numberOfWindows == 1)
+                        {
+                            WepSetWindowMenuState(menu, windows[0]->WindowHandle);
+                        }
+                        else
+                        {
+                            PhSetFlagsAllEMenuItems(menu, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
+                            PhSetFlagsEMenuItem(menu, ID_WINDOW_COPY, PH_EMENU_DISABLED, 0);
+                        }
+
+                        selectedItem = PhShowEMenu(
+                            menu,
+                            WindowHandle,
                             PH_EMENU_SHOW_SEND_COMMAND | PH_EMENU_SHOW_LEFTRIGHT,
                             PH_ALIGN_LEFT | PH_ALIGN_TOP,
                             contextMenuEvent->Location.x,
@@ -1035,757 +2584,6 @@ INT_PTR CALLBACK WepWindowsDlgProc(
                     if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
                     {
                         WINDOWPLACEMENT placement = { sizeof(WINDOWPLACEMENT) };
-
-                        if (!GetWindowPlacement(selectedNode->WindowHandle, &placement))
-                            break;
-
-                        if (placement.showCmd == SW_SHOWMINIMIZED || placement.showCmd == SW_MINIMIZE)
-                        {
-                            ShowWindowAsync(selectedNode->WindowHandle, SW_RESTORE);
-                        }
-
-                        SetForegroundWindow(selectedNode->WindowHandle);
-                    }
-                }
-                break;
-            case ID_WINDOW_RESTORE:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        ShowWindowAsync(selectedNode->WindowHandle, SW_RESTORE);
-                    }
-                }
-                break;
-            case ID_WINDOW_MINIMIZE:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        ShowWindowAsync(selectedNode->WindowHandle, SW_MINIMIZE);
-                    }
-                }
-                break;
-            case ID_WINDOW_MAXIMIZE:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        ShowWindowAsync(selectedNode->WindowHandle, SW_MAXIMIZE);
-                    }
-                }
-                break;
-            case ID_WINDOW_CLOSE:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        //WepWindowEndTask(selectedNode->WindowHandle, TRUE);
-                        PostMessage(selectedNode->WindowHandle, WM_CLOSE, 0, 0);
-
-                        WepRefreshWindows(context);
-                        PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
-                        TreeNew_NodesStructured(context->TreeNewHandle);
-                    }
-                }
-                break;
-            case ID_WINDOW_DESTROY:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        WepDestroyRemoteWindow(
-                            hwndDlg,
-                            selectedNode->WindowHandle,
-                            selectedNode->ClientId.UniqueProcess
-                            );
-
-                        WepRefreshWindows(context);
-                        PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
-                        TreeNew_NodesStructured(context->TreeNewHandle);
-                    }
-                }
-                break;
-            case ID_WINDOW_VISIBLE:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        if (IsWindowVisible(selectedNode->WindowHandle))
-                        {
-                            selectedNode->WindowVisible = FALSE;
-                            ShowWindowAsync(selectedNode->WindowHandle, SW_HIDE);
-                        }
-                        else
-                        {
-                            selectedNode->WindowVisible = TRUE;
-                            ShowWindowAsync(selectedNode->WindowHandle, SW_SHOW);
-                        }
-
-                        PhInvalidateTreeNewNode(&selectedNode->Node, TN_CACHE_COLOR);
-                        TreeNew_InvalidateNode(context->TreeNewHandle, &selectedNode->Node);
-                    }
-                }
-                break;
-            case ID_WINDOW_ENABLED:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        EnableWindow(selectedNode->WindowHandle, !IsWindowEnabled(selectedNode->WindowHandle));
-                    }
-                }
-                break;
-            case ID_WINDOW_ALWAYSONTOP:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        LOGICAL topMost;
-
-                        topMost = GetWindowLong(selectedNode->WindowHandle, GWL_EXSTYLE) & WS_EX_TOPMOST;
-                        SetWindowPos(selectedNode->WindowHandle, topMost ? HWND_NOTOPMOST : HWND_TOPMOST,
-                            0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-                    }
-                }
-                break;
-            case ID_OPACITY_10:
-            case ID_OPACITY_20:
-            case ID_OPACITY_30:
-            case ID_OPACITY_40:
-            case ID_OPACITY_50:
-            case ID_OPACITY_60:
-            case ID_OPACITY_70:
-            case ID_OPACITY_80:
-            case ID_OPACITY_90:
-            case ID_OPACITY_OPAQUE:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        ULONG opacity;
-
-                        opacity = ((ULONG)LOWORD(wParam) - ID_OPACITY_10) + 1;
-
-                        if (opacity == 10)
-                        {
-                            // Remove the WS_EX_LAYERED bit since it is not needed.
-                            PhSetWindowExStyle(selectedNode->WindowHandle, WS_EX_LAYERED, 0);
-                            RedrawWindow(selectedNode->WindowHandle, NULL, NULL, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
-                        }
-                        else
-                        {
-                            // Add the WS_EX_LAYERED bit so opacity will work.
-                            PhSetWindowExStyle(selectedNode->WindowHandle, WS_EX_LAYERED, WS_EX_LAYERED);
-                            SetLayeredWindowAttributes(selectedNode->WindowHandle, 0, (BYTE)(255 * opacity / 10), LWA_ALPHA);
-                        }
-                    }
-                }
-                break;
-            case ID_WINDOW_HIGHLIGHT:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        if (context->HighlightingWindow)
-                        {
-                            if (context->HighlightingWindowCount & 1)
-                                WeInvertWindowBorder(context->HighlightingWindow);
-                        }
-
-                        context->HighlightingWindow = selectedNode->WindowHandle;
-                        context->HighlightingWindowCount = 10;
-                        PhSetTimer(hwndDlg, PH_WINDOW_TIMER_DEFAULT, 100, NULL);
-                    }
-                }
-                break;
-            case ID_WINDOW_GOTOTHREAD:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-                    PPH_PROCESS_ITEM processItem;
-                    PPH_PROCESS_PROPCONTEXT propContext;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        if (processItem = PhReferenceProcessItem(selectedNode->ClientId.UniqueProcess))
-                        {
-                            if (propContext = PhCreateProcessPropContext(NULL, processItem))
-                            {
-                                PhSetSelectThreadIdProcessPropContext(propContext, selectedNode->ClientId.UniqueThread);
-                                PhShowProcessProperties(propContext);
-                                PhDereferenceObject(propContext);
-                            }
-
-                            PhDereferenceObject(processItem);
-                        }
-                        else
-                        {
-                            PhShowError2(hwndDlg, L"The window does not exist.", L"%s", L"");
-                        }
-                    }
-                }
-                break;
-            case ID_WINDOW_GOTOPROCESS:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-                    PPH_PROCESS_ITEM processItem;
-                    PPH_PROCESS_NODE processNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        if (processItem = PhReferenceProcessItem(selectedNode->ClientId.UniqueProcess))
-                        {
-                            if (processNode = PhFindProcessNode(processItem->ProcessId))
-                            {
-                                SystemInformer_SelectTabPage(0);
-                                PhSelectAndEnsureVisibleProcessNode(processNode);
-                            }
-
-                            PhDereferenceObject(processItem);
-                        }
-                        else
-                        {
-                            PhShowError2(hwndDlg, L"The window does not exist.", L"%s", L"");
-                        }
-                    }
-                }
-                break;
-            case ID_WINDOW_INSPECT:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        if (
-                            !PhIsNullOrEmptyString(selectedNode->FileNameWin32) &&
-                            PhDoesFileExistWin32(PhGetString(selectedNode->FileNameWin32))
-                            )
-                        {
-                            PhShellExecuteUserString(
-                                hwndDlg,
-                                SETTING_PROGRAM_INSPECT_EXECUTABLES,
-                                PhGetString(selectedNode->FileNameWin32),
-                                FALSE,
-                                L"Make sure the PE Viewer executable file is present."
-                                );
-                        }
-                    }
-                }
-                break;
-            case ID_WINDOW_OPENFILELOCATION:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        if (
-                            !PhIsNullOrEmptyString(selectedNode->FileNameWin32) &&
-                            PhDoesFileExistWin32(PhGetString(selectedNode->FileNameWin32))
-                            )
-                        {
-                            PhShellExecuteUserString(
-                                hwndDlg,
-                                SETTING_FILE_BROWSE_EXECUTABLE,
-                                PhGetString(selectedNode->FileNameWin32),
-                                FALSE,
-                                L"Make sure the Explorer executable file is present."
-                                );
-                        }
-                    }
-                }
-                break;
-            case ID_WINDOW_PROPERTIES:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        if (!WeShowWindowProperties(hwndDlg, selectedNode->WindowHandle, !!selectedNode->WindowMessageOnly, &selectedNode->ClientId))
-                        {
-                            PhShowError2(hwndDlg, L"The window does not exist.", L"%s", L"");
-                        }
-                    }
-                }
-                break;
-            case ID_WINDOW_COPY:
-                {
-                    PPH_STRING text;
-
-                    text = PhGetTreeNewText(context->TreeNewHandle, 0);
-                    PhSetClipboardString(hwndDlg, &text->sr);
-                    PhDereferenceObject(text);
-                }
-                break;
-            case ID_WINDOW_SETDPI:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        PPH_STRING selectedChoice = NULL;
-
-                        while (PhaChoiceDialog(
-                            hwndDlg,
-                            L"Enter new Window DPI:",
-                            L"Enter new Window DPI:",
-                            NULL,
-                            0,
-                            NULL,
-                            PH_CHOICE_DIALOG_USER_CHOICE,
-                            &selectedChoice,
-                            NULL,
-                            NULL
-                            ))
-                        {
-                            LONG64 value;
-
-                            if (selectedChoice->Length == 0)
-                                continue;
-
-                            if (PhStringToInteger64(&selectedChoice->sr, 0, &value))
-                            {
-                                WepSetWindowToDpiForTesting(selectedNode->WindowHandle, (LONG)value);
-                                break;
-                            }
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        break;
-    case WM_KEYDOWN:
-        {
-            if (LOWORD(wParam) == 'K')
-            {
-                if (GetKeyState(VK_CONTROL) < 0)
-                {
-                    SetFocus(context->SearchBoxHandle);
-                    return TRUE;
-                }
-            }
-        }
-        break;
-    case WM_TIMER:
-        {
-            switch (wParam)
-            {
-            case PH_WINDOW_TIMER_DEFAULT:
-                {
-                    WeInvertWindowBorder(context->HighlightingWindow);
-
-                    if (--context->HighlightingWindowCount == 0)
-                        PhKillTimer(hwndDlg, PH_WINDOW_TIMER_DEFAULT);
-                }
-                break;
-            }
-        }
-        break;
-    case WM_SIZE:
-        {
-            PhLayoutManagerLayout(&context->LayoutManager);
-        }
-        break;
-    //case WM_PARENTNOTIFY:
-    //    {
-    //        PhSetWindowExStyle(context->FindWindowButtonHandle, WS_EX_NOPARENTNOTIFY, 0);
-    //
-    //        if (LOWORD(wParam) == WM_LBUTTONDOWN)
-    //        {
-    //            POINT point;
-    //
-    //            point.x = GET_X_LPARAM(lParam);
-    //            point.y = GET_Y_LPARAM(lParam);
-    //
-    //            if (ChildWindowFromPoint(hwndDlg, point) == context->FindWindowButtonHandle)
-    //            {
-    //                PostMessage(hwndDlg, WE_WM_FINDWINDOW, 0, 0);
-    //            }
-    //        }
-    //    }
-    //    break;
-    case WE_WM_FINDWINDOW:
-        {
-            // Direct all mouse events to this window.
-            SetCapture(hwndDlg);
-
-            // Set the cursor.
-            PhSetCursor(PhLoadCursor(NULL, IDC_CROSS));
-
-            // Send the window to the bottom.
-            SetWindowPos(hwndDlg, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-
-            context->TargetingWindow = TRUE;
-            context->TargetingCurrentWindow = NULL;
-            context->TargetingCurrentWindowDraw = FALSE;
-            context->TargetingCompleted = FALSE;
-
-            SendMessage(hwndDlg, WM_MOUSEMOVE, 0, 0);
-        }
-        break;
-    case WM_MOUSEMOVE:
-        {
-            if (context->TargetingWindow)
-            {
-                POINT cursorPos;
-                HWND windowOverMouse;
-                ULONG processId;
-                ULONG threadId;
-
-                GetCursorPos(&cursorPos);
-                windowOverMouse = WindowFromPoint(cursorPos);
-
-                if (context->TargetingCurrentWindow != windowOverMouse)
-                {
-                    if (context->TargetingCurrentWindow && context->TargetingCurrentWindowDraw)
-                    {
-                        // Invert the old border (to remove it).
-                        DrawWindowBorderForTargeting(context->TargetingCurrentWindow);
-                    }
-
-                    if (windowOverMouse)
-                    {
-                        threadId = GetWindowThreadProcessId(windowOverMouse, &processId);
-
-                        // Draw a rectangle over the current window (but not if it's one of our own).
-                        if (UlongToHandle(processId) != NtCurrentProcessId())
-                        {
-                            DrawWindowBorderForTargeting(windowOverMouse);
-                            context->TargetingCurrentWindowDraw = TRUE;
-                        }
-                        else
-                        {
-                            context->TargetingCurrentWindowDraw = FALSE;
-                        }
-                    }
-
-                    context->TargetingCurrentWindow = windowOverMouse;
-                }
-            }
-        }
-        break;
-    case WM_LBUTTONUP:
-        {
-            if (context->TargetingWindow)
-            {
-                ULONG processId;
-                ULONG threadId;
-
-                context->TargetingCompleted = TRUE;
-
-                // Reset the original cursor.
-                PhSetCursor(PhLoadCursor(NULL, IDC_ARROW));
-
-                // Bring the window back to the top, and preserve the Always on Top setting.
-                SetWindowPos(hwndDlg, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-
-                context->TargetingWindow = FALSE;
-                ReleaseCapture();
-
-                if (context->TargetingCurrentWindow)
-                {
-                    if (context->TargetingCurrentWindowDraw)
-                    {
-                        // Remove the border on the window we found.
-                        DrawWindowBorderForTargeting(context->TargetingCurrentWindow);
-                    }
-
-                    //if (ResolveGhostWindows)
-                    {
-                        HWND hungWindow = PhHungWindowFromGhostWindow(context->TargetingCurrentWindow);
-
-                        if (hungWindow)
-                            context->TargetingCurrentWindow = hungWindow;
-                    }
-
-                    threadId = GetWindowThreadProcessId(context->TargetingCurrentWindow, &processId);
-
-                    if (threadId && processId && UlongToHandle(processId) != NtCurrentProcessId())
-                    {
-                        PWE_WINDOW_NODE windowNode;
-
-                        if (windowNode = WeFindWindowNode(&context->TreeContext, context->TargetingCurrentWindow))
-                        {
-                            WeSelectAndEnsureVisibleWindowNodes(&context->TreeContext, &windowNode, 1);
-
-                            SetFocus(context->TreeNewHandle); // HACK (dmex)
-                        }
-                        else
-                        {
-                            WeDeselectAllWindowNodes(&context->TreeContext);
-                        }
-                    }
-                }
-            }
-        }
-        break;
-    case WM_CAPTURECHANGED:
-        {
-            if (!context->TargetingCompleted)
-            {
-                // The user cancelled the targeting, probably by pressing the Esc key.
-
-                // Remove the border on the currently selected window.
-                if (context->TargetingCurrentWindow)
-                {
-                    if (context->TargetingCurrentWindowDraw)
-                    {
-                        // Remove the border on the window we found.
-                        DrawWindowBorderForTargeting(context->TargetingCurrentWindow);
-                    }
-                }
-
-                SetWindowPos(hwndDlg, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-
-                context->TargetingCompleted = TRUE;
-            }
-        }
-        break;
-    case WM_CTLCOLORBTN:
-        return HANDLE_WM_CTLCOLORBTN(hwndDlg, wParam, lParam, PhWindowThemeControlColor);
-    case WM_CTLCOLORDLG:
-        return HANDLE_WM_CTLCOLORDLG(hwndDlg, wParam, lParam, PhWindowThemeControlColor);
-    case WM_CTLCOLORSTATIC:
-        return HANDLE_WM_CTLCOLORSTATIC(hwndDlg, wParam, lParam, PhWindowThemeControlColor);
-    }
-
-    return FALSE;
-}
-
-_Function_class_(PH_SEARCHCONTROL_CALLBACK)
-VOID NTAPI WepWindowsPageSearchControlCallback(
-    _In_ ULONG_PTR MatchHandle,
-    _In_opt_ PVOID Context
-    )
-{
-    PWINDOWS_CONTEXT context = Context;
-
-    assert(context);
-
-    context->TreeContext.SearchMatchHandle = MatchHandle;
-
-    if (!context->TreeContext.SearchMatchHandle)
-        WeExpandAllWindowNodes(&context->TreeContext, TRUE);
-
-    PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
-
-    TreeNew_NodesStructured(context->TreeNewHandle);
-}
-
-INT_PTR CALLBACK WepWindowsPageProc(
-    _In_ HWND hwndDlg,
-    _In_ UINT uMsg,
-    _In_ WPARAM wParam,
-    _In_ LPARAM lParam
-    )
-{
-    PWINDOWS_CONTEXT context;
-    PPH_PROCESS_PROPPAGECONTEXT propPageContext;
-    PPH_PROCESS_ITEM processItem;
-
-    if (PhPropPageDlgProcHeader(hwndDlg, uMsg, lParam, NULL, &propPageContext, &processItem))
-    {
-        context = propPageContext->Context;
-    }
-    else
-    {
-        return FALSE;
-    }
-
-    switch (uMsg)
-    {
-    case WM_INITDIALOG:
-        {
-            context->TreeNewHandle = GetDlgItem(hwndDlg, IDC_LIST);
-            context->SearchBoxHandle = GetDlgItem(hwndDlg, IDC_SEARCHEDIT);
-            context->FindWindowButtonHandle = GetDlgItem(hwndDlg, IDC_FINDWINDOW);
-
-            PhCreateSearchControl(
-                hwndDlg,
-                context->SearchBoxHandle,
-                L"Search Windows (Ctrl+K)",
-                WepWindowsPageSearchControlCallback,
-                context
-                );
-
-            WeInitializeWindowTree(hwndDlg, context->TreeNewHandle, &context->TreeContext);
-            TreeNew_SetEmptyText(context->TreeNewHandle, &WepEmptyWindowsText, 0);
-            WeInitializeWindowTreeImageList(&context->TreeContext, &context->Selector);
-
-            PhInitializeLayoutManager(&context->LayoutManager, hwndDlg);
-            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(hwndDlg, IDC_SEARCHEDIT), NULL, PH_ANCHOR_TOP | PH_ANCHOR_RIGHT);
-            PhAddLayoutItem(&context->LayoutManager, GetDlgItem(hwndDlg, IDC_LIST), NULL, PH_ANCHOR_ALL);
-
-            // Subclass the button.
-            context->FindWindowButtonWindowProc = PhGetWindowProcedure(context->FindWindowButtonHandle);
-            PhSetWindowContext(context->FindWindowButtonHandle, PH_WINDOW_CONTEXT_DEFAULT, context->FindWindowButtonWindowProc);
-            PhSetWindowProcedure(context->FindWindowButtonHandle, WepFindWindowButtonSubclassProc);
-
-            WepRefreshWindows(context);
-
-            PhInitializeWindowTheme(hwndDlg, !!PhGetIntegerSetting(SETTING_ENABLE_THEME_SUPPORT));
-        }
-        break;
-    case WM_DESTROY:
-        {
-            PhDeleteLayoutManager(&context->LayoutManager);
-
-            WeDeleteWindowTree(&context->TreeContext);
-            WepDeleteWindowSelector(&context->Selector);
-            PhFree(context);
-        }
-        break;
-    case WM_SHOWWINDOW:
-        {
-            if (PhBeginPropPageLayout(hwndDlg, propPageContext))
-                PhEndPropPageLayout(hwndDlg, propPageContext);
-        }
-        break;
-    case WM_COMMAND:
-        {
-            switch (GET_WM_COMMAND_ID(wParam, lParam))
-            {
-            case IDC_REFRESH:
-                {
-                    WepRefreshWindows(context);
-
-                    PhApplyTreeNewFilters(&context->TreeContext.FilterSupport);
-
-                    TreeNew_NodesStructured(context->TreeNewHandle);
-                }
-                break;
-            case ID_SHOWCONTEXTMENU:
-                {
-                    PPH_TREENEW_CONTEXT_MENU contextMenuEvent = (PPH_TREENEW_CONTEXT_MENU)lParam;
-                    PWE_WINDOW_NODE *windows;
-                    ULONG numberOfWindows;
-                    PPH_EMENU menu;
-                    PPH_EMENU selectedItem;
-
-                    if (!WeGetSelectedWindowNodes(&context->TreeContext, &windows, &numberOfWindows))
-                        break;
-
-                    if (numberOfWindows != 0)
-                    {
-                        menu = PhCreateEMenu();
-                        WepCreateWindowMenu(menu);
-                        PhInsertCopyCellEMenuItem(menu, ID_WINDOW_COPY, context->TreeNewHandle, contextMenuEvent->Column);
-                        PhSetFlagsEMenuItem(menu, ID_WINDOW_PROPERTIES, PH_EMENU_DEFAULT, PH_EMENU_DEFAULT);
-
-                        if (numberOfWindows == 1)
-                        {
-                            WINDOWPLACEMENT placement = { sizeof(placement) };
-                            BYTE alpha;
-                            ULONG flags;
-                            ULONG i;
-                            ULONG id;
-
-                            // State
-
-                            GetWindowPlacement(windows[0]->WindowHandle, &placement);
-
-                            if (placement.showCmd == SW_MINIMIZE)
-                                PhSetFlagsEMenuItem(menu, ID_WINDOW_MINIMIZE, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
-                            else if (placement.showCmd == SW_MAXIMIZE)
-                                PhSetFlagsEMenuItem(menu, ID_WINDOW_MAXIMIZE, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
-                            else if (placement.showCmd == SW_NORMAL)
-                                PhSetFlagsEMenuItem(menu, ID_WINDOW_RESTORE, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
-
-                            // Visible
-
-                            PhSetFlagsEMenuItem(menu, ID_WINDOW_VISIBLE, PH_EMENU_CHECKED,
-                                (GetWindowLong(windows[0]->WindowHandle, GWL_STYLE) & WS_VISIBLE) ? PH_EMENU_CHECKED : 0);
-
-                            // Enabled
-
-                            PhSetFlagsEMenuItem(menu, ID_WINDOW_ENABLED, PH_EMENU_CHECKED,
-                                !(GetWindowLong(windows[0]->WindowHandle, GWL_STYLE) & WS_DISABLED) ? PH_EMENU_CHECKED : 0);
-
-                            // Always on Top
-
-                            PhSetFlagsEMenuItem(menu, ID_WINDOW_ALWAYSONTOP, PH_EMENU_CHECKED,
-                                (GetWindowLong(windows[0]->WindowHandle, GWL_EXSTYLE) & WS_EX_TOPMOST) ? PH_EMENU_CHECKED : 0);
-
-                            // Opacity
-
-                            if (GetLayeredWindowAttributes(windows[0]->WindowHandle, NULL, &alpha, &flags))
-                            {
-                                if (!(flags & LWA_ALPHA))
-                                    alpha = 255;
-                            }
-                            else
-                            {
-                                alpha = 255;
-                            }
-
-                            if (alpha == 255)
-                            {
-                                id = ID_OPACITY_OPAQUE;
-                            }
-                            else
-                            {
-                                id = 0;
-
-                                // Due to integer division, we cannot use simple arithmetic to calculate which menu item to check.
-                                for (i = 0; i < 10; i++)
-                                {
-                                    if (alpha == (BYTE)(255 * (i + 1) / 10))
-                                    {
-                                        id = ID_OPACITY_10 + i;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if (id != 0)
-                            {
-                                PhSetFlagsEMenuItem(menu, id, PH_EMENU_CHECKED | PH_EMENU_RADIOCHECK,
-                                    PH_EMENU_CHECKED | PH_EMENU_RADIOCHECK);
-                            }
-                        }
-                        else
-                        {
-                            PhSetFlagsAllEMenuItems(menu, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
-                            PhSetFlagsEMenuItem(menu, ID_WINDOW_COPY, PH_EMENU_DISABLED, 0);
-                        }
-
-                        selectedItem = PhShowEMenu(
-                            menu,
-                            hwndDlg,
-                            PH_EMENU_SHOW_SEND_COMMAND | PH_EMENU_SHOW_LEFTRIGHT,
-                            PH_ALIGN_LEFT | PH_ALIGN_TOP,
-                            contextMenuEvent->Location.x,
-                            contextMenuEvent->Location.y
-                            );
-
-                        if (selectedItem && selectedItem->Id != ULONG_MAX)
-                        {
-                            BOOLEAN handled = FALSE;
-
-                            handled = PhHandleCopyCellEMenuItem(selectedItem);
-                        }
-
-                        PhDestroyEMenu(menu);
-                    }
-                }
-                break;
-            case ID_WINDOW_BRINGTOFRONT:
-                {
-                    PWE_WINDOW_NODE selectedNode;
-
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        WINDOWPLACEMENT placement = { sizeof(placement) };
 
                         GetWindowPlacement(selectedNode->WindowHandle, &placement);
 
@@ -1832,7 +2630,7 @@ INT_PTR CALLBACK WepWindowsPageProc(
 
                     if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
                     {
-                        //WepWindowEndTask(selectedNode->WindowHandle, TRUE);
+                        //WeWindowEndTask(selectedNode->WindowHandle, TRUE);
                         PostMessage(selectedNode->WindowHandle, WM_CLOSE, 0, 0);
                     }
                 }
@@ -1843,33 +2641,13 @@ INT_PTR CALLBACK WepWindowsPageProc(
 
                     if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
                     {
-                        WepDestroyRemoteWindow(
-                            hwndDlg,
+                        NTSTATUS status = WeDestroyRemoteWindow(
                             selectedNode->WindowHandle,
-                            selectedNode->ClientId.UniqueProcess
+                            selectedNode->WindowItem->ClientId.UniqueProcess
                             );
-                    }
-                }
-                break;
-            case ID_WINDOW_VISIBLE:
-                {
-                    PWE_WINDOW_NODE selectedNode;
 
-                    if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
-                    {
-                        if (IsWindowVisible(selectedNode->WindowHandle))
-                        {
-                            selectedNode->WindowVisible = FALSE;
-                            ShowWindowAsync(selectedNode->WindowHandle, SW_HIDE);
-                        }
-                        else
-                        {
-                            selectedNode->WindowVisible = TRUE;
-                            ShowWindowAsync(selectedNode->WindowHandle, SW_SHOW);
-                        }
-
-                        PhInvalidateTreeNewNode(&selectedNode->Node, TN_CACHE_COLOR);
-                        TreeNew_InvalidateNode(context->TreeNewHandle, &selectedNode->Node);
+                        if (!NT_SUCCESS(status))
+                            PhShowStatus(WindowHandle, L"Unable to destroy the window.", status, 0);
                     }
                 }
                 break;
@@ -1891,7 +2669,7 @@ INT_PTR CALLBACK WepWindowsPageProc(
                     {
                         LOGICAL topMost;
 
-                        topMost = GetWindowLong(selectedNode->WindowHandle, GWL_EXSTYLE) & WS_EX_TOPMOST;
+                        topMost = PhGetWindowStyleEx(selectedNode->WindowHandle) & WS_EX_TOPMOST;
                         SetWindowPos(selectedNode->WindowHandle, topMost ? HWND_NOTOPMOST : HWND_TOPMOST,
                             0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
                     }
@@ -1937,15 +2715,16 @@ INT_PTR CALLBACK WepWindowsPageProc(
 
                     if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
                     {
-                        if (context->HighlightingWindow)
-                        {
-                            if (context->HighlightingWindowCount & 1)
-                                WeInvertWindowBorder(context->HighlightingWindow);
-                        }
+                        WeStartWindowHighlight(
+                            &context->HighlightingOverlayWindow,
+                            &context->HighlightingWindow,
+                            &context->HighlightingWindowCount,
+                            &context->HighlightingOverlay,
+                            selectedNode->WindowHandle
+                            );
 
-                        context->HighlightingWindow = selectedNode->WindowHandle;
-                        context->HighlightingWindowCount = 10;
-                        PhSetTimer(hwndDlg, PH_WINDOW_TIMER_DEFAULT, 100, NULL);
+                        if (context->HighlightingWindowCount != 0)
+                            PhSetTimer(WindowHandle, PH_WINDOW_TIMER_DEFAULT, 100, NULL);
                     }
                 }
                 break;
@@ -1957,11 +2736,11 @@ INT_PTR CALLBACK WepWindowsPageProc(
 
                     if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
                     {
-                        if (selectedProcessItem = PhReferenceProcessItem(selectedNode->ClientId.UniqueProcess))
+                        if (selectedProcessItem = PhReferenceProcessItem(selectedNode->WindowItem->ClientId.UniqueProcess))
                         {
                             if (propContext = PhCreateProcessPropContext(NULL, selectedProcessItem))
                             {
-                                PhSetSelectThreadIdProcessPropContext(propContext, selectedNode->ClientId.UniqueThread);
+                                PhSetSelectThreadIdProcessPropContext(propContext, selectedNode->WindowItem->ClientId.UniqueThread);
                                 PhShowProcessProperties(propContext);
                                 PhDereferenceObject(propContext);
                             }
@@ -1970,7 +2749,7 @@ INT_PTR CALLBACK WepWindowsPageProc(
                         }
                         else
                         {
-                            PhShowError2(hwndDlg, L"The window does not exist.", L"%s", L"");
+                            PhShowError2(WindowHandle, L"The window does not exist.", L"%s", L"");
                         }
                     }
                 }
@@ -1987,7 +2766,7 @@ INT_PTR CALLBACK WepWindowsPageProc(
                             )
                         {
                             PhShellExecuteUserString(
-                                hwndDlg,
+                                WindowHandle,
                                 SETTING_PROGRAM_INSPECT_EXECUTABLES,
                                 PhGetString(selectedNode->FileNameWin32),
                                 FALSE,
@@ -2009,7 +2788,7 @@ INT_PTR CALLBACK WepWindowsPageProc(
                             )
                         {
                             PhShellExecuteUserString(
-                                hwndDlg,
+                                WindowHandle,
                                 SETTING_FILE_BROWSE_EXECUTABLE,
                                 PhGetString(selectedNode->FileNameWin32),
                                 FALSE,
@@ -2025,9 +2804,9 @@ INT_PTR CALLBACK WepWindowsPageProc(
 
                     if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
                     {
-                        if (!WeShowWindowProperties(hwndDlg, selectedNode->WindowHandle, !!selectedNode->WindowMessageOnly, &selectedNode->ClientId))
+                        if (!WeShowWindowProperties(WindowHandle, selectedNode->WindowHandle))
                         {
-                            PhShowError2(hwndDlg, L"The window does not exist.", L"%s", L"");
+                            PhShowError2(WindowHandle, L"The window does not exist.", L"%s", L"");
                         }
                     }
                 }
@@ -2037,7 +2816,7 @@ INT_PTR CALLBACK WepWindowsPageProc(
                     PPH_STRING text;
 
                     text = PhGetTreeNewText(context->TreeNewHandle, 0);
-                    PhSetClipboardString(hwndDlg, &text->sr);
+                    PhSetClipboardString(WindowHandle, &text->sr);
                     PhDereferenceObject(text);
                 }
                 break;
@@ -2047,32 +2826,23 @@ INT_PTR CALLBACK WepWindowsPageProc(
 
                     if (selectedNode = WeGetSelectedWindowNode(&context->TreeContext))
                     {
-                        PPH_STRING selectedChoice = NULL;
+                        WeShowWindowDpiDialog(WindowHandle, selectedNode->WindowHandle);
+                    }
+                }
+                break;
+            case IDC_PAUSERESUME:
+                {
+                    context->ProviderPaused = !context->ProviderPaused;
 
-                        while (PhaChoiceDialog(
-                            hwndDlg,
-                            L"Enter new Window DPI:",
-                            L"Enter new Window DPI:",
-                            NULL,
-                            0,
-                            NULL,
-                            PH_CHOICE_DIALOG_USER_CHOICE,
-                            &selectedChoice,
-                            NULL,
-                            NULL
-                            ))
-                        {
-                            LONG64 value;
+                    PhSetEnabledProvider(&context->ProviderRegistration, !context->ProviderPaused);
 
-                            if (selectedChoice->Length == 0)
-                                continue;
-
-                            if (PhStringToInteger64(&selectedChoice->sr, 0, &value))
-                            {
-                                WepSetWindowToDpiForTesting(selectedNode->WindowHandle, (LONG)value);
-                                break;
-                            }
-                        }
+                    if (context->ProviderPaused)
+                    {
+                        PhSetWindowText(context->PauseResumeButtonHandle, L"Resume");
+                    }
+                    else
+                    {
+                        PhSetWindowText(context->PauseResumeButtonHandle, L"Pause");
                     }
                 }
                 break;
@@ -2085,10 +2855,50 @@ INT_PTR CALLBACK WepWindowsPageProc(
             {
             case PH_WINDOW_TIMER_DEFAULT:
                 {
-                    WeInvertWindowBorder(context->HighlightingWindow);
+                    if (context->HighlightingWindowCount > 0)
+                    {
+                        if (
+                            !WeUpdateWindowHighlight(
+                                &context->HighlightingOverlayWindow,
+                                &context->HighlightingWindow,
+                                &context->HighlightingWindowCount,
+                                &context->HighlightingOverlay
+                                ) &&
+                            !context->TreeContext.EnableStateHighlighting
+                            )
+                        {
+                            PhKillTimer(WindowHandle, PH_WINDOW_TIMER_DEFAULT);
+                        }
+                    }
 
-                    if (--context->HighlightingWindowCount == 0)
-                        PhKillTimer(hwndDlg, PH_WINDOW_TIMER_DEFAULT);
+                    //if (context->TreeContext.EnableStateHighlighting)
+                    //{
+                    //    PH_TICK_SH_STATE_TN(
+                    //        WE_WINDOW_NODE,
+                    //        ShState,
+                    //        context->TreeContext.NodeStateList,
+                    //        WepRemoveWindowNode,
+                    //        context->HighlightingDuration,
+                    //        context->TreeNewHandle,
+                    //        TRUE,
+                    //        NULL,
+                    //        &context->TreeContext
+                    //        );
+                    //}
+
+                    //if (context->TreeContext.NodeRestructure)
+                    //{
+                    //    TreeNew_NodesStructured(context->TreeNewHandle);
+                    //    context->TreeContext.NodeRestructure = FALSE;
+                    //}
+
+                    //if (context->HighlightingWindowCount > 0)
+                    //{
+                    //    WeInvertWindowBorder(context->HighlightingWindow);
+
+                    //    if (--context->HighlightingWindowCount == 0 && !context->TreeContext.EnableStateHighlighting)
+                    //        PhKillTimer(WindowHandle, PH_WINDOW_TIMER_DEFAULT);
+                    //}
                 }
                 break;
             }
@@ -2104,7 +2914,7 @@ INT_PTR CALLBACK WepWindowsPageProc(
             switch (header->code)
             {
             case PSN_QUERYINITIALFOCUS:
-                SetWindowLongPtr(hwndDlg, DWLP_MSGRESULT, (LPARAM)context->TreeNewHandle);
+                SetWindowLongPtr(WindowHandle, DWLP_MSGRESULT, (LPARAM)context->TreeNewHandle);
                 return TRUE;
             }
         }
@@ -2113,7 +2923,7 @@ INT_PTR CALLBACK WepWindowsPageProc(
         {
             if (LOWORD(wParam) == 'K')
             {
-                if (GetKeyState(VK_CONTROL) < 0)
+                if (PhGetKeyState(VK_CONTROL))
                 {
                     SetFocus(context->SearchBoxHandle);
                     return TRUE;
@@ -2123,21 +2933,7 @@ INT_PTR CALLBACK WepWindowsPageProc(
         break;
     case WE_WM_FINDWINDOW:
         {
-            // Direct all mouse events to this window.
-            SetCapture(hwndDlg);
-
-            // Set the cursor.
-            PhSetCursor(PhLoadCursor(NULL, IDC_CROSS));
-
-            // Send the window to the bottom.
-            SetWindowPos(GetParent(hwndDlg), HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-
-            context->TargetingWindow = TRUE;
-            context->TargetingCurrentWindow = NULL;
-            context->TargetingCurrentWindowDraw = FALSE;
-            context->TargetingCompleted = FALSE;
-
-            SendMessage(hwndDlg, WM_MOUSEMOVE, 0, 0);
+            WeSnapshotModeStart(WindowHandle, context);
         }
         break;
     case WM_MOUSEMOVE:
@@ -2146,10 +2942,11 @@ INT_PTR CALLBACK WepWindowsPageProc(
             {
                 POINT cursorPos;
                 HWND windowOverMouse;
-                ULONG processId;
-                ULONG threadId;
+                CLIENT_ID clientId;
 
-                GetCursorPos(&cursorPos);
+                if (!PhGetMessagePos(&cursorPos))
+                    break;
+
                 windowOverMouse = WindowFromPoint(cursorPos);
 
                 if (context->TargetingCurrentWindow != windowOverMouse)
@@ -2157,23 +2954,28 @@ INT_PTR CALLBACK WepWindowsPageProc(
                     if (context->TargetingCurrentWindow && context->TargetingCurrentWindowDraw)
                     {
                         // Invert the old border (to remove it).
-                        DrawWindowBorderForTargeting(context->TargetingCurrentWindow);
+                        WeDrawWindowBorderForTargeting(context->TargetingCurrentWindow);
                     }
 
-                    if (windowOverMouse)
+                    if (windowOverMouse && IsWindow(windowOverMouse))
                     {
-                        threadId = GetWindowThreadProcessId(windowOverMouse, &processId);
-
                         // Draw a rectangle over the current window (but not if it's one of our own).
-                        if (UlongToHandle(processId) != NtCurrentProcessId())
+                        if (
+                            NT_SUCCESS(PhGetWindowClientId(windowOverMouse, &clientId)) &&
+                            clientId.UniqueProcess != NtCurrentProcessId()
+                            )
                         {
-                            DrawWindowBorderForTargeting(windowOverMouse);
+                            WeDrawWindowBorderForTargeting(windowOverMouse);
                             context->TargetingCurrentWindowDraw = TRUE;
                         }
                         else
                         {
                             context->TargetingCurrentWindowDraw = FALSE;
                         }
+                    }
+                    else
+                    {
+                        context->TargetingCurrentWindowDraw = FALSE;
                     }
 
                     context->TargetingCurrentWindow = windowOverMouse;
@@ -2185,8 +2987,7 @@ INT_PTR CALLBACK WepWindowsPageProc(
         {
             if (context->TargetingWindow)
             {
-                ULONG processId;
-                ULONG threadId;
+                CLIENT_ID clientId;
 
                 context->TargetingCompleted = TRUE;
 
@@ -2194,17 +2995,18 @@ INT_PTR CALLBACK WepWindowsPageProc(
                 PhSetCursor(PhLoadCursor(NULL, IDC_ARROW));
 
                 // Bring the window back to the top, and preserve the Always on Top setting.
-                SetWindowPos(GetParent(hwndDlg), HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                SetWindowPos(GetParent(WindowHandle), HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
 
                 context->TargetingWindow = FALSE;
                 ReleaseCapture();
 
-                if (context->TargetingCurrentWindow)
+                if (context->TargetingCurrentWindow && IsWindow(context->TargetingCurrentWindow))
                 {
                     if (context->TargetingCurrentWindowDraw)
                     {
                         // Remove the border on the window we found.
-                        DrawWindowBorderForTargeting(context->TargetingCurrentWindow);
+                        WeDrawWindowBorderForTargeting(context->TargetingCurrentWindow);
+                        context->TargetingCurrentWindowDraw = FALSE;
                     }
 
                     //if (ResolveGhostWindows)
@@ -2215,9 +3017,10 @@ INT_PTR CALLBACK WepWindowsPageProc(
                             context->TargetingCurrentWindow = hungWindow;
                     }
 
-                    threadId = GetWindowThreadProcessId(context->TargetingCurrentWindow, &processId);
-
-                    if (threadId && processId && UlongToHandle(processId) != NtCurrentProcessId())
+                    if (
+                        NT_SUCCESS(PhGetWindowClientId(context->TargetingCurrentWindow, &clientId)) &&
+                        clientId.UniqueProcess != NtCurrentProcessId()
+                        )
                     {
                         PWE_WINDOW_NODE windowNode;
 
@@ -2238,26 +3041,37 @@ INT_PTR CALLBACK WepWindowsPageProc(
         break;
     case WM_CAPTURECHANGED:
         {
-            if (!context->TargetingCompleted)
+            if (context->TargetingWindow && !context->TargetingCompleted)
             {
                 // The user cancelled the targeting, probably by pressing the Esc key.
 
-                // Remove the border on the currently selected window.
-                if (context->TargetingCurrentWindow)
+                if (context->TargetingCurrentWindowDraw)
                 {
-                    if (context->TargetingCurrentWindowDraw)
+                    // Remove the border on the currently selected window.
+                    if (context->TargetingCurrentWindow && IsWindow(context->TargetingCurrentWindow))
                     {
-                        // Remove the border on the window we found.
-                        DrawWindowBorderForTargeting(context->TargetingCurrentWindow);
+                        WeDrawWindowBorderForTargeting(context->TargetingCurrentWindow);
                     }
+
+                    context->TargetingCurrentWindowDraw = FALSE;
                 }
 
-                SetWindowPos(GetParent(hwndDlg), HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                // Reset cursor
+                PhSetCursor(PhLoadCursor(NULL, IDC_ARROW));
 
+                SetWindowPos(GetParent(WindowHandle), HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+
+                context->TargetingWindow = FALSE;
                 context->TargetingCompleted = TRUE;
             }
         }
         break;
+    case WM_CTLCOLORBTN:
+        return HANDLE_WM_CTLCOLORBTN(WindowHandle, wParam, lParam, PhWindowThemeControlColor);
+    case WM_CTLCOLORDLG:
+        return HANDLE_WM_CTLCOLORDLG(WindowHandle, wParam, lParam, PhWindowThemeControlColor);
+    case WM_CTLCOLORSTATIC:
+        return HANDLE_WM_CTLCOLORSTATIC(WindowHandle, wParam, lParam, PhWindowThemeControlColor);
     }
 
     return FALSE;

@@ -321,9 +321,6 @@
 #define GUID_DISPLAY_DEVICE_ARRIVAL                        0x1CA05180L, 0xA699, 0x450A, 0x9A, 0x0C, 0xDE, 0x4F, 0xBE, 0x3D, 0xDD, 0x89
 #define GUID_COMPUTE_DEVICE_ARRIVAL                        0x1024e4c9L, 0x47c9, 0x48d3, 0xb4, 0xa8, 0xf9, 0xdf, 0x78, 0x52, 0x3b, 0x53
 
-DEFINE_DEVPROPKEY(DEVPKEY_Gpu_Luid, 0x60b193cb, 0x5276, 0x4d0f, 0x96, 0xfc, 0xf1, 0x73, 0xab, 0xad, 0x3e, 0xc6, 2); // DEVPROP_TYPE_UINT64
-DEFINE_DEVPROPKEY(DEVPKEY_Gpu_PhysicalAdapterIndex, 0x60b193cb, 0x5276, 0x4d0f, 0x96, 0xfc, 0xf1, 0x73, 0xab, 0xad, 0x3e, 0xc6, 3); // DEVPROP_TYPE_UINT32
-
 #include <SetupAPI.h>
 #include <cfgmgr32.h>
 
@@ -346,11 +343,6 @@ static HCMNOTIFICATION PhpDeviceInterfaceNotification = NULL;
 static PH_CALLBACK_REGISTRATION ServiceProviderUpdatedRegistration;
 static SLIST_HEADER PhDeviceNotifyListHead;
 static PH_FREE_LIST PhDeviceNotifyFreeList;
-
-#if !defined(NTDDI_WIN10_NI) || (NTDDI_VERSION < NTDDI_WIN10_NI)
-// Note: This propkey is required for building with 22H1 and older Windows SDK (dmex)
-DEFINE_DEVPROPKEY(DEVPKEY_Device_FirmwareVendor, 0x540b947e, 0x8b40, 0x45bc, 0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2, 26);   // DEVPROP_TYPE_STRING
-#endif
 
 #define DEVPROP_FILL_FLAG_CLASS  0x00000001
 
@@ -1132,6 +1124,29 @@ BOOLEAN PhpGetClassPropertyTimeStamp(
     return FALSE;
 }
 
+VOID PhpTrimDevicePropertyStringRef(
+    _Inout_ PPH_STRINGREF StringRef
+    )
+{
+    static const PH_STRINGREF trimSet = PH_STRINGREF_INIT(L" \t\r\n");
+    PhTrimStringRef(StringRef, &trimSet, 0);
+}
+
+PPH_STRING PhpTrimDevicePropertyString(
+    _In_ PPH_STRING* String
+    )
+{
+    PH_STRINGREF trimmed;
+
+    trimmed = (*String)->sr;
+    PhpTrimDevicePropertyStringRef(&trimmed);
+
+    if (trimmed.Length != (*String)->Length)
+        PhMoveReference(String, PhCreateString2(&trimmed));
+
+    return *String;
+}
+
 BOOLEAN PhpGetDevicePropertyString(
     _In_ HDEVINFO DeviceInfoSet,
     _In_ PSP_DEVINFO_DATA DeviceInfoData,
@@ -1158,7 +1173,7 @@ BOOLEAN PhpGetDevicePropertyString(
         );
     if (result ||
         (requiredLength == 0) ||
-        (GetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
+        (PhGetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
         ((devicePropertyType != DEVPROP_TYPE_STRING) &&
          (devicePropertyType != DEVPROP_TYPE_SECURITY_DESCRIPTOR_STRING)))
     {
@@ -1184,7 +1199,7 @@ BOOLEAN PhpGetDevicePropertyString(
         0
         ))
     {
-        *String = string;
+        *String = PhpTrimDevicePropertyString(&string);
         return TRUE;
     }
 
@@ -1218,7 +1233,7 @@ BOOLEAN PhpGetDeviceInterfacePropertyString(
         );
     if (result ||
         (requiredLength == 0) ||
-        (GetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
+        (PhGetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
         ((devicePropertyType != DEVPROP_TYPE_STRING) &&
          (devicePropertyType != DEVPROP_TYPE_SECURITY_DESCRIPTOR_STRING)))
     {
@@ -1244,7 +1259,7 @@ BOOLEAN PhpGetDeviceInterfacePropertyString(
         0
         ))
     {
-        *String = string;
+        *String = PhpTrimDevicePropertyString(&string);
         return TRUE;
     }
 
@@ -1277,7 +1292,7 @@ BOOLEAN PhpGetClassPropertyString(
         );
     if (result ||
         (requiredLength == 0) ||
-        (GetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
+        (PhGetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
         ((devicePropertyType != DEVPROP_TYPE_STRING) &&
          (devicePropertyType != DEVPROP_TYPE_SECURITY_DESCRIPTOR_STRING)))
     {
@@ -1302,7 +1317,7 @@ BOOLEAN PhpGetClassPropertyString(
         Flags
         ))
     {
-        *String = string;
+        *String = PhpTrimDevicePropertyString(&string);
         return TRUE;
     }
 
@@ -1337,7 +1352,7 @@ BOOLEAN PhpGetDevicePropertyStringList(
         );
     if (result ||
         (requiredLength == 0) ||
-        (GetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
+        (PhGetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
         (devicePropertyType != DEVPROP_TYPE_STRING_LIST))
     {
         goto Exit;
@@ -1373,6 +1388,7 @@ BOOLEAN PhpGetDevicePropertyStringList(
             break;
         }
 
+        PhpTrimDevicePropertyStringRef(&string);
         PhAddItemList(stringList, PhCreateString2(&string));
 
         item = PTR_ADD_OFFSET(item, string.Length + sizeof(UNICODE_NULL));
@@ -1415,7 +1431,7 @@ BOOLEAN PhpGetDeviceInterfacePropertyStringList(
         );
     if (result ||
         (requiredLength == 0) ||
-        (GetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
+        (PhGetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
         (devicePropertyType != DEVPROP_TYPE_STRING_LIST))
     {
         goto Exit;
@@ -1451,6 +1467,7 @@ BOOLEAN PhpGetDeviceInterfacePropertyStringList(
             break;
         }
 
+        PhpTrimDevicePropertyStringRef(&string);
         PhAddItemList(stringList, PhCreateString2(&string));
 
         item = PTR_ADD_OFFSET(item, string.Length + sizeof(UNICODE_NULL));
@@ -1492,7 +1509,7 @@ BOOLEAN PhpGetClassPropertyStringList(
         );
     if (result ||
         (requiredLength == 0) ||
-        (GetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
+        (PhGetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
         (devicePropertyType != DEVPROP_TYPE_STRING_LIST))
     {
         goto Exit;
@@ -1527,6 +1544,7 @@ BOOLEAN PhpGetClassPropertyStringList(
             break;
         }
 
+        PhpTrimDevicePropertyStringRef(&string);
         PhAddItemList(stringList, PhCreateString2(&string));
 
         item = PTR_ADD_OFFSET(item, string.Length + sizeof(UNICODE_NULL));
@@ -1570,7 +1588,7 @@ BOOLEAN PhpGetDevicePropertyBinary(
         );
     if (result ||
         (requiredLength == 0) ||
-        (GetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
+        (PhGetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
         ((devicePropertyType != DEVPROP_TYPE_BINARY) &&
          (devicePropertyType != DEVPROP_TYPE_SECURITY_DESCRIPTOR)))
     {
@@ -1634,7 +1652,7 @@ BOOLEAN PhpGetDeviceInterfacePropertyBinary(
         );
     if (result ||
         (requiredLength == 0) ||
-        (GetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
+        (PhGetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
         ((devicePropertyType != DEVPROP_TYPE_BINARY) &&
          (devicePropertyType != DEVPROP_TYPE_SECURITY_DESCRIPTOR)))
     {
@@ -1697,7 +1715,7 @@ BOOLEAN PhpGetClassPropertyBinary(
         );
     if (result ||
         (requiredLength == 0) ||
-        (GetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
+        (PhGetLastError() != ERROR_INSUFFICIENT_BUFFER) ||
         ((devicePropertyType != DEVPROP_TYPE_BINARY) &&
          (devicePropertyType != DEVPROP_TYPE_SECURITY_DESCRIPTOR)))
     {
@@ -4476,7 +4494,8 @@ PPH_DEVICE_ITEM NTAPI PhpAddDeviceInterfaceItem(
     item->InstanceId = PhGetDeviceProperty(item, PhDevicePropertyInstanceId)->AsString;
     if (item->InstanceId)
         PhReferenceObject(item->InstanceId);
-    item->ParentInstanceId = PhReferenceObject(DeviceItem->InstanceId);
+    if (DeviceItem->InstanceId)
+        item->ParentInstanceId = PhReferenceObject(DeviceItem->InstanceId);
     item->DeviceInterface = TRUE;
 
     // link the interface as a "child" of the device

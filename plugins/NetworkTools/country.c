@@ -28,6 +28,7 @@ typedef struct _GEODB_IPADDR_CACHE_ENTRY
     PH_IP_ADDRESS RemoteAddress;
     PPH_STRING CountryName;
     ULONG CountryCode;
+    LONG CountryIconIndex;
 } GEODB_IPADDR_CACHE_ENTRY, *PGEODB_IPADDR_CACHE_ENTRY;
 
 typedef struct _GEODB_GEONAME_CACHE_TABLE
@@ -174,24 +175,52 @@ CONST GEODB_GEONAME_CACHE_TABLE GeoCountryResourceTable[] =
 
 GEODB_IMAGE_CACHE_TABLE GeoCountryImageTable[RTL_NUMBER_OF(GeoCountryResourceTable)];
 
-BOOLEAN NetToolsInitializeCountryImageList(
+_Success_(return)
+BOOLEAN NetToolsLookupCountryResource(
+    _In_ ULONG GeoNameID,
+    _Out_ LONG *ResourceID
+    )
+{
+    for (ULONG i = 0; i < RTL_NUMBER_OF(GeoCountryResourceTable); i++)
+    {
+        if (GeoCountryResourceTable[i].GeoNameID == GeoNameID)
+        {
+            *ResourceID = GeoCountryResourceTable[i].ResourceID;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+HIMAGELIST NetToolsGetCountryImageList(
     _In_ HWND WindowHandle
     )
 {
-    LONG windowDpi;
+    if (GeoImageList)
+        return GeoImageList;
 
+    if (!WindowHandle)
+        return NULL;
+
+    NetToolsInitializeCountryImageList(WindowHandle, PhGetWindowDpi(WindowHandle));
+
+    return GeoImageList;
+}
+
+BOOLEAN NetToolsInitializeCountryImageList(
+    _In_ HWND WindowHandle,
+    _In_ LONG WindowDpi
+    )
+{
     if (!WindowHandle)
         return FALSE;
 
-    windowDpi = PhGetWindowDpi(WindowHandle);
-    GeoCountryImageSize.cx = PhScaleToDisplay(16, windowDpi);
-    GeoCountryImageSize.cy = PhScaleToDisplay(11, windowDpi);
-
     if (GeoImageList)
-    {
-        PhImageListDestroy(GeoImageList);
-        GeoImageList = NULL;
-    }
+        return TRUE;
+
+    GeoCountryImageSize.cx = PhScaleToDisplay(16, WindowDpi);
+    GeoCountryImageSize.cy = PhScaleToDisplay(11, WindowDpi);
 
     GeoImageList = PhImageListCreate(
         GeoCountryImageSize.cx,
@@ -201,7 +230,7 @@ BOOLEAN NetToolsInitializeCountryImageList(
         1
         );
 
-    return TRUE;
+    return GeoImageList != NULL;
 }
 
 BOOLEAN NetToolsGeoLiteInitialized(
@@ -229,7 +258,7 @@ BOOLEAN NetToolsGeoLiteInitialized(
             if (MMDB_open(&dbpath->sr, MMDB_MODE_MMAP, &GeoDbInstance) == MMDB_SUCCESS)
             {
                 LARGE_INTEGER systemTime;
-                ULONG secondsSince1970;
+                ULONG secondsSince1970 = 0;
 
                 // Query the current time
                 PhQuerySystemTime(&systemTime);
@@ -237,14 +266,19 @@ BOOLEAN NetToolsGeoLiteInitialized(
                 PhTimeToSecondsSince1970(&systemTime, &secondsSince1970);
 
                 // Check if the Geoip database is older than 6 months (182 days = approx. 6 months).
-                if ((secondsSince1970 - GeoDbInstance.metadata.build_epoch) > (182 * 24 * 60 * 60))
+                // Guard against unsigned underflow when build_epoch is in the future (clock skew). (audit)
+                if (secondsSince1970 > GeoDbInstance.metadata.build_epoch &&
+                    (secondsSince1970 - GeoDbInstance.metadata.build_epoch) > (182 * 24 * 60 * 60))
                 {
                     GeoDbExpired = TRUE;
                 }
 
                 memset(GeoCountryImageTable, INT_ERROR, sizeof(GeoCountryImageTable));
 
-                NetToolsInitializeCountryImageList(NetworkTreeNewHandle);
+                if (NetworkTreeNewHandle)
+                {
+                    NetToolsInitializeCountryImageList(NetworkTreeNewHandle, PhGetWindowDpi(NetworkTreeNewHandle));
+                }
 
                 GeoDbInitialized = TRUE;
             }
@@ -286,6 +320,8 @@ BOOLEAN GeoDbGetCityData(
     MMDB_entry_data_s mmdb_entry;
     DOUBLE cityLatitude = 0.0;
     DOUBLE cityLongitude = 0.0;
+    BOOLEAN hasLatitude = FALSE;
+    BOOLEAN hasLongitude = FALSE;
     PPH_STRING cityName = NULL;
 
     if (MMDB_get_value(GeoDbEntry, &mmdb_entry, "location", "latitude", NULL) == MMDB_SUCCESS)
@@ -293,6 +329,7 @@ BOOLEAN GeoDbGetCityData(
         if (mmdb_entry.has_data && mmdb_entry.type == MMDB_DATA_TYPE_DOUBLE)
         {
             cityLatitude = mmdb_entry.double_value;
+            hasLatitude = TRUE;
         }
     }
 
@@ -301,6 +338,7 @@ BOOLEAN GeoDbGetCityData(
         if (mmdb_entry.has_data && mmdb_entry.type == MMDB_DATA_TYPE_DOUBLE)
         {
             cityLongitude = mmdb_entry.double_value;
+            hasLongitude = TRUE;
         }
     }
 
@@ -312,7 +350,7 @@ BOOLEAN GeoDbGetCityData(
         }
     }
 
-    if (cityLatitude && cityLongitude && cityName)
+    if (hasLatitude && hasLongitude && cityName)
     {
         *CityLatitude = cityLatitude;
         *CityLongitude = cityLongitude;
@@ -320,6 +358,7 @@ BOOLEAN GeoDbGetCityData(
         return TRUE;
     }
 
+    PhClearReference(&cityName);
     return FALSE;
 }
 
@@ -418,7 +457,7 @@ BOOLEAN GeoDbGetContinentData(
 
 _Success_(return)
 BOOLEAN LookupCountryCodeFromMmdb(
-    _In_ PH_IP_ADDRESS RemoteAddress,
+    _In_ PPH_IP_ADDRESS RemoteAddress,
     _Out_ ULONG *CountryCode,
     _Out_ PPH_STRING *CountryName
     )
@@ -432,18 +471,18 @@ BOOLEAN LookupCountryCodeFromMmdb(
             return FALSE;
     }
 
-    if (RemoteAddress.Type == PH_NETWORK_TYPE_IPV4)
+    if (RemoteAddress->Type == PH_NETWORK_TYPE_IPV4)
     {
         SOCKADDR_IN ipv4SockAddr;
 
         if (
-            IN4_IS_ADDR_UNSPECIFIED(&RemoteAddress.InAddr) ||
-            IN4_IS_ADDR_LOOPBACK(&RemoteAddress.InAddr) ||
-            IN4_IS_ADDR_BROADCAST(&RemoteAddress.InAddr) ||
-            IN4_IS_ADDR_MULTICAST(&RemoteAddress.InAddr) ||
-            IN4_IS_ADDR_LINKLOCAL(&RemoteAddress.InAddr) ||
-            IN4_IS_ADDR_MC_LINKLOCAL(&RemoteAddress.InAddr) ||
-            IN4_IS_ADDR_RFC1918(&RemoteAddress.InAddr)
+            IN4_IS_ADDR_UNSPECIFIED(&RemoteAddress->InAddr) ||
+            IN4_IS_ADDR_LOOPBACK(&RemoteAddress->InAddr) ||
+            IN4_IS_ADDR_BROADCAST(&RemoteAddress->InAddr) ||
+            IN4_IS_ADDR_MULTICAST(&RemoteAddress->InAddr) ||
+            IN4_IS_ADDR_LINKLOCAL(&RemoteAddress->InAddr) ||
+            IN4_IS_ADDR_MC_LINKLOCAL(&RemoteAddress->InAddr) ||
+            IN4_IS_ADDR_RFC1918(&RemoteAddress->InAddr)
             )
         {
             return FALSE;
@@ -451,7 +490,7 @@ BOOLEAN LookupCountryCodeFromMmdb(
 
         memset(&ipv4SockAddr, 0, sizeof(SOCKADDR_IN));
         ipv4SockAddr.sin_family = AF_INET;
-        ipv4SockAddr.sin_addr = RemoteAddress.InAddr;
+        ipv4SockAddr.sin_addr = RemoteAddress->InAddr;
 
         memset(&mmdb_result, 0, sizeof(MMDB_lookup_result_s));
         mmdb_result = MMDB_lookup_sockaddr(
@@ -465,11 +504,11 @@ BOOLEAN LookupCountryCodeFromMmdb(
         SOCKADDR_IN6 ipv6SockAddr;
 
         if (
-            IN6_IS_ADDR_UNSPECIFIED(&RemoteAddress.In6Addr) ||
-            IN6_IS_ADDR_LOOPBACK(&RemoteAddress.In6Addr) ||
-            IN6_IS_ADDR_MULTICAST(&RemoteAddress.In6Addr) ||
-            IN6_IS_ADDR_LINKLOCAL(&RemoteAddress.In6Addr) ||
-            IN6_IS_ADDR_MC_LINKLOCAL(&RemoteAddress.In6Addr)
+            IN6_IS_ADDR_UNSPECIFIED(&RemoteAddress->In6Addr) ||
+            IN6_IS_ADDR_LOOPBACK(&RemoteAddress->In6Addr) ||
+            IN6_IS_ADDR_MULTICAST(&RemoteAddress->In6Addr) ||
+            IN6_IS_ADDR_LINKLOCAL(&RemoteAddress->In6Addr) ||
+            IN6_IS_ADDR_MC_LINKLOCAL(&RemoteAddress->In6Addr)
             )
         {
             return FALSE;
@@ -477,7 +516,7 @@ BOOLEAN LookupCountryCodeFromMmdb(
 
         memset(&ipv6SockAddr, 0, sizeof(SOCKADDR_IN6));
         ipv6SockAddr.sin6_family = AF_INET6;
-        ipv6SockAddr.sin6_addr = RemoteAddress.In6Addr;
+        ipv6SockAddr.sin6_addr = RemoteAddress->In6Addr;
 
         memset(&mmdb_result, 0, sizeof(MMDB_lookup_result_s));
         mmdb_result = MMDB_lookup_sockaddr(
@@ -511,12 +550,12 @@ BOOLEAN LookupSockInAddr4CountryCode(
     remoteAddress.Type = PH_NETWORK_TYPE_IPV4;
     remoteAddress.InAddr = RemoteAddress;
 
-    return LookupCountryCodeFromMmdb(remoteAddress, CountryCode, CountryName);
+    return LookupCountryCodeFromMmdb(&remoteAddress, CountryCode, CountryName);
 }
 
 _Success_(return)
 BOOLEAN LookupSockInAddr6CountryCode(
-    _In_ IN6_ADDR RemoteAddress,
+    _In_ PIN6_ADDR RemoteAddress,
     _Out_ ULONG *CountryCode,
     _Out_ PPH_STRING *CountryName
     )
@@ -525,9 +564,9 @@ BOOLEAN LookupSockInAddr6CountryCode(
 
     memset(&remoteAddress, 0, sizeof(PH_IP_ADDRESS));
     remoteAddress.Type = PH_NETWORK_TYPE_IPV6;
-    remoteAddress.In6Addr = RemoteAddress;
+    remoteAddress.In6Addr = *RemoteAddress;
 
-    return LookupCountryCodeFromMmdb(remoteAddress, CountryCode, CountryName);
+    return LookupCountryCodeFromMmdb(&remoteAddress, CountryCode, CountryName);
 }
 
 LONG LookupCountryIcon(
@@ -572,8 +611,8 @@ LONG LookupCountryIcon(
 
 VOID DrawCountryIcon(
     _In_ HDC hdc,
-    _In_ RECT rect,
-    _In_ INT Index
+    _In_ PRECT rect,
+    _In_ LONG Index
     )
 {
     if (!GeoImageList)
@@ -583,8 +622,8 @@ VOID DrawCountryIcon(
         GeoImageList,
         Index,
         hdc,
-        rect.left,
-        rect.top + ((rect.bottom - rect.top) - 11) / 2,
+        rect->left,
+        rect->top + ((rect->bottom - rect->top) - 11) / 2,
         ILD_NORMAL,
         FALSE
         );
@@ -613,14 +652,16 @@ ULONG NetworkToolsGeoDbCacheHashtableHashFunction(
 }
 
 _Success_(return)
-BOOLEAN LookupCountryCode(
-    _In_ PH_IP_ADDRESS RemoteAddress,
-    _Out_ ULONG* CountryCode,
-    _Out_ PPH_STRING* CountryName
+BOOLEAN LookupCountryCodeEx(
+    _In_ PPH_IP_ADDRESS RemoteAddress,
+    _Out_opt_ PULONG CountryCode,
+    _Out_opt_ PPH_STRING* CountryName,
+    _Out_opt_ PLONG CountryIconIndex
     )
 {
     ULONG countryCode = 0;
     PPH_STRING countryName = NULL;
+    LONG countryIconIndex = INT_ERROR;
     GEODB_IPADDR_CACHE_ENTRY newEntry;
 
     PhAcquireQueuedLockShared(&NetworkToolsGeoDbCacheHashtableLock);
@@ -630,17 +671,30 @@ BOOLEAN LookupCountryCode(
         PGEODB_IPADDR_CACHE_ENTRY entry;
         GEODB_IPADDR_CACHE_ENTRY lookupEntry;
 
-        lookupEntry.RemoteAddress = RemoteAddress;
+        lookupEntry.RemoteAddress = *RemoteAddress;
         entry = PhFindEntryHashtable(NetworkToolsGeoDbCacheHashtable, &lookupEntry);
 
         if (entry)
         {
-            if (CountryCode)
-                *CountryCode = entry->CountryCode;
+            countryCode = entry->CountryCode;
+            countryIconIndex = entry->CountryIconIndex;
+
             if (CountryName)
                 PhSetReference(CountryName, entry->CountryName);
 
             PhReleaseQueuedLockShared(&NetworkToolsGeoDbCacheHashtableLock);
+
+            if (CountryCode)
+                *CountryCode = countryCode;
+
+            if (CountryIconIndex)
+            {
+                // The image list didn't exist when the entry was cached. (dmex)
+                if (countryIconIndex == INT_ERROR && countryCode)
+                    countryIconIndex = LookupCountryIcon(countryCode);
+
+                *CountryIconIndex = countryIconIndex;
+            }
 
             return TRUE;
         }
@@ -655,6 +709,10 @@ BOOLEAN LookupCountryCode(
         // We flush every few hours so the cache doesn't waste memory or become state. (dmex)
     }
 
+    // Resolve the icon index once and cache it so lookups don't rescan the resource table. (dmex)
+    if (CountryIconIndex && countryCode)
+        countryIconIndex = LookupCountryIcon(countryCode);
+
     PhAcquireQueuedLockExclusive(&NetworkToolsGeoDbCacheHashtableLock);
 
     if (!NetworkToolsGeoDbCacheHashtable)
@@ -668,18 +726,34 @@ BOOLEAN LookupCountryCode(
     }
 
     newEntry.CountryCode = countryCode;
+    newEntry.CountryIconIndex = countryIconIndex;
     PhSetReference(&newEntry.CountryName, countryName);
-    memcpy_s(&newEntry.RemoteAddress, sizeof(newEntry.RemoteAddress), &RemoteAddress, sizeof(PH_IP_ADDRESS));
-    PhAddEntryHashtable(NetworkToolsGeoDbCacheHashtable, &newEntry);
+    RtlCopyMemory_s(&newEntry.RemoteAddress, sizeof(newEntry.RemoteAddress), RemoteAddress, sizeof(PH_IP_ADDRESS));
+    if (!PhAddEntryHashtable(NetworkToolsGeoDbCacheHashtable, &newEntry))
+        PhClearReference(&newEntry.CountryName);
 
     if (CountryCode)
         *CountryCode = countryCode;
     if (CountryName)
         *CountryName = countryName;
+    else
+        PhClearReference(&countryName);
+    if (CountryIconIndex)
+        *CountryIconIndex = countryIconIndex;
 
     PhReleaseQueuedLockExclusive(&NetworkToolsGeoDbCacheHashtableLock);
 
     return TRUE;
+}
+
+_Success_(return)
+BOOLEAN LookupCountryCode(
+    _In_ PPH_IP_ADDRESS RemoteAddress,
+    _Out_ ULONG* CountryCode,
+    _Out_ PPH_STRING* CountryName
+    )
+{
+    return LookupCountryCodeEx(RemoteAddress, CountryCode, CountryName, NULL);
 }
 
 VOID NetworkToolsGeoDbFlushCache(

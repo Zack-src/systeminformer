@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -92,6 +92,8 @@ typedef enum _PH_THREAD_TOKEN_STATE
     PH_THREAD_TOKEN_STATE_ANONYMOUS,
     PH_THREAD_TOKEN_STATE_PRESENT
 } PH_THREAD_TOKEN_STATE;
+
+#define PHTHN_NAME 0x1
 
 // begin_phapppub
 typedef struct _PH_THREAD_NODE

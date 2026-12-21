@@ -6,12 +6,13 @@
  * Authors:
  *
  *     wj32    2010
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *     jxy-s   2023
  *
  */
 
 #include <ph.h>
+#include <phintrin.h>
 #include <mapimg.h>
 
 /**
@@ -35,6 +36,7 @@ NTSTATUS PhInitializeMappedImage(
     PIMAGE_NT_HEADERS ntHeaders;
     ULONG_PTR dosHeaderOffset;
     ULONG_PTR ntHeadersOffset;
+    ULONG directoryOffset;
 
     memset(MappedImage, 0, sizeof(PH_MAPPED_IMAGE));
     MappedImage->ViewBase = ViewBase;
@@ -83,10 +85,12 @@ NTSTATUS PhInitializeMappedImage(
 
     __try
     {
+        // Through Magic, not up to it: the checks below read Magic before SizeOfOptionalHeader has
+        // said whether an optional header is there at all.
         PhMappedImageProbe(
             MappedImage,
             ntHeaders,
-            UFIELD_OFFSET(IMAGE_NT_HEADERS, OptionalHeader)
+            RTL_SIZEOF_THROUGH_FIELD(IMAGE_NT_HEADERS, OptionalHeader.Magic)
             );
         PhMappedImageProbe(
             MappedImage,
@@ -110,6 +114,21 @@ NTSTATUS PhInitializeMappedImage(
         ntHeaders->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
         ntHeaders->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC
         )
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    // The magic says which optional header this is, but only SizeOfOptionalHeader says how much of
+    // one the file actually carries, and everything below reads the fields the magic implies.
+
+    if (ntHeaders->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+        directoryOffset = UFIELD_OFFSET(IMAGE_OPTIONAL_HEADER32, DataDirectory);
+    else
+        directoryOffset = UFIELD_OFFSET(IMAGE_OPTIONAL_HEADER64, DataDirectory);
+
+    // The header has to reach NumberOfRvaAndSizes. What that count claims is not judged here:
+    // Windows runs an image claiming more directories than the header carries, so the count is
+    // held to the header where a directory is read rather than refusing the image outright.
+
+    if (ntHeaders->FileHeader.SizeOfOptionalHeader < directoryOffset)
         return STATUS_INVALID_IMAGE_FORMAT;
 
     // Get a pointer to the first section.
@@ -582,6 +601,7 @@ NTSTATUS PhMapViewOfEntireFile(
         return STATUS_INVALID_PARAMETER_MIX;
 
     // Open the file if we weren't supplied a file handle.
+
     if (!FileHandle)
     {
         status = PhCreateFileWin32(
@@ -678,6 +698,7 @@ NTSTATUS PhMapViewOfEntireFileEx(
         return STATUS_INVALID_PARAMETER_MIX;
 
     // Open the file if we weren't supplied a file handle.
+
     if (!FileHandle)
     {
         status = PhCreateFile(
@@ -748,11 +769,15 @@ CleanupExit:
 }
 
 /**
- * Maps PE image prefetch.
- *
+ * The PhMappedImagePrefetch function allows efficient use of disk hardware by issuing large,
+ * concurrent I/Os where possible when the application provides a list of process address ranges
+ * that are going to be accessed. Even for a single address range (e.g. a file mapping),
+ * the PhMappedImagePrefetch function can provide performance improvements by issuing
+ * single large I/O rather than the many smaller I/Os that would be issued via page faulting.
  * \param MappedImage The MappedImage parameter.
+ * \return NTSTATUS Successful or errant status.
  */
-VOID PhMappedImagePrefetch(
+NTSTATUS PhMappedImagePrefetch(
     _In_ PPH_MAPPED_IMAGE MappedImage
     )
 {
@@ -762,7 +787,34 @@ VOID PhMappedImagePrefetch(
     prefetchMemoryRange[0].NumberOfBytes = MappedImage->ViewSize;
     prefetchMemoryRange[0].VirtualAddress = MappedImage->ViewBase;
 
-    PhPrefetchVirtualMemory(NtCurrentProcess(), RTL_NUMBER_OF(prefetchMemoryRange), prefetchMemoryRange);
+    return PhPrefetchVirtualMemory(NtCurrentProcess(), RTL_NUMBER_OF(prefetchMemoryRange), prefetchMemoryRange);
+}
+
+/**
+ * Retrieves the section alignment of a mapped PE image.
+ *
+ * \param MappedImage A pointer to the mapped image.
+ * \return The section alignment of the mapped image, or PAGE_SIZE if the alignment is invalid.
+ */
+ULONG_PTR PhMappedImageGetSectionAlignment(
+    _In_ PPH_MAPPED_IMAGE MappedImage
+    )
+{
+    ULONG_PTR alignment = 0;
+
+    if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+    {
+        alignment = MappedImage->NtHeaders32->OptionalHeader.SectionAlignment;
+    }
+    else if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    {
+        alignment = MappedImage->NtHeaders->OptionalHeader.SectionAlignment;
+    }
+
+    if (alignment == 0 || alignment > (ULONG_PTR_C(16) * ULONG_PTR_C(1024) * ULONG_PTR_C(1024)))
+        alignment = PAGE_SIZE;
+
+    return alignment;
 }
 
 /**
@@ -801,33 +853,61 @@ PIMAGE_SECTION_HEADER PhMappedImageSectionByName(
  * Locates the section that contains a given relative virtual address (RVA).
  *
  * \param MappedImage A pointer to the mapped image.
- * \param Rva The relative virtual address to locate.
+ * \param Rva The 64-bit relative virtual address to locate.
  * \return A pointer to the section header containing the RVA, otherwise NULL.
+ * \remarks This is a 64-bit variant that handles extended RVA values. Note that standard
+ * PE section headers use 32-bit fields, so this is primarily for compatibility with
+ * extended formats or calculations that produce 64-bit intermediates.
  */
-PIMAGE_SECTION_HEADER PhMappedImageRvaToSection(
+NTSTATUS PhMappedImageRvaToSection(
     _In_ PPH_MAPPED_IMAGE MappedImage,
-    _In_ ULONG Rva
+    _In_ ULONG_PTR Rva,
+    _Out_ PIMAGE_SECTION_HEADER *Section
     )
 {
+    ULONG_PTR alignment = PhMappedImageGetSectionAlignment(MappedImage);
+
+    if (!Section)
+        return STATUS_INVALID_PARAMETER;
+
     for (USHORT i = 0; i < MappedImage->NumberOfSections; i++)
     {
-        ULONG sectionSize;
+        PIMAGE_SECTION_HEADER section = &MappedImage->Sections[i];
+        ULONG_PTR minAddress = (ULONG_PTR)section->VirtualAddress;
+        ULONG_PTR sizeOfRawData = (ULONG_PTR)section->SizeOfRawData;
+        ULONG_PTR virtualSize = (ULONG_PTR)section->Misc.VirtualSize;
+        ULONG_PTR maxAddress, size;
 
-        if (FlagOn(MappedImage->Flags, PH_MAPPED_IMAGE_FLAG_SEC_IMAGE))
-            sectionSize = MappedImage->Sections[i].Misc.VirtualSize;
-        else
-            sectionSize = MappedImage->Sections[i].SizeOfRawData;
+        //
+        // Calculate offset within the section
+        //
 
-        if (
-            (Rva >= MappedImage->Sections[i].VirtualAddress) &&
-            (Rva < MappedImage->Sections[i].VirtualAddress + sectionSize)
-            )
+        if (FlagOn(MappedImage->Flags, PH_MAPPED_IMAGE_FLAG_SEC_IMAGE) && section->Misc.VirtualSize)
         {
-            return &MappedImage->Sections[i];
+            size = ALIGN_UP_BY(__max(virtualSize, sizeOfRawData), alignment);
+        }
+        else
+        {
+            size = ALIGN_UP_BY(sizeOfRawData, alignment);
+        }
+
+        if (!NT_SUCCESS(RtlULongPtrAdd(minAddress, size, &maxAddress)))
+        {
+            continue;
+        }
+
+        //
+        // Check if RVA falls within this section
+        //
+
+        if (Rva >= minAddress && Rva < maxAddress)
+        {
+            *Section = section;
+            return STATUS_SUCCESS;
         }
     }
 
-    return NULL;
+    return STATUS_NOT_FOUND;
 }
 
 /**
@@ -835,38 +915,88 @@ PIMAGE_SECTION_HEADER PhMappedImageRvaToSection(
  *
  * \param MappedImage A pointer to the mapped image.
  * \param Rva The relative virtual address to convert.
- * \param Section An optional pointer that receives the section header containing the RVA.
  * \return A pointer to the virtual address in the mapped view, otherwise NULL.
  * \remarks This function handles both memory-mapped images (SEC_IMAGE) and file-mapped images (SEC_COMMIT),
  * adjusting for section alignment differences.
  */
-_Success_(return != NULL)
-PVOID PhMappedImageRvaToVa(
+NTSTATUS PhMappedImageRvaToVa(
     _In_ PPH_MAPPED_IMAGE MappedImage,
-    _In_ ULONG Rva,
-    _Out_opt_ PIMAGE_SECTION_HEADER *Section
+    _In_ ULONG_PTR Rva,
+    _Out_ PVOID *Va
     )
 {
-    PIMAGE_SECTION_HEADER section;
+    ULONG_PTR imageAddress = (ULONG_PTR)MappedImage->ViewBase;
+    NTSTATUS status;
 
-    if (Rva == 0)
-        return NULL;
+    // Null RVA is invalid
 
-    section = PhMappedImageRvaToSection(MappedImage, Rva);
+    if (!Va || Rva == 0)
+        return STATUS_INVALID_PARAMETER;
 
-    if (!section)
-        return NULL;
-
-    if (Section)
-        *Section = section;
+    // Find the section containing the RVA
 
     if (FlagOn(MappedImage->Flags, PH_MAPPED_IMAGE_FLAG_SEC_IMAGE))
-        return PTR_ADD_OFFSET(MappedImage->ViewBase, Rva);
+    {
+        ULONG_PTR mappedAddress;
 
-    return PTR_ADD_OFFSET(MappedImage->ViewBase, UInt32Add32To64(
-        UInt32Sub32To64(Rva, section->VirtualAddress),
-        section->PointerToRawData
-        ));
+        // Ensure RVA is within the mapped view.
+
+        if (Rva >= MappedImage->ViewSize)
+            return STATUS_FAIL_CHECK;
+
+        // Compute mapped address: ViewBase + RVA (overflow-checked).
+
+        status = RtlULongPtrAdd(imageAddress, Rva, &mappedAddress);
+
+        if (!NT_SUCCESS(status))
+            return status;
+
+        *Va = (PVOID)mappedAddress;
+    }
+    else
+    {
+        PIMAGE_SECTION_HEADER section;
+        ULONG_PTR fileAddress;
+        ULONG_PTR sectionAddress;
+        ULONG_PTR mappedAddress;
+
+        // Find the section containing the RVA
+
+        status = PhMappedImageRvaToSection(MappedImage, Rva, &section);
+
+        if (!NT_SUCCESS(status))
+            return status;
+
+        // Calculate offset within the section: RVA - Section->VirtualAddress.
+
+        status = RtlULongPtrSub(Rva, section->VirtualAddress, &sectionAddress);
+
+        if (!NT_SUCCESS(status))
+            return status;
+
+        // Add section's file offset: SectionOffset + section->PointerToRawData.
+
+        status = RtlULongPtrAdd(sectionAddress, section->PointerToRawData, &fileAddress);
+
+        if (!NT_SUCCESS(status))
+            return status;
+
+        // Ensure file offset is within the mapped view.
+
+        if (fileAddress >= MappedImage->ViewSize)
+            return STATUS_FAIL_CHECK;
+
+        // Compute mapped address: ViewBase + fileOffset (overflow-checked).
+
+        status = RtlULongPtrAdd(imageAddress, fileAddress, &mappedAddress);
+
+        if (!NT_SUCCESS(status))
+            return status;
+
+        *Va = (PVOID)mappedAddress;
+    }
+
+    return STATUS_SUCCESS;
 }
 
 /**
@@ -877,44 +1007,94 @@ PVOID PhMappedImageRvaToVa(
  * \param Section An optional pointer that receives the section header containing the address.
  * \return A pointer to the address in the mapped view, otherwise NULL.
  */
-_Success_(return != NULL)
-PVOID PhMappedImageVaToVa(
+NTSTATUS PhMappedImageVaToVa(
     _In_ PPH_MAPPED_IMAGE MappedImage,
-    _In_ ULONGLONG Va,
+    _In_ ULONG_PTR Va,
+    _Out_ PVOID *MappedVa,
     _Out_opt_ PIMAGE_SECTION_HEADER *Section
     )
 {
-    ULONG rva;
+    NTSTATUS status;
     PIMAGE_SECTION_HEADER section;
+    ULONG_PTR rva;
+
+    if (!MappedVa)
+        return STATUS_INVALID_PARAMETER;
 
     if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
     {
-        rva = PtrToUlong(PTR_SUB_OFFSET(Va, MappedImage->NtHeaders32->OptionalHeader.ImageBase));
+        status = RtlULongPtrSub(Va, (ULONG_PTR)MappedImage->NtHeaders32->OptionalHeader.ImageBase, &rva);
+
+        if (!NT_SUCCESS(status))
+            return status;
     }
     else if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
     {
-        rva = PtrToUlong(PTR_SUB_OFFSET(Va, MappedImage->NtHeaders->OptionalHeader.ImageBase));
+        status = RtlULongPtrSub(Va, (ULONG_PTR)MappedImage->NtHeaders->OptionalHeader.ImageBase, &rva);
+
+        if (!NT_SUCCESS(status))
+            return status;
     }
     else
     {
-        return NULL;
+        return STATUS_INVALID_PARAMETER;
     }
 
-    section = PhMappedImageRvaToSection(MappedImage, rva);
+    status = PhMappedImageRvaToSection(MappedImage, rva, &section);
 
-    if (!section)
-        return NULL;
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // For SEC_IMAGE: ViewBase + RVA (direct mapping)
+
+    if (FlagOn(MappedImage->Flags, PH_MAPPED_IMAGE_FLAG_SEC_IMAGE))
+    {
+        // Validate the computed offset is within the view.
+
+        if (rva >= MappedImage->ViewSize)
+            return STATUS_INVALID_PARAMETER;
+
+        *MappedVa = PTR_ADD_OFFSET(MappedImage->ViewBase, rva);
+    }
+    else
+    {
+        ULONG_PTR fileOffset;
+        ULONG_PTR sectionOffset;
+        ULONG_PTR mappedAddress;
+
+        // Calculate offset within the section: RVA - Section->VirtualAddress.
+
+        status = RtlULongPtrSub(rva, section->VirtualAddress, &sectionOffset);
+
+        if (!NT_SUCCESS(status))
+            return status;
+
+        // Add section's file offset: SectionOffset + section->PointerToRawData.
+
+        status = RtlULongPtrAdd(sectionOffset, section->PointerToRawData, &fileOffset);
+
+        if (!NT_SUCCESS(status))
+            return status;
+
+        // Ensure file offset is within the mapped view.
+
+        if (fileOffset >= MappedImage->ViewSize)
+            return STATUS_INVALID_PARAMETER;
+
+        // Compute mapped address: ViewBase + fileOffset (overflow-checked).
+
+        status = RtlULongPtrAdd((ULONG_PTR)MappedImage->ViewBase, fileOffset, &mappedAddress);
+
+        if (!NT_SUCCESS(status))
+            return status;
+
+        *MappedVa = (PVOID)mappedAddress;
+    }
 
     if (Section)
         *Section = section;
 
-    if (FlagOn(MappedImage->Flags, PH_MAPPED_IMAGE_FLAG_SEC_IMAGE))
-        return PTR_ADD_OFFSET(MappedImage->ViewBase, rva);
-
-    return PTR_ADD_OFFSET(MappedImage->ViewBase, UInt32Add32To64(
-        UInt32Sub32To64(rva, section->VirtualAddress),
-        section->PointerToRawData
-        ));
+    return STATUS_SUCCESS;
 }
 
 /**
@@ -933,7 +1113,7 @@ PVOID PhMappedImageVaToVa(
 _Success_(return != NULL)
 PVOID PhMappedImageRvaToFileOffset(
     _In_ PPH_MAPPED_IMAGE MappedImage,
-    _In_ ULONG Rva,
+    _In_ ULONG_PTR Rva,
     _Out_opt_ PIMAGE_SECTION_HEADER *Section
     )
 {
@@ -942,21 +1122,48 @@ PVOID PhMappedImageRvaToFileOffset(
     if (Rva == 0)
         return NULL;
 
-    section = PhMappedImageRvaToSection(MappedImage, Rva);
-
-    if (!section)
+    if (!NT_SUCCESS(PhMappedImageRvaToSection(MappedImage, Rva, &section)))
         return NULL;
 
     if (Section)
         *Section = section;
 
     if (FlagOn(MappedImage->Flags, PH_MAPPED_IMAGE_FLAG_SEC_IMAGE))
+    {
         return PTR_ADD_OFFSET(MappedImage->ViewBase, Rva);
+    }
+    else
+    {
+        ULONG_PTR fileOffset;
+        ULONG_PTR sectionOffset;
 
-    return PTR_ADD_OFFSET(
-        UInt32Sub32To64(Rva, section->VirtualAddress),
-        section->PointerToRawData
-        );
+        // For SEC_COMMIT: ViewBase + (RVA - VirtualAddress) + PointerToRawData
+        // Calculate file offset using 64-bit intermediate to prevent overflow
+        //
+        // (RVA - section->VirtualAddress) + section->PointerToRawData
+
+        if (!NT_SUCCESS(RtlULongPtrSub(Rva, section->VirtualAddress, &sectionOffset)))
+            return NULL;
+
+        // Validate the computed offset is within the view.
+
+        if (sectionOffset >= section->Misc.VirtualSize)
+            return NULL;
+        if (sectionOffset >= section->SizeOfRawData)
+            return NULL;
+
+        // Validate the computed offset is within the view.
+
+        if (!NT_SUCCESS(RtlULongPtrAdd(sectionOffset, section->PointerToRawData, &fileOffset)))
+            return NULL;
+
+        // Validate the computed offset is within the view.
+
+        if (fileOffset >= MappedImage->ViewSize)
+            return NULL;
+
+        return PTR_ADD_OFFSET(MappedImage->ViewBase, fileOffset);
+    }
 }
 
 /**
@@ -993,6 +1200,30 @@ NTSTATUS PhGetMappedImageSectionName(
 }
 
 /**
+ * Answers whether a data directory of the given index lies inside the optional header.
+ *
+ * NumberOfRvaAndSizes may claim more directories than SizeOfOptionalHeader carries, and Windows
+ * runs such an image, so the header is what bounds the read.
+ */
+BOOLEAN PhpMappedImageDataDirectoryInHeader(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ ULONG DirectoryOffset,
+    _In_ ULONG Index
+    )
+{
+    ULONG end;
+
+    if (!NT_SUCCESS(RtlULongAdd(Index, 1, &end)))
+        return FALSE;
+    if (!NT_SUCCESS(RtlULongMult(end, sizeof(IMAGE_DATA_DIRECTORY), &end)))
+        return FALSE;
+    if (!NT_SUCCESS(RtlULongAdd(end, DirectoryOffset, &end)))
+        return FALSE;
+
+    return end <= MappedImage->NtHeaders->FileHeader.SizeOfOptionalHeader;
+}
+
+/**
  * Retrieves a data directory from the PE optional header.
  *
  * \param MappedImage A pointer to the mapped image.
@@ -1015,6 +1246,9 @@ NTSTATUS PhGetMappedImageDataDirectory(
 
         optionalHeader = (PIMAGE_OPTIONAL_HEADER32)&MappedImage->NtHeaders32->OptionalHeader;
 
+        if (!PhpMappedImageDataDirectoryInHeader(MappedImage, UFIELD_OFFSET(IMAGE_OPTIONAL_HEADER32, DataDirectory), Index))
+            return STATUS_INVALID_PARAMETER_2;
+
         if (Index >= optionalHeader->NumberOfRvaAndSizes)
             return STATUS_INVALID_PARAMETER_2;
 
@@ -1032,6 +1266,9 @@ NTSTATUS PhGetMappedImageDataDirectory(
         PIMAGE_DATA_DIRECTORY dataDirectory;
 
         optionalHeader = (PIMAGE_OPTIONAL_HEADER64)&MappedImage->NtHeaders->OptionalHeader;
+
+        if (!PhpMappedImageDataDirectoryInHeader(MappedImage, UFIELD_OFFSET(IMAGE_OPTIONAL_HEADER64, DataDirectory), Index))
+            return STATUS_INVALID_PARAMETER_2;
 
         if (Index >= optionalHeader->NumberOfRvaAndSizes)
             return STATUS_INVALID_PARAMETER_2;
@@ -1062,6 +1299,7 @@ PVOID PhGetMappedImageDirectoryEntry(
 {
     NTSTATUS status;
     PIMAGE_DATA_DIRECTORY dataDirectory;
+    PVOID directoryEntry;
 
     status = PhGetMappedImageDataDirectory(
         MappedImage,
@@ -1072,11 +1310,13 @@ PVOID PhGetMappedImageDirectoryEntry(
     if (!NT_SUCCESS(status))
         return NULL;
 
-    return PhMappedImageRvaToVa(
+    if (!NT_SUCCESS(PhMappedImageRvaToVa(
         MappedImage,
         dataDirectory->VirtualAddress,
-        NULL
-        );
+        &directoryEntry)))
+        return NULL;
+
+    return directoryEntry;
 }
 
 /**
@@ -1111,14 +1351,13 @@ FORCEINLINE NTSTATUS PhpGetMappedImageLoadConfig(
     if (!NT_SUCCESS(status))
         return status;
 
-    loadConfig = PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         entry->VirtualAddress,
-        NULL
-        );
+        &loadConfig);
 
-    if (!loadConfig)
-        return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(status))
+        return status;
 
     __try
     {
@@ -1742,10 +1981,7 @@ NTSTATUS PhGetRemoteMappedImageDebugEntryByType(
             dataBuffer = PhAllocatePageZero(dataLength);
 
             if (!dataBuffer)
-            {
-                status = STATUS_INSUFFICIENT_RESOURCES;
-                break;
-            }
+                return STATUS_NO_MEMORY;
 
             if (RemoteMappedImage->ReadVirtualMemoryCallback)
             {
@@ -2006,12 +2242,15 @@ CleanupExit:
 // Mapped image
 
 /**
- * Relocates mapped image data entry arm64 x.
+ * Resolves an ARM64X data directory entry using dynamic relocation fixups.
  *
- * \param MappedImage The MappedImage parameter.
- * \param Entry The Entry parameter.
- * \param RelocatedEntry The RelocatedEntry parameter.
- * \return NTSTATUS Successful or errant status.
+ * \param MappedImage A mapped 64-bit PE image.
+ * \param Entry The data directory entry whose fields are to be resolved.
+ * \param RelocatedEntry Receives the replacement RVA and size. The entry is
+ * zeroed before the relocation table is examined.
+ * \return STATUS_SUCCESS if fixups for both fields are found; otherwise an
+ * error from the relocation table lookup, STATUS_NOT_SUPPORTED for an
+ * unsupported table version, or STATUS_INVALID_PARAMETER.
  */
 NTSTATUS PhRelocateMappedImageDataEntryARM64X(
     _In_ PPH_MAPPED_IMAGE MappedImage,
@@ -2048,32 +2287,56 @@ NTSTATUS PhRelocateMappedImageDataEntryARM64X(
 
     while ((ULONG_PTR)reloc < (ULONG_PTR)end)
     {
+        // Stop if the remaining table bytes cannot hold a relocation header.
+        if ((ULONG_PTR)end - (ULONG_PTR)reloc < RTL_SIZEOF_THROUGH_FIELD(IMAGE_DYNAMIC_RELOCATION64, BaseRelocSize))
+            break;
+
         if (reloc->Symbol == IMAGE_DYNAMIC_RELOCATION_ARM64X)
         {
             PIMAGE_BASE_RELOCATION base;
             PVOID baseEnd;
 
             base = PTR_ADD_OFFSET(reloc, RTL_SIZEOF_THROUGH_FIELD(IMAGE_DYNAMIC_RELOCATION64, BaseRelocSize));
-            baseEnd = PTR_ADD_OFFSET(base, reloc->BaseRelocSize);
+
+            // Bound the ARM64X blocks to the relocation payload and table end.
+            if (reloc->BaseRelocSize > (ULONG_PTR)end - (ULONG_PTR)base)
+                baseEnd = end;
+            else
+                baseEnd = PTR_ADD_OFFSET(base, reloc->BaseRelocSize);
 
             for (;;)
             {
                 PIMAGE_DVRT_ARM64X_FIXUP_RECORD record;
                 PVOID recordsEnd;
 
+                if ((ULONG_PTR)baseEnd - (ULONG_PTR)base < sizeof(IMAGE_BASE_RELOCATION))
+                    break;
+                if (base->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION))
+                    break;
+
                 record = (PIMAGE_DVRT_ARM64X_FIXUP_RECORD)base;
-                recordsEnd = PTR_ADD_OFFSET(base, base->SizeOfBlock);
+
+                if (base->SizeOfBlock > (ULONG_PTR)baseEnd - (ULONG_PTR)base)
+                    recordsEnd = baseEnd;
+                else
+                    recordsEnd = PTR_ADD_OFFSET(base, base->SizeOfBlock);
 
                 if (!PhPtrAdvance(&record, recordsEnd, RTL_SIZEOF_THROUGH_FIELD(IMAGE_BASE_RELOCATION, SizeOfBlock)))
                     break;
 
                 for (;;)
                 {
+                    SIZE_T remaining;
                     SIZE_T consumed;
+
+                    remaining = (ULONG_PTR)recordsEnd - (ULONG_PTR)record;
+
+                    if (remaining < sizeof(IMAGE_DVRT_ARM64X_FIXUP_RECORD))
+                        break;
 
                     if (record->Offset == 0 && record->Type == 0 && record->Size == 0)
                     {
-                        // padding block(s), we're done
+                        // A zero record marks padding at the end of this block.
                         break;
                     }
 
@@ -2085,34 +2348,13 @@ NTSTATUS PhRelocateMappedImageDataEntryARM64X(
                     {
                         consumed = sizeof(IMAGE_DVRT_ARM64X_FIXUP_RECORD);
                         if (record->Size == IMAGE_DVRT_ARM64X_FIXUP_SIZE_2BYTES)
-                        {
                             consumed += sizeof(USHORT);
-                        }
                         else if (record->Size == IMAGE_DVRT_ARM64X_FIXUP_SIZE_4BYTES)
-                        {
-                            ULONG rva = base->VirtualAddress + record->Offset;
-                            ULONG value = *(PULONG)PTR_ADD_OFFSET(record, consumed);
-                            if (vaRva != 0 && vaRva == rva)
-                            {
-                                RelocatedEntry->VirtualAddress = value;
-                                vaRva = 0;
-                            }
-                            else if (sizeRva != 0 && sizeRva == rva)
-                            {
-                                RelocatedEntry->Size = value;
-                                sizeRva = 0;
-                            }
-
                             consumed += sizeof(ULONG);
-                        }
                         else if (record->Size == IMAGE_DVRT_ARM64X_FIXUP_SIZE_8BYTES)
-                        {
                             consumed += sizeof(ULONG64);
-                        }
                         else
-                        {
                             break;
-                        }
                     }
                     else if (record->Type == IMAGE_DVRT_ARM64X_FIXUP_TYPE_DELTA)
                     {
@@ -2122,6 +2364,30 @@ NTSTATUS PhRelocateMappedImageDataEntryARM64X(
                     else
                     {
                         break;
+                    }
+
+                    //
+                    // The complete fixup, including any value, must fit in this block.
+                    //
+
+                    if (consumed > remaining)
+                        break;
+
+                    if (record->Type == IMAGE_DVRT_ARM64X_FIXUP_TYPE_VALUE && record->Size == IMAGE_DVRT_ARM64X_FIXUP_SIZE_4BYTES)
+                    {
+                        ULONG rva = base->VirtualAddress + record->Offset;
+                        ULONG value = *(ULONG UNALIGNED*)PTR_ADD_OFFSET(record, sizeof(IMAGE_DVRT_ARM64X_FIXUP_RECORD));
+
+                        if (vaRva != 0 && vaRva == rva)
+                        {
+                            RelocatedEntry->VirtualAddress = value;
+                            vaRva = 0;
+                        }
+                        else if (sizeRva != 0 && sizeRva == rva)
+                        {
+                            RelocatedEntry->Size = value;
+                            sizeRva = 0;
+                        }
                     }
 
                     if (PH_ARM64X_DIR_FIX_DONE())
@@ -2174,7 +2440,9 @@ NTSTATUS PhGetMappedImageExportsEx(
     NTSTATUS status;
     PIMAGE_DATA_DIRECTORY dataDirectory;
     PIMAGE_EXPORT_DIRECTORY exportDirectory;
+    ULONG nameIndex;
 
+    Exports->NameIndexByOrdinal = NULL;
     Exports->DataDirectoryARM64X.VirtualAddress = 0;
     Exports->DataDirectoryARM64X.Size = 0;
 
@@ -2200,23 +2468,21 @@ NTSTATUS PhGetMappedImageExportsEx(
         if (!NT_SUCCESS(status))
             return status;
 
-        exportDirectory = PhMappedImageRvaToVa(
+        status = PhMappedImageRvaToVa(
             MappedImage,
             Exports->DataDirectoryARM64X.VirtualAddress,
-            NULL
-            );
+            &exportDirectory);
     }
     else
     {
-        exportDirectory = PhMappedImageRvaToVa(
+        status = PhMappedImageRvaToVa(
             MappedImage,
             dataDirectory->VirtualAddress,
-            NULL
-            );
+            &exportDirectory);
     }
 
-    if (!exportDirectory)
-        return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(status))
+        return status;
 
     __try
     {
@@ -2234,34 +2500,52 @@ NTSTATUS PhGetMappedImageExportsEx(
 
     // Get pointers to the various tables and probe them.
 
-    Exports->AddressTable = (PULONG)PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         exportDirectory->AddressOfFunctions,
-        NULL
+        &Exports->AddressTable
         );
-    Exports->NamePointerTable = (PULONG)PhMappedImageRvaToVa(
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (!NT_SUCCESS(PhMappedImageRvaToVa(
         MappedImage,
         exportDirectory->AddressOfNames,
-        NULL
-        );
-    Exports->OrdinalTable = (PUSHORT)PhMappedImageRvaToVa(
+        &Exports->NamePointerTable
+        )))
+    {
+        Exports->NamePointerTable = NULL;
+    }
+
+    if (!NT_SUCCESS(PhMappedImageRvaToVa(
         MappedImage,
         exportDirectory->AddressOfNameOrdinals,
-        NULL
-        );
+        &Exports->OrdinalTable
+        )))
+    {
+        Exports->OrdinalTable = NULL;
+    }
 
     // Note: NamePointerTable and OrdinalTable are null for binaries
     // such as mfc140u.dll yet contain valid exports (dmex)
 
-    if (!Exports->AddressTable)
-        return STATUS_INVALID_PARAMETER;
+    // The counts come from the file, so the table sizes must not wrap on 32-bit builds.
+#ifndef _WIN64
+    if (exportDirectory->NumberOfFunctions > SIZE_MAX / sizeof(ULONG))
+        return STATUS_INVALID_IMAGE_FORMAT;
+    if (exportDirectory->NumberOfNames > SIZE_MAX / sizeof(ULONG))
+        return STATUS_INVALID_IMAGE_FORMAT;
+#else
+    // The 32-bit counts cannot overflow SIZE_T when multiplied by sizeof(ULONG).
+#endif
 
     __try
     {
         PhMappedImageProbe(
             MappedImage,
             Exports->AddressTable,
-            exportDirectory->NumberOfFunctions * sizeof(ULONG)
+            (SIZE_T)exportDirectory->NumberOfFunctions * sizeof(ULONG)
             );
 
         if (Exports->NamePointerTable)
@@ -2269,7 +2553,7 @@ NTSTATUS PhGetMappedImageExportsEx(
             PhMappedImageProbe(
                 MappedImage,
                 Exports->NamePointerTable,
-                exportDirectory->NumberOfNames * sizeof(ULONG)
+                (SIZE_T)exportDirectory->NumberOfNames * sizeof(ULONG)
                 );
         }
 
@@ -2278,7 +2562,7 @@ NTSTATUS PhGetMappedImageExportsEx(
             PhMappedImageProbe(
                 MappedImage,
                 Exports->OrdinalTable,  // ordinal list for named exports
-                exportDirectory->NumberOfNames * sizeof(USHORT)
+                (SIZE_T)exportDirectory->NumberOfNames * sizeof(USHORT)
                 );
         }
     }
@@ -2293,7 +2577,33 @@ NTSTATUS PhGetMappedImageExportsEx(
     // ordinal for that name, *unbiased* (unlike in the specification).
     // The unbiased ordinal is an index into the address table.
 
+    if (Exports->OrdinalTable && Exports->NamePointerTable &&
+        exportDirectory->NumberOfNames && exportDirectory->NumberOfFunctions)
+    {
+        Exports->NameIndexByOrdinal = PhAllocateZero((SIZE_T)min(exportDirectory->NumberOfFunctions, 0x10000) * sizeof(ULONG));
+
+        // Reverse traversal preserves the first matching name in the ordinal table.
+        for (nameIndex = exportDirectory->NumberOfNames; nameIndex != 0; nameIndex--)
+        {
+            USHORT ordinal = Exports->OrdinalTable[nameIndex - 1];
+
+            if (ordinal < exportDirectory->NumberOfFunctions)
+                Exports->NameIndexByOrdinal[ordinal] = nameIndex;
+        }
+    }
+
     return STATUS_SUCCESS;
+}
+
+/**
+ * Releases the name index allocated by PhGetMappedImageExportsEx.
+ */
+VOID PhDeleteMappedImageExports(
+    _Inout_ PPH_MAPPED_IMAGE_EXPORTS Exports
+    )
+{
+    PhFree(Exports->NameIndexByOrdinal);
+    Exports->NameIndexByOrdinal = NULL;
 }
 
 /**
@@ -2309,6 +2619,32 @@ NTSTATUS PhGetMappedImageExports(
     )
 {
     return PhGetMappedImageExportsEx(Exports, MappedImage, 0);
+}
+
+/**
+ * Answers whether a string in the mapped view terminates before the view ends.
+ *
+ * \param MappedImage A pointer to the mapped image.
+ * \param String A pointer inside the mapped view.
+ * \return TRUE when the string terminates inside the view.
+ */
+BOOLEAN PhpMappedImageStringTerminates(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ PCSTR String
+    )
+{
+    PCSTR end;
+    PCSTR i;
+
+    end = PTR_ADD_OFFSET(MappedImage->ViewBase, MappedImage->ViewSize);
+
+    for (i = String; i < end; i++)
+    {
+        if (*i == ANSI_NULL)
+            return TRUE;
+    }
+
+    return FALSE;
 }
 
 /**
@@ -2329,6 +2665,7 @@ NTSTATUS PhGetMappedImageExportEntry(
     _Out_ PPH_MAPPED_IMAGE_EXPORT_ENTRY Entry
     )
 {
+    NTSTATUS status;
     ULONG nameIndex = 0;
     BOOLEAN exportByName = FALSE;
     PCSTR name;
@@ -2338,31 +2675,25 @@ NTSTATUS PhGetMappedImageExportEntry(
 
     Entry->Ordinal = (USHORT)Index + (USHORT)Exports->ExportDirectory->Base;
 
-    if (Exports->OrdinalTable)
+    if (Exports->NameIndexByOrdinal && Index < 0x10000 && Exports->NameIndexByOrdinal[Index])
     {
-        // look into named exports ordinal list.
-        for (nameIndex = 0; nameIndex < Exports->ExportDirectory->NumberOfNames; nameIndex++)
-        {
-            if (Index == Exports->OrdinalTable[nameIndex])
-            {
-                exportByName = TRUE;
-                break;
-            }
-        }
+        nameIndex = Exports->NameIndexByOrdinal[Index] - 1;
+        exportByName = TRUE;
     }
 
     if (Exports->NamePointerTable && exportByName)
     {
-        name = PhMappedImageRvaToVa(
+        status = PhMappedImageRvaToVa(
             Exports->MappedImage,
             Exports->NamePointerTable[nameIndex],
-            NULL
-            );
+            &name);
 
-        if (!name)
-            return STATUS_INVALID_PARAMETER;
+        if (!NT_SUCCESS(status))
+            return status;
 
-        // TODO: Probe the name.
+        // Every caller reads this as a string, so it has to end inside the view.
+        if (!PhpMappedImageStringTerminates(Exports->MappedImage, name))
+            return STATUS_INVALID_IMAGE_FORMAT;
 
         Entry->Name = name;
         Entry->Hint = nameIndex;
@@ -2390,35 +2721,50 @@ ULONG PhLookupMappedImageExportName(
     _In_ PCSTR Name
     )
 {
+    SIZE_T length;
     LONG low;
     LONG high;
     LONG i;
 
     if (Exports->ExportDirectory->NumberOfNames == 0)
         return ULONG_MAX;
+    if (!Exports->NamePointerTable || !Exports->OrdinalTable)
+        return ULONG_MAX;
 
+    length = strlen(Name) + sizeof(ANSI_NULL);
     low = 0;
     high = Exports->ExportDirectory->NumberOfNames - 1;
 
     do
     {
         PCSTR name;
+        SIZE_T remaining;
         INT comparison;
 
         i = (low + high) / 2;
 
-        name = PhMappedImageRvaToVa(
+        if (!NT_SUCCESS(PhMappedImageRvaToVa(
             Exports->MappedImage,
             Exports->NamePointerTable[i],
-            NULL
+            &name
+            )))
+        {
+            return ULONG_MAX;
+        }
+
+        // The name lives in the image and need not terminate inside the view, so the comparison is
+        // bounded by what is mapped rather than by a terminator that may not be there.
+        remaining = (SIZE_T)PTR_SUB_OFFSET(
+            PTR_ADD_OFFSET(Exports->MappedImage->ViewBase, Exports->MappedImage->ViewSize),
+            name
             );
 
-        if (!name)
-            return ULONG_MAX;
+        comparison = strncmp(Name, name, remaining);
 
-        // TODO: Probe the name.
-
-        comparison = strcmp(Name, name);
+        // A name the view cuts short is not the name that was asked for, however far the two agree;
+        // what is mapped is a prefix of it, and a prefix sorts before it.
+        if (comparison == 0 && remaining < length)
+            comparison = 1;
 
         if (comparison == 0)
             return i;
@@ -2477,20 +2823,25 @@ NTSTATUS PhGetMappedImageExportFunction(
         (rva < Exports->DataDirectory->VirtualAddress + Exports->DataDirectory->Size)
         )
     {
+        NTSTATUS status;
+        PVOID forwardedName;
+
         // This is a forwarder RVA.
 
-        Function->ForwardedName = PhMappedImageRvaToVa(
+        status = PhMappedImageRvaToVa(
             Exports->MappedImage,
             rva,
-            NULL
+            &forwardedName
             );
 
-        if (!Function->ForwardedName)
-            return STATUS_INVALID_PARAMETER;
+        if (!NT_SUCCESS(status))
+            return status;
 
-        // TODO: Probe the name.
+        if (!PhpMappedImageStringTerminates(Exports->MappedImage, forwardedName))
+            return STATUS_INVALID_IMAGE_FORMAT;
 
         Function->Function = UlongToPtr(rva);
+        Function->ForwardedName = forwardedName;
     }
     else
     {
@@ -2582,14 +2933,14 @@ NTSTATUS PhGetMappedImageImports(
     if (!NT_SUCCESS(status))
         return status;
 
-    descriptor = PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         dataDirectory->VirtualAddress,
-        NULL
+        &descriptor
         );
 
-    if (!descriptor)
-        return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(status))
+        return status;
 
     Imports->MappedImage = MappedImage;
     Imports->Flags = 0;
@@ -2642,6 +2993,7 @@ NTSTATUS PhGetMappedImageImportDll(
     _Out_ PPH_MAPPED_IMAGE_IMPORT_DLL ImportDll
     )
 {
+    NTSTATUS status;
     ULONG i;
 
     if (Index >= Imports->NumberOfDlls)
@@ -2654,32 +3006,39 @@ NTSTATUS PhGetMappedImageImportDll(
     {
         ImportDll->Descriptor = &Imports->DescriptorTable[Index];
 
-        ImportDll->Name = PhMappedImageRvaToVa(
+        status = PhMappedImageRvaToVa(
             ImportDll->MappedImage,
             ImportDll->Descriptor->Name,
-            NULL
+            &ImportDll->Name
             );
 
-        if (!ImportDll->Name)
-            return STATUS_INVALID_PARAMETER;
+        if (!NT_SUCCESS(status))
+            return status;
 
-        // TODO: Probe the name.
+        if (!PhpMappedImageStringTerminates(ImportDll->MappedImage, ImportDll->Name))
+            return STATUS_INVALID_IMAGE_FORMAT;
 
         if (ImportDll->Descriptor->OriginalFirstThunk)
         {
-            ImportDll->LookupTable = PhMappedImageRvaToVa(
+            if (!NT_SUCCESS(PhMappedImageRvaToVa(
                 ImportDll->MappedImage,
                 ImportDll->Descriptor->OriginalFirstThunk,
-                NULL
-                );
+                &ImportDll->LookupTable
+                )))
+            {
+                ImportDll->LookupTable = NULL;
+            }
         }
         else
         {
-            ImportDll->LookupTable = PhMappedImageRvaToVa(
+            if (!NT_SUCCESS(PhMappedImageRvaToVa(
                 ImportDll->MappedImage,
                 ImportDll->Descriptor->FirstThunk,
-                NULL
-                );
+                &ImportDll->LookupTable
+                )))
+            {
+                ImportDll->LookupTable = NULL;
+            }
         }
     }
     else
@@ -2688,41 +3047,51 @@ NTSTATUS PhGetMappedImageImportDll(
 
         if (ImportDll->DelayDescriptor->Attributes.RvaBased)
         {
-            ImportDll->Name = PhMappedImageRvaToVa(
+            status = PhMappedImageRvaToVa(
                 ImportDll->MappedImage,
                 ImportDll->DelayDescriptor->DllNameRVA,
-                NULL
+                &ImportDll->Name
                 );
 
-            if (!ImportDll->Name)
-                return STATUS_INVALID_PARAMETER;
+            if (!NT_SUCCESS(status))
+                return status;
 
-            // TODO: Probe the name.
+            if (!PhpMappedImageStringTerminates(ImportDll->MappedImage, ImportDll->Name))
+                return STATUS_INVALID_IMAGE_FORMAT;
 
-            ImportDll->LookupTable = PhMappedImageRvaToVa(
+            if (!NT_SUCCESS(PhMappedImageRvaToVa(
                 ImportDll->MappedImage,
                 ImportDll->DelayDescriptor->ImportNameTableRVA,
-                NULL
-                );
+                &ImportDll->LookupTable
+                )))
+            {
+                ImportDll->LookupTable = NULL;
+            }
         }
         else
         {
-            ImportDll->Name = PhMappedImageVaToVa(
+            if (!NT_SUCCESS(PhMappedImageVaToVa(
                 ImportDll->MappedImage,
                 ImportDll->DelayDescriptor->DllNameRVA,
+                &ImportDll->Name,
                 NULL
-                );
-
-            if (!ImportDll->Name)
+                )))
+            {
                 return STATUS_INVALID_PARAMETER;
+            }
 
-            // TODO: Probe the name.
+            if (!PhpMappedImageStringTerminates(ImportDll->MappedImage, ImportDll->Name))
+                return STATUS_INVALID_IMAGE_FORMAT;
 
-            ImportDll->LookupTable = PhMappedImageVaToVa(
+            if (!NT_SUCCESS(PhMappedImageVaToVa(
                 ImportDll->MappedImage,
                 ImportDll->DelayDescriptor->ImportNameTableRVA,
+                &ImportDll->LookupTable,
                 NULL
-                );
+                )))
+            {
+                ImportDll->LookupTable = NULL;
+            }
         }
     }
 
@@ -2805,7 +3174,8 @@ NTSTATUS PhGetMappedImageImportEntry(
     _Out_ PPH_MAPPED_IMAGE_IMPORT_ENTRY Entry
     )
 {
-    PIMAGE_IMPORT_BY_NAME importByName;
+    PIMAGE_IMPORT_BY_NAME importByName = NULL;
+    NTSTATUS status;
 
     if (Index >= ImportDll->NumberOfEntries)
         return STATUS_INVALID_PARAMETER_2;
@@ -2825,12 +3195,15 @@ NTSTATUS PhGetMappedImageImportEntry(
         {
             if (FlagOn(ImportDll->Flags, PH_MAPPED_IMAGE_DELAY_IMPORTS) && !ImportDll->DelayDescriptor->Attributes.RvaBased)
             {
-                importByName = PhMappedImageVaToVa(ImportDll->MappedImage, entry.u1.AddressOfData, NULL);
+                status = PhMappedImageVaToVa(ImportDll->MappedImage, entry.u1.AddressOfData, &importByName, NULL);
             }
             else
             {
-                importByName = PhMappedImageRvaToVa(ImportDll->MappedImage, entry.u1.AddressOfData, NULL);
+                status = PhMappedImageRvaToVa(ImportDll->MappedImage, entry.u1.AddressOfData, &importByName);
             }
+
+            if (!NT_SUCCESS(status))
+                return status;
         }
     }
     else if (ImportDll->MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
@@ -2848,12 +3221,15 @@ NTSTATUS PhGetMappedImageImportEntry(
         {
             if (FlagOn(ImportDll->Flags, PH_MAPPED_IMAGE_DELAY_IMPORTS) && !ImportDll->DelayDescriptor->Attributes.RvaBased)
             {
-                importByName = PhMappedImageVaToVa(ImportDll->MappedImage, entry.u1.AddressOfData, NULL);
+                status = PhMappedImageVaToVa(ImportDll->MappedImage, (ULONG_PTR)entry.u1.AddressOfData, &importByName, NULL);
             }
             else
             {
-                importByName = PhMappedImageRvaToVa(ImportDll->MappedImage, (ULONG)entry.u1.AddressOfData, NULL);
+                status = PhMappedImageRvaToVa(ImportDll->MappedImage, (ULONG_PTR)entry.u1.AddressOfData, &importByName);
             }
+
+            if (!NT_SUCCESS(status))
+                return status;
         }
     }
     else
@@ -2873,10 +3249,11 @@ NTSTATUS PhGetMappedImageImportEntry(
         return GetExceptionCode();
     }
 
+    if (!PhpMappedImageStringTerminates(ImportDll->MappedImage, (PCSTR)importByName->Name))
+        return STATUS_INVALID_IMAGE_FORMAT;
+
     Entry->Name = (PSTR)importByName->Name;
     Entry->NameHint = importByName->Hint;
-
-    // TODO: Probe the name.
 
     return STATUS_SUCCESS;
 }
@@ -2957,14 +3334,13 @@ NTSTATUS PhGetMappedImageDelayImports(
     if (!NT_SUCCESS(status))
         return status;
 
-    descriptor = PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         dataDirectory->VirtualAddress,
-        NULL
-        );
+        &descriptor);
 
-    if (!descriptor)
-        return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(status))
+        return status;
 
     Imports->DelayDescriptorTable = descriptor;
 
@@ -3011,6 +3387,78 @@ USHORT PhCheckSum(
     _In_ ULONG Count
     )
 {
+    // Preserve ULONG wraparound for an arbitrary initial Sum.
+    if (Count)
+    {
+        Sum += *Buffer++;
+        Sum = (Sum >> 16) + (Sum & 0xffff);
+        Count--;
+    }
+
+#ifndef _ARM64_
+    if (PhHasAVX && Count >= 16)
+    {
+        while (Count >= 16)
+        {
+            ULONG batch = min(Count / 16, 4096UL);
+            ULONG lanes[8];
+            __m256i total = _mm256_setzero_si256();
+
+            Count -= batch * 16;
+            do
+            {
+                total = _mm256_add_epi32(total, _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)Buffer)));
+                total = _mm256_add_epi32(total, _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(Buffer + 8))));
+                Buffer += 16;
+            } while (--batch);
+            _mm256_storeu_si256((__m256i*)lanes, total);
+            for (ULONG i = 0; i < RTL_NUMBER_OF(lanes); i++)
+            {
+                Sum += lanes[i];
+                Sum = (Sum >> 16) + (Sum & 0xffff);
+            }
+        }
+        PhZeroUpper();
+    }
+#endif
+    if (PhHasIntrinsics)
+    {
+        while (Count >= 8)
+        {
+            ULONG batch = min(Count / 8, 4096UL);
+            ULONG lanes[4];
+#ifdef _ARM64_
+            uint32x4_t total = vdupq_n_u32(0);
+#else
+            __m128i total = _mm_setzero_si128();
+#endif
+            Count -= batch * 8;
+            do
+            {
+#ifdef _ARM64_
+                uint16x8_t value = vld1q_u16(Buffer);
+                total = vaddq_u32(total, vmovl_u16(vget_low_u16(value)));
+                total = vaddq_u32(total, vmovl_u16(vget_high_u16(value)));
+#else
+                __m128i value = _mm_loadu_si128((const __m128i*)Buffer);
+                total = _mm_add_epi32(total, _mm_unpacklo_epi16(value, _mm_setzero_si128()));
+                total = _mm_add_epi32(total, _mm_unpackhi_epi16(value, _mm_setzero_si128()));
+#endif
+                Buffer += 8;
+            } while (--batch);
+#ifdef _ARM64_
+            vst1q_u32(lanes, total);
+#else
+            _mm_storeu_si128((__m128i*)lanes, total);
+#endif
+            for (ULONG i = 0; i < RTL_NUMBER_OF(lanes); i++)
+            {
+                Sum += lanes[i];
+                Sum = (Sum >> 16) + (Sum & 0xffff);
+            }
+        }
+    }
+
     while (Count--)
     {
         Sum += *Buffer++;
@@ -3056,6 +3504,42 @@ ULONG PhCheckSumMappedImage(
 }
 
 /**
+ * Probes a CFG table whose size is derived from counts stored in the image.
+ *
+ * \param MappedImage The mapped image.
+ * \param Table A pointer to the table inside the mapped view.
+ * \param EntrySize The size of each table entry.
+ * \param NumberOfEntries The number of entries in the table.
+ * \return NTSTATUS Successful or errant status.
+ */
+NTSTATUS PhpMappedImageProbeCfgTable(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ PVOID Table,
+    _In_ ULONG EntrySize,
+    _In_ ULONGLONG NumberOfEntries
+    )
+{
+    SIZE_T tableSize;
+
+    // The count comes from the file, so the product must not wrap (or truncate on 32-bit builds).
+    if (NumberOfEntries > SIZE_MAX)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    if (!NT_SUCCESS(RtlSIZETMult(EntrySize, (SIZE_T)NumberOfEntries, &tableSize)))
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    __try
+    {
+        PhMappedImageProbe(MappedImage, Table, tableSize);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/**
  * Gets mapped image cfg64.
  *
  * \param CfgConfig The CfgConfig parameter.
@@ -3091,26 +3575,28 @@ NTSTATUS PhGetMappedImageCfg64(
     CfgConfig->CfgLongJumpTablePresent = !!(config64->GuardFlags & IMAGE_GUARD_CF_LONGJUMP_TABLE_PRESENT);
 
     CfgConfig->NumberOfGuardFunctionEntries = config64->GuardCFFunctionCount;
-    CfgConfig->GuardFunctionTable = PhMappedImageVaToVa(
+
+    if (!NT_SUCCESS(PhMappedImageVaToVa(
         MappedImage,
-        config64->GuardCFFunctionTable,
+        (ULONG_PTR)config64->GuardCFFunctionTable,
+        &CfgConfig->GuardFunctionTable,
         NULL
-        );
+        )))
+    {
+        CfgConfig->GuardFunctionTable = NULL;
+    }
 
     if (CfgConfig->GuardFunctionTable && CfgConfig->NumberOfGuardFunctionEntries)
     {
-        __try
-        {
-            PhMappedImageProbe(
-                MappedImage,
-                CfgConfig->GuardFunctionTable,
-                (SIZE_T)(CfgConfig->EntrySize * CfgConfig->NumberOfGuardFunctionEntries)
-                );
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return GetExceptionCode();
-        }
+        status = PhpMappedImageProbeCfgTable(
+            MappedImage,
+            CfgConfig->GuardFunctionTable,
+            CfgConfig->EntrySize,
+            CfgConfig->NumberOfGuardFunctionEntries
+            );
+
+        if (!NT_SUCCESS(status))
+            return status;
     }
 
     CfgConfig->NumberOfGuardAddressIatEntries = 0;
@@ -3119,26 +3605,25 @@ NTSTATUS PhGetMappedImageCfg64(
     if (RTL_CONTAINS_FIELD(config64, config64->Size, GuardAddressTakenIatEntryTable))
     {
         CfgConfig->NumberOfGuardAddressIatEntries = config64->GuardAddressTakenIatEntryCount;
-        CfgConfig->GuardAddressIatTable = PhMappedImageVaToVa(
+
+        PhMappedImageVaToVa(
             MappedImage,
-            config64->GuardAddressTakenIatEntryTable,
+            (ULONG_PTR)config64->GuardAddressTakenIatEntryTable,
+            &CfgConfig->GuardAddressIatTable,
             NULL
             );
 
         if (CfgConfig->GuardAddressIatTable && CfgConfig->NumberOfGuardAddressIatEntries)
         {
-            __try
-            {
-                PhMappedImageProbe(
-                    MappedImage,
-                    CfgConfig->GuardAddressIatTable,
-                    (SIZE_T)(CfgConfig->EntrySize * CfgConfig->NumberOfGuardAddressIatEntries)
-                    );
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                return GetExceptionCode();
-            }
+            status = PhpMappedImageProbeCfgTable(
+                MappedImage,
+                CfgConfig->GuardAddressIatTable,
+                CfgConfig->EntrySize,
+                CfgConfig->NumberOfGuardAddressIatEntries
+                );
+
+            if (!NT_SUCCESS(status))
+                return status;
         }
     }
 
@@ -3148,26 +3633,25 @@ NTSTATUS PhGetMappedImageCfg64(
     if (RTL_CONTAINS_FIELD(config64, config64->Size, GuardLongJumpTargetTable))
     {
         CfgConfig->NumberOfGuardLongJumpEntries = config64->GuardLongJumpTargetCount;
-        CfgConfig->GuardLongJumpTable = PhMappedImageVaToVa(
+
+        PhMappedImageVaToVa(
             MappedImage,
-            config64->GuardLongJumpTargetTable,
+            (ULONG_PTR)config64->GuardLongJumpTargetTable,
+            &CfgConfig->GuardLongJumpTable,
             NULL
             );
 
         if (CfgConfig->GuardLongJumpTable && CfgConfig->NumberOfGuardLongJumpEntries)
         {
-            __try
-            {
-                PhMappedImageProbe(
-                    MappedImage,
-                    CfgConfig->GuardLongJumpTable,
-                    (SIZE_T)(CfgConfig->EntrySize * CfgConfig->NumberOfGuardLongJumpEntries)
-                    );
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                return GetExceptionCode();
-            }
+            status = PhpMappedImageProbeCfgTable(
+                MappedImage,
+                CfgConfig->GuardLongJumpTable,
+                CfgConfig->EntrySize,
+                CfgConfig->NumberOfGuardLongJumpEntries
+                );
+
+            if (!NT_SUCCESS(status))
+                return status;
         }
     }
 
@@ -3210,26 +3694,28 @@ NTSTATUS PhGetMappedImageCfg32(
     CfgConfig->CfgLongJumpTablePresent = !!(config32->GuardFlags & IMAGE_GUARD_CF_LONGJUMP_TABLE_PRESENT);
 
     CfgConfig->NumberOfGuardFunctionEntries = config32->GuardCFFunctionCount;
-    CfgConfig->GuardFunctionTable = PhMappedImageVaToVa(
+
+    if (!NT_SUCCESS(PhMappedImageVaToVa(
         MappedImage,
         config32->GuardCFFunctionTable,
+        &CfgConfig->GuardFunctionTable,
         NULL
-        );
+        )))
+    {
+        CfgConfig->GuardFunctionTable = NULL;
+    }
 
     if (CfgConfig->GuardFunctionTable && CfgConfig->NumberOfGuardFunctionEntries)
     {
-        __try
-        {
-            PhMappedImageProbe(
-                MappedImage,
-                CfgConfig->GuardFunctionTable,
-                (SIZE_T)(CfgConfig->EntrySize * CfgConfig->NumberOfGuardFunctionEntries)
-                );
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return GetExceptionCode();
-        }
+        status = PhpMappedImageProbeCfgTable(
+            MappedImage,
+            CfgConfig->GuardFunctionTable,
+            CfgConfig->EntrySize,
+            CfgConfig->NumberOfGuardFunctionEntries
+            );
+
+        if (!NT_SUCCESS(status))
+            return status;
     }
 
     CfgConfig->NumberOfGuardAddressIatEntries = 0;
@@ -3238,26 +3724,25 @@ NTSTATUS PhGetMappedImageCfg32(
     if (RTL_CONTAINS_FIELD(config32, config32->Size, GuardAddressTakenIatEntryTable))
     {
         CfgConfig->NumberOfGuardAddressIatEntries = config32->GuardAddressTakenIatEntryCount;
-        CfgConfig->GuardAddressIatTable = PhMappedImageVaToVa(
+
+        PhMappedImageVaToVa(
             MappedImage,
             config32->GuardAddressTakenIatEntryTable,
+            &CfgConfig->GuardAddressIatTable,
             NULL
             );
 
         if (CfgConfig->GuardAddressIatTable && CfgConfig->NumberOfGuardAddressIatEntries)
         {
-            __try
-            {
-                PhMappedImageProbe(
-                    MappedImage,
-                    CfgConfig->GuardAddressIatTable,
-                    (SIZE_T)(CfgConfig->EntrySize * CfgConfig->NumberOfGuardAddressIatEntries)
-                    );
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                return GetExceptionCode();
-            }
+            status = PhpMappedImageProbeCfgTable(
+                MappedImage,
+                CfgConfig->GuardAddressIatTable,
+                CfgConfig->EntrySize,
+                CfgConfig->NumberOfGuardAddressIatEntries
+                );
+
+            if (!NT_SUCCESS(status))
+                return status;
         }
     }
 
@@ -3267,26 +3752,25 @@ NTSTATUS PhGetMappedImageCfg32(
     if (RTL_CONTAINS_FIELD(config32, config32->Size, GuardLongJumpTargetTable))
     {
         CfgConfig->NumberOfGuardLongJumpEntries = config32->GuardLongJumpTargetCount;
-        CfgConfig->GuardLongJumpTable = PhMappedImageVaToVa(
+
+        PhMappedImageVaToVa(
             MappedImage,
             config32->GuardLongJumpTargetTable,
+            &CfgConfig->GuardLongJumpTable,
             NULL
             );
 
         if (CfgConfig->GuardLongJumpTable && CfgConfig->NumberOfGuardLongJumpEntries)
         {
-            __try
-            {
-                PhMappedImageProbe(
-                    MappedImage,
-                    CfgConfig->GuardLongJumpTable,
-                    (SIZE_T)(CfgConfig->EntrySize * CfgConfig->NumberOfGuardLongJumpEntries)
-                    );
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                return GetExceptionCode();
-            }
+            status = PhpMappedImageProbeCfgTable(
+                MappedImage,
+                CfgConfig->GuardLongJumpTable,
+                CfgConfig->EntrySize,
+                CfgConfig->NumberOfGuardLongJumpEntries
+                );
+
+            if (!NT_SUCCESS(status))
+                return status;
         }
     }
 
@@ -3378,13 +3862,351 @@ NTSTATUS PhGetMappedImageCfgEntry(
 
         if (cfgMappedEntry->Xfg)
         {
-            // XFG hashes are offset from the rva (dmex)
-            PVOID cfgFunctionOffset = PTR_ADD_OFFSET(CfgConfig->MappedImage->ViewBase, Entry->Rva);
-            Entry->XfgHash = *(PULONG64)PTR_SUB_OFFSET(cfgFunctionOffset, sizeof(ULONG64));
+            PVOID xfgHashAddress;
+
+            Entry->XfgHash = 0;
+
+            // XFG hashes are stored immediately before the function (dmex)
+            // The rva comes from the file, so translate it rather than adding it to the view base;
+            // for file mappings an rva is not a file offset.
+            if (Entry->Rva >= sizeof(ULONG64) && NT_SUCCESS(PhMappedImageRvaToVa(
+                CfgConfig->MappedImage,
+                Entry->Rva - sizeof(ULONG64),
+                &xfgHashAddress
+                )))
+            {
+                __try
+                {
+                    PhMappedImageProbe(CfgConfig->MappedImage, xfgHashAddress, sizeof(ULONG64));
+                    Entry->XfgHash = *(ULONG64 UNALIGNED*)xfgHashAddress;
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                    NOTHING;
+                }
+            }
         }
     }
 
     return STATUS_SUCCESS;
+}
+
+/**
+ * Validates a resource directory header and its entry array against the mapped view.
+ *
+ * \param MappedImage The mapped image.
+ * \param ResourceDirectory The root resource directory.
+ * \param DirectorySize The size of the resource data directory (IMAGE_DIRECTORY_ENTRY_RESOURCE).
+ * \param Directory The nested directory to validate.
+ * \param EntryCount A variable that receives the number of directory entries.
+ * \return NTSTATUS Successful or errant status.
+ */
+static NTSTATUS PhpProbeMappedImageResourceDirectory(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ PIMAGE_RESOURCE_DIRECTORY ResourceDirectory,
+    _In_ ULONG DirectorySize,
+    _In_ PIMAGE_RESOURCE_DIRECTORY Directory,
+    _Out_ PULONG EntryCount
+    )
+{
+    ULONG count;
+    SIZE_T entriesSize;
+
+    // The directory header must lie within the resource data directory region.
+
+    if (
+        (ULONG_PTR)Directory < (ULONG_PTR)ResourceDirectory ||
+        (ULONG_PTR)PTR_ADD_OFFSET(Directory, sizeof(IMAGE_RESOURCE_DIRECTORY)) >
+        (ULONG_PTR)PTR_ADD_OFFSET(ResourceDirectory, DirectorySize)
+        )
+    {
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    __try
+    {
+        PhMappedImageProbe(MappedImage, Directory, sizeof(IMAGE_RESOURCE_DIRECTORY));
+
+        count = Directory->NumberOfNamedEntries + Directory->NumberOfIdEntries;
+        entriesSize = (SIZE_T)count * sizeof(IMAGE_RESOURCE_DIRECTORY_ENTRY);
+
+        PhMappedImageProbe(
+            MappedImage,
+            PTR_ADD_OFFSET(Directory, sizeof(IMAGE_RESOURCE_DIRECTORY)),
+            entriesSize
+            );
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+
+    // The entry array must also stay within the resource data directory region.
+
+    if (
+        (ULONG_PTR)PTR_ADD_OFFSET(Directory, sizeof(IMAGE_RESOURCE_DIRECTORY) + entriesSize) >
+        (ULONG_PTR)PTR_ADD_OFFSET(ResourceDirectory, DirectorySize)
+        )
+    {
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    *EntryCount = count;
+
+    return STATUS_SUCCESS;
+}
+
+/**
+ * Validates the name string referenced by a resource directory entry.
+ *
+ * \param MappedImage The mapped image.
+ * \param ResourceDirectory The root resource directory.
+ * \param DirectorySize The size of the resource data directory (IMAGE_DIRECTORY_ENTRY_RESOURCE).
+ * \param Entry The directory entry whose name string is validated.
+ * \return NTSTATUS Successful or errant status.
+ */
+static NTSTATUS PhpProbeMappedImageResourceEntryString(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ PIMAGE_RESOURCE_DIRECTORY ResourceDirectory,
+    _In_ ULONG DirectorySize,
+    _In_ PIMAGE_RESOURCE_DIRECTORY_ENTRY Entry
+    )
+{
+    PIMAGE_RESOURCE_DIR_STRING_U resourceString;
+
+    if (!Entry->NameIsString)
+        return STATUS_SUCCESS;
+
+    if (
+        Entry->NameOffset > DirectorySize ||
+        DirectorySize - Entry->NameOffset < sizeof(IMAGE_RESOURCE_DIR_STRING_U)
+        )
+    {
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    resourceString = PTR_ADD_OFFSET(ResourceDirectory, Entry->NameOffset);
+
+    __try
+    {
+        PhMappedImageProbe(MappedImage, resourceString, sizeof(IMAGE_RESOURCE_DIR_STRING_U));
+        PhMappedImageProbe(
+            MappedImage,
+            resourceString,
+            FIELD_OFFSET(IMAGE_RESOURCE_DIR_STRING_U, NameString) +
+            (SIZE_T)resourceString->Length * sizeof(WCHAR)
+            );
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/**
+ * Validates the resource data entry referenced by a leaf directory entry.
+ *
+ * \param MappedImage The mapped image.
+ * \param ResourceDirectory The root resource directory.
+ * \param DirectorySize The size of the resource data directory (IMAGE_DIRECTORY_ENTRY_RESOURCE).
+ * \param OffsetToData The offset (from the root directory) of the data entry.
+ * \param DataEntry A variable that receives the validated data entry pointer.
+ * \return NTSTATUS Successful or errant status.
+ */
+static NTSTATUS PhpProbeMappedImageResourceDataEntry(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ PIMAGE_RESOURCE_DIRECTORY ResourceDirectory,
+    _In_ ULONG DirectorySize,
+    _In_ ULONG OffsetToData,
+    _Out_ PIMAGE_RESOURCE_DATA_ENTRY* DataEntry
+    )
+{
+    PIMAGE_RESOURCE_DATA_ENTRY dataEntry;
+
+    if (
+        OffsetToData > DirectorySize ||
+        DirectorySize - OffsetToData < sizeof(IMAGE_RESOURCE_DATA_ENTRY)
+        )
+    {
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    dataEntry = PTR_ADD_OFFSET(ResourceDirectory, OffsetToData);
+
+    __try
+    {
+        PhMappedImageProbe(MappedImage, dataEntry, sizeof(IMAGE_RESOURCE_DATA_ENTRY));
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+
+    *DataEntry = dataEntry;
+
+    return STATUS_SUCCESS;
+}
+
+/**
+ * Resolves the bytes a resource data entry points at.
+ *
+ * \param MappedImage The mapped image.
+ * \param DataEntry The resource data entry.
+ * \param ResourceLength A variable which receives the length of the resource.
+ * \param ResourceBuffer A variable which receives a pointer to the resource.
+ * \return NTSTATUS Successful or errant status.
+ * \remarks Both the offset and the size come from the image, so the span they describe is checked
+ * against the view before either is handed back. Neither output is written unless both hold.
+ */
+static NTSTATUS PhpGetMappedImageResourceData(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ PIMAGE_RESOURCE_DATA_ENTRY DataEntry,
+    _Out_opt_ ULONG* ResourceLength,
+    _Out_opt_ PVOID* ResourceBuffer
+    )
+{
+    NTSTATUS status;
+    PVOID buffer;
+    ULONG_PTR offset;
+    ULONG_PTR end;
+
+    status = PhMappedImageRvaToVa(MappedImage, DataEntry->OffsetToData, &buffer);
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    offset = (ULONG_PTR)PTR_SUB_OFFSET(buffer, MappedImage->ViewBase);
+
+    status = RtlULongPtrAdd(offset, DataEntry->Size, &end);
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (end > MappedImage->ViewSize)
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    if (ResourceLength)
+        *ResourceLength = DataEntry->Size;
+    if (ResourceBuffer)
+        *ResourceBuffer = buffer;
+
+    return STATUS_SUCCESS;
+}
+
+/**
+ * Searches a resource directory for a given name or ID using binary search.
+ *
+ * \param MappedImage The MappedImage parameter.
+ * \param ResourceDirectory The root resource directory.
+ * \param DirectorySize The size of the resource data directory (IMAGE_DIRECTORY_ENTRY_RESOURCE).
+ * \param SearchDirectory The directory to search in.
+ * \param Name The Name parameter (ID or string).
+ * \param Entry A pointer to a variable that receives the directory entry.
+ * \return NTSTATUS Successful or errant status.
+ */
+static NTSTATUS PhpSearchMappedImageResourceDirectory(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ PIMAGE_RESOURCE_DIRECTORY ResourceDirectory,
+    _In_ ULONG DirectorySize,
+    _In_ PIMAGE_RESOURCE_DIRECTORY SearchDirectory,
+    _In_ PCWSTR Name,
+    _Out_ PIMAGE_RESOURCE_DIRECTORY_ENTRY* Entry
+    )
+{
+    PIMAGE_RESOURCE_DIRECTORY_ENTRY entries;
+    LONG low;
+    LONG high;
+    LONG i;
+
+    entries = PTR_ADD_OFFSET(SearchDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
+
+    if (IS_INTRESOURCE(Name))
+    {
+        USHORT id = PtrToUshort(Name);
+
+        low = SearchDirectory->NumberOfNamedEntries;
+        high = (LONG)(SearchDirectory->NumberOfNamedEntries + SearchDirectory->NumberOfIdEntries) - 1;
+
+        while (low <= high)
+        {
+            i = (low + high) / 2;
+
+            if (id == entries[i].Id)
+            {
+                *Entry = &entries[i];
+                return STATUS_SUCCESS;
+            }
+            else if (id < entries[i].Id)
+            {
+                high = i - 1;
+            }
+            else
+            {
+                low = i + 1;
+            }
+        }
+    }
+    else
+    {
+        PH_STRINGREF string1;
+        PH_STRINGREF string2;
+
+        PhInitializeStringRefLongHint(&string1, Name);
+
+        low = 0;
+        high = (LONG)SearchDirectory->NumberOfNamedEntries - 1;
+
+        while (low <= high)
+        {
+            PIMAGE_RESOURCE_DIR_STRING_U resourceString;
+            INT comparison;
+
+            i = (low + high) / 2;
+
+            if (!entries[i].NameIsString)
+            {
+                // This should not happen in a valid PE file for the named entries section.
+                high = i - 1;
+                continue;
+            }
+
+            if (!NT_SUCCESS(PhpProbeMappedImageResourceEntryString(
+                MappedImage,
+                ResourceDirectory,
+                DirectorySize,
+                &entries[i]
+                )))
+            {
+                // The name string points outside the resource directory; skip this entry.
+                high = i - 1;
+                continue;
+            }
+
+            resourceString = PTR_ADD_OFFSET(ResourceDirectory, entries[i].NameOffset);
+            string2.Buffer = resourceString->NameString;
+            string2.Length = resourceString->Length * sizeof(WCHAR);
+
+            comparison = PhCompareStringRef(&string1, &string2, TRUE);
+
+            if (comparison == 0)
+            {
+                *Entry = &entries[i];
+                return STATUS_SUCCESS;
+            }
+            else if (comparison < 0)
+            {
+                high = i - 1;
+            }
+            else
+            {
+                low = i + 1;
+            }
+        }
+    }
+
+    return STATUS_RESOURCE_NAME_NOT_FOUND;
 }
 
 /**
@@ -3424,14 +4246,14 @@ NTSTATUS PhGetMappedImageResources(
     if (!NT_SUCCESS(status))
         return status;
 
-    resourceDirectory = PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         dataDirectory->VirtualAddress,
-        NULL
+        &resourceDirectory
         );
 
-    if (!resourceDirectory)
-        return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(status))
+        return status;
 
     __try
     {
@@ -3444,10 +4266,22 @@ NTSTATUS PhGetMappedImageResources(
 
     // NOTE: We can't use LdrEnumResources here because we're using an image mapped with SEC_COMMIT.
 
+    // Validate the root directory and its entry array against the mapped view.
+
+    status = PhpProbeMappedImageResourceDirectory(
+        MappedImage,
+        resourceDirectory,
+        dataDirectory->Size,
+        resourceDirectory,
+        &resourceTypeCount
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
     // Do a scan to determine how many resources there are.
 
     resourceType = PTR_ADD_OFFSET(resourceDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
-    resourceTypeCount = resourceDirectory->NumberOfNamedEntries + resourceDirectory->NumberOfIdEntries;
 
     for (ULONG i = 0; i < resourceTypeCount; ++i, ++resourceType)
     {
@@ -3455,8 +4289,19 @@ NTSTATUS PhGetMappedImageResources(
             continue; // return STATUS_RESOURCE_TYPE_NOT_FOUND;
 
         nameDirectory = PTR_ADD_OFFSET(resourceDirectory, resourceType->OffsetToDirectory);
+
+        if (!NT_SUCCESS(PhpProbeMappedImageResourceDirectory(
+            MappedImage,
+            resourceDirectory,
+            dataDirectory->Size,
+            nameDirectory,
+            &resourceNameCount
+            )))
+        {
+            continue;
+        }
+
         resourceName = PTR_ADD_OFFSET(nameDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
-        resourceNameCount = nameDirectory->NumberOfNamedEntries + nameDirectory->NumberOfIdEntries;
 
         for (ULONG j = 0; j < resourceNameCount; ++j, ++resourceName)
         {
@@ -3464,8 +4309,19 @@ NTSTATUS PhGetMappedImageResources(
                 continue; // return STATUS_RESOURCE_NAME_NOT_FOUND;
 
             languageDirectory = PTR_ADD_OFFSET(resourceDirectory, resourceName->OffsetToDirectory);
+
+            if (!NT_SUCCESS(PhpProbeMappedImageResourceDirectory(
+                MappedImage,
+                resourceDirectory,
+                dataDirectory->Size,
+                languageDirectory,
+                &resourceLanguageCount
+                )))
+            {
+                continue;
+            }
+
             resourceLanguage = PTR_ADD_OFFSET(languageDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
-            resourceLanguageCount = languageDirectory->NumberOfNamedEntries + languageDirectory->NumberOfIdEntries;
 
             for (ULONG k = 0; k < resourceLanguageCount; ++k, ++resourceLanguage)
             {
@@ -3487,7 +4343,6 @@ NTSTATUS PhGetMappedImageResources(
     // Enumerate the resources adding them into our buffer.
 
     resourceType = PTR_ADD_OFFSET(resourceDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
-    resourceTypeCount = resourceDirectory->NumberOfNamedEntries + resourceDirectory->NumberOfIdEntries;
 
     for (ULONG i = 0; i < resourceTypeCount; ++i, ++resourceType)
     {
@@ -3495,8 +4350,31 @@ NTSTATUS PhGetMappedImageResources(
             continue;
 
         nameDirectory = PTR_ADD_OFFSET(resourceDirectory, resourceType->OffsetToDirectory);
+
+        if (!NT_SUCCESS(PhpProbeMappedImageResourceDirectory(
+            MappedImage,
+            resourceDirectory,
+            dataDirectory->Size,
+            nameDirectory,
+            &resourceNameCount
+            )))
+        {
+            continue;
+        }
+
+        // Validate the type name string before NAME_FROM_RESOURCE_ENTRY dereferences it.
+
+        if (!NT_SUCCESS(PhpProbeMappedImageResourceEntryString(
+            MappedImage,
+            resourceDirectory,
+            dataDirectory->Size,
+            resourceType
+            )))
+        {
+            continue;
+        }
+
         resourceName = PTR_ADD_OFFSET(nameDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
-        resourceNameCount = nameDirectory->NumberOfNamedEntries + nameDirectory->NumberOfIdEntries;
 
         for (ULONG j = 0; j < resourceNameCount; ++j, ++resourceName)
         {
@@ -3504,8 +4382,29 @@ NTSTATUS PhGetMappedImageResources(
                 continue;
 
             languageDirectory = PTR_ADD_OFFSET(resourceDirectory, resourceName->OffsetToDirectory);
+
+            if (!NT_SUCCESS(PhpProbeMappedImageResourceDirectory(
+                MappedImage,
+                resourceDirectory,
+                dataDirectory->Size,
+                languageDirectory,
+                &resourceLanguageCount
+                )))
+            {
+                continue;
+            }
+
+            if (!NT_SUCCESS(PhpProbeMappedImageResourceEntryString(
+                MappedImage,
+                resourceDirectory,
+                dataDirectory->Size,
+                resourceName
+                )))
+            {
+                continue;
+            }
+
             resourceLanguage = PTR_ADD_OFFSET(languageDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
-            resourceLanguageCount = languageDirectory->NumberOfNamedEntries + languageDirectory->NumberOfIdEntries;
 
             for (ULONG k = 0; k < resourceLanguageCount; ++k, ++resourceLanguage)
             {
@@ -3514,7 +4413,26 @@ NTSTATUS PhGetMappedImageResources(
                 if (resourceLanguage->DataIsDirectory)
                     continue;
 
-                resourceData = PTR_ADD_OFFSET(resourceDirectory, resourceLanguage->OffsetToData);
+                if (!NT_SUCCESS(PhpProbeMappedImageResourceEntryString(
+                    MappedImage,
+                    resourceDirectory,
+                    dataDirectory->Size,
+                    resourceLanguage
+                    )))
+                {
+                    continue;
+                }
+
+                if (!NT_SUCCESS(PhpProbeMappedImageResourceDataEntry(
+                    MappedImage,
+                    resourceDirectory,
+                    dataDirectory->Size,
+                    resourceLanguage->OffsetToData,
+                    &resourceData
+                    )))
+                {
+                    continue;
+                }
 
                 {
                     PH_IMAGE_RESOURCE_ENTRY entry;
@@ -3525,7 +4443,7 @@ NTSTATUS PhGetMappedImageResources(
                     entry.Offset = resourceData->OffsetToData;
                     entry.Size = resourceData->Size;
                     entry.CodePage = resourceData->CodePage;
-                    //entry.Data = PhMappedImageRvaToVa(MappedImage, resourceData->OffsetToData, NULL);
+                    //PhMappedImageRvaToVa(MappedImage, resourceData->OffsetToData, &entry.Data);
 
                     PhAddItemArray(&resourceArray, &entry);
                 }
@@ -3585,14 +4503,13 @@ NTSTATUS PhGetMappedImageResource(
     if (!NT_SUCCESS(status))
         return status;
 
-    resourceDirectory = PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         dataDirectory->VirtualAddress,
-        NULL
-        );
+        &resourceDirectory);
 
-    if (!resourceDirectory)
-        return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(status))
+        return status;
 
     __try
     {
@@ -3603,8 +4520,18 @@ NTSTATUS PhGetMappedImageResource(
         return GetExceptionCode();
     }
 
+    status = PhpProbeMappedImageResourceDirectory(
+        MappedImage,
+        resourceDirectory,
+        dataDirectory->Size,
+        resourceDirectory,
+        &resourceTypeCount
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
     resourceType = PTR_ADD_OFFSET(resourceDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
-    resourceTypeCount = resourceDirectory->NumberOfNamedEntries + resourceDirectory->NumberOfIdEntries;
 
     for (ULONG i = 0; i < resourceTypeCount; ++i, ++resourceType)
     {
@@ -3612,8 +4539,19 @@ NTSTATUS PhGetMappedImageResource(
             continue;
 
         nameDirectory = PTR_ADD_OFFSET(resourceDirectory, resourceType->OffsetToDirectory);
+
+        if (!NT_SUCCESS(PhpProbeMappedImageResourceDirectory(
+            MappedImage,
+            resourceDirectory,
+            dataDirectory->Size,
+            nameDirectory,
+            &resourceNameCount
+            )))
+        {
+            continue;
+        }
+
         resourceName = PTR_ADD_OFFSET(nameDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
-        resourceNameCount = nameDirectory->NumberOfNamedEntries + nameDirectory->NumberOfIdEntries;
 
         for (ULONG j = 0; j < resourceNameCount; ++j, ++resourceName)
         {
@@ -3621,8 +4559,19 @@ NTSTATUS PhGetMappedImageResource(
                 continue;
 
             languageDirectory = PTR_ADD_OFFSET(resourceDirectory, resourceName->OffsetToDirectory);
+
+            if (!NT_SUCCESS(PhpProbeMappedImageResourceDirectory(
+                MappedImage,
+                resourceDirectory,
+                dataDirectory->Size,
+                languageDirectory,
+                &resourceLanguageCount
+                )))
+            {
+                continue;
+            }
+
             resourceLanguage = PTR_ADD_OFFSET(languageDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
-            resourceLanguageCount = languageDirectory->NumberOfNamedEntries + languageDirectory->NumberOfIdEntries;
 
             for (ULONG k = 0; k < resourceLanguageCount; ++k, ++resourceLanguage)
             {
@@ -3646,6 +4595,16 @@ NTSTATUS PhGetMappedImageResource(
 
                     if (!resourceType->NameIsString)
                         continue;
+
+                    if (!NT_SUCCESS(PhpProbeMappedImageResourceEntryString(
+                        MappedImage,
+                        resourceDirectory,
+                        dataDirectory->Size,
+                        resourceType
+                        )))
+                    {
+                        continue;
+                    }
 
                     resourceString = PTR_ADD_OFFSET(resourceDirectory, resourceType->NameOffset);
                     string1.Buffer = resourceString->NameString;
@@ -3672,6 +4631,16 @@ NTSTATUS PhGetMappedImageResource(
                     if (!resourceName->NameIsString)
                         continue;
 
+                    if (!NT_SUCCESS(PhpProbeMappedImageResourceEntryString(
+                        MappedImage,
+                        resourceDirectory,
+                        dataDirectory->Size,
+                        resourceName
+                        )))
+                    {
+                        continue;
+                    }
+
                     resourceString = PTR_ADD_OFFSET(resourceDirectory, resourceName->NameOffset);
                     string1.Buffer = resourceString->NameString;
                     string1.Length = resourceString->Length * sizeof(WCHAR);
@@ -3689,24 +4658,212 @@ NTSTATUS PhGetMappedImageResource(
                         continue;
                 }
 
-                resourceData = PTR_ADD_OFFSET(resourceDirectory, resourceLanguage->OffsetToData);
-
-                if (ResourceLength)
+                if (!NT_SUCCESS(PhpProbeMappedImageResourceDataEntry(
+                    MappedImage,
+                    resourceDirectory,
+                    dataDirectory->Size,
+                    resourceLanguage->OffsetToData,
+                    &resourceData
+                    )))
                 {
-                    *ResourceLength = resourceData->Size;
+                    continue;
                 }
 
-                if (ResourceBuffer)
-                {
-                    *ResourceBuffer = PhMappedImageRvaToVa(MappedImage, resourceData->OffsetToData, NULL);
-                }
-
-                return STATUS_SUCCESS;
+                return PhpGetMappedImageResourceData(
+                    MappedImage,
+                    resourceData,
+                    ResourceLength,
+                    ResourceBuffer
+                    );
             }
         }
     }
 
     return STATUS_UNSUCCESSFUL;
+}
+
+/**
+ * Gets mapped image resource using binary search.
+ *
+ * \param MappedImage The MappedImage parameter.
+ * \param Name The Name parameter.
+ * \param Type The Type parameter.
+ * \param Language The Language parameter.
+ * \param ResourceLength The ResourceLength parameter.
+ * \param ResourceBuffer The ResourceBuffer parameter.
+ * \return NTSTATUS Successful or errant status.
+ */
+NTSTATUS PhGetMappedImageResourceBinarySearch(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ PCWSTR Name,
+    _In_ PCWSTR Type,
+    _In_opt_ USHORT Language,
+    _Out_opt_ PULONG ResourceLength,
+    _Out_opt_ PVOID* ResourceBuffer
+    )
+{
+    NTSTATUS status;
+    PIMAGE_DATA_DIRECTORY dataDirectory;
+    PIMAGE_RESOURCE_DIRECTORY resourceDirectory;
+    PIMAGE_RESOURCE_DIRECTORY nameDirectory;
+    PIMAGE_RESOURCE_DIRECTORY languageDirectory;
+    PIMAGE_RESOURCE_DIRECTORY_ENTRY resourceType;
+    PIMAGE_RESOURCE_DIRECTORY_ENTRY resourceName;
+    PIMAGE_RESOURCE_DIRECTORY_ENTRY resourceLanguage;
+    ULONG resourceTypeCount;
+    ULONG resourceNameCount;
+    ULONG resourceLanguageCount;
+
+    // Get a pointer to the resource directory.
+
+    status = PhGetMappedImageDataDirectory(
+        MappedImage,
+        IMAGE_DIRECTORY_ENTRY_RESOURCE,
+        &dataDirectory
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = PhMappedImageRvaToVa(
+        MappedImage,
+        dataDirectory->VirtualAddress,
+        &resourceDirectory);
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    __try
+    {
+        PhMappedImageProbe(MappedImage, resourceDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+
+    // Level 1: Type
+    status = PhpProbeMappedImageResourceDirectory(
+        MappedImage,
+        resourceDirectory,
+        dataDirectory->Size,
+        resourceDirectory,
+        &resourceTypeCount
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = PhpSearchMappedImageResourceDirectory(
+        MappedImage,
+        resourceDirectory,
+        dataDirectory->Size,
+        resourceDirectory,
+        Type,
+        &resourceType
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (!resourceType->DataIsDirectory)
+        return STATUS_RESOURCE_TYPE_NOT_FOUND;
+
+    // Level 2: Name
+    nameDirectory = PTR_ADD_OFFSET(resourceDirectory, resourceType->OffsetToDirectory);
+
+    status = PhpProbeMappedImageResourceDirectory(
+        MappedImage,
+        resourceDirectory,
+        dataDirectory->Size,
+        nameDirectory,
+        &resourceNameCount
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = PhpSearchMappedImageResourceDirectory(
+        MappedImage,
+        resourceDirectory,
+        dataDirectory->Size,
+        nameDirectory,
+        Name,
+        &resourceName
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (!resourceName->DataIsDirectory)
+        return STATUS_RESOURCE_NAME_NOT_FOUND;
+
+    // Level 3: Language
+    languageDirectory = PTR_ADD_OFFSET(resourceDirectory, resourceName->OffsetToDirectory);
+
+    status = PhpProbeMappedImageResourceDirectory(
+        MappedImage,
+        resourceDirectory,
+        dataDirectory->Size,
+        languageDirectory,
+        &resourceLanguageCount
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (Language)
+    {
+        status = PhpSearchMappedImageResourceDirectory(
+            MappedImage,
+            resourceDirectory,
+            dataDirectory->Size,
+            languageDirectory,
+            UlongToPtr(Language),
+            &resourceLanguage
+            );
+
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    else
+    {
+        // Use the first available language if none specified.
+        PIMAGE_RESOURCE_DIRECTORY_ENTRY entries;
+        entries = PTR_ADD_OFFSET(languageDirectory, sizeof(IMAGE_RESOURCE_DIRECTORY));
+
+        if (resourceLanguageCount == 0)
+            return STATUS_RESOURCE_LANG_NOT_FOUND;
+
+        resourceLanguage = &entries[0];
+    }
+
+    if (resourceLanguage->DataIsDirectory)
+        return STATUS_RESOURCE_DATA_NOT_FOUND;
+
+    {
+        PIMAGE_RESOURCE_DATA_ENTRY resourceData;
+
+        status = PhpProbeMappedImageResourceDataEntry(
+            MappedImage,
+            resourceDirectory,
+            dataDirectory->Size,
+            resourceLanguage->OffsetToData,
+            &resourceData
+            );
+
+        if (!NT_SUCCESS(status))
+            return status;
+
+        status = PhpGetMappedImageResourceData(
+            MappedImage,
+            resourceData,
+            ResourceLength,
+            ResourceBuffer
+            );
+    }
+
+    return status;
 }
 
 /**
@@ -3731,7 +4888,6 @@ NTSTATUS PhGetMappedImageResourceIndex(
 {
     ULONG resourceIndex;
     ULONG resourceCount;
-    PVOID resourceBuffer;
     PIMAGE_RESOURCE_DIRECTORY nameDirectory;
     PIMAGE_RESOURCE_DIRECTORY languageDirectory;
     PIMAGE_RESOURCE_DIRECTORY_ENTRY resourceType;
@@ -3795,15 +4951,8 @@ NTSTATUS PhGetMappedImageResourceIndex(
     if (!resourceData)
         return STATUS_RESOURCE_DATA_NOT_FOUND;
 
-    resourceBuffer = PhMappedImageRvaToVa(MappedImage, resourceData->OffsetToData, NULL);
-
-    if (!resourceBuffer)
+    if (!NT_SUCCESS(PhpGetMappedImageResourceData(MappedImage, resourceData, ResourceLength, ResourceBuffer)))
         return STATUS_RESOURCE_DATA_NOT_FOUND;
-
-    if (ResourceLength)
-        *ResourceLength = resourceData->Size;
-    if (ResourceBuffer)
-        *ResourceBuffer = resourceBuffer;
 
     // if (LDR_IS_IMAGEMAPPING(ImageBaseAddress))
     // PhLoaderEntryImageRvaToVa(ImageBaseAddress, resourceData->OffsetToData, resourceBuffer);
@@ -3840,14 +4989,13 @@ NTSTATUS PhGetMappedImageTlsCallbackDirectory32(
     if (!NT_SUCCESS(status))
         return status;
 
-    tlsDirectory = PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         dataDirectory->VirtualAddress,
-        NULL
-        );
+        &tlsDirectory);
 
-    if (!tlsDirectory)
-        return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(status))
+        return status;
 
     __try
     {
@@ -3866,10 +5014,8 @@ NTSTATUS PhGetMappedImageTlsCallbackDirectory32(
     else
         tlsCallbacksOffset = 0;
 
-    //TlsCallbacks->CallbackIndexes = PhMappedImageRvaToVa(MappedImage, PtrToUlong(PTR_SUB_OFFSET(tlsDirectory->AddressOfIndex, tlsCallbacksOffset)), NULL);
-    TlsCallbacks->CallbackAddress = PhMappedImageRvaToVa(MappedImage, (tlsDirectory->AddressOfCallBacks - tlsCallbacksOffset), NULL);
-
-    if (TlsCallbacks->CallbackAddress)
+    //PhMappedImageRvaToVa(MappedImage, PtrToUlong(PTR_SUB_OFFSET(tlsDirectory->AddressOfIndex, tlsCallbacksOffset)), &TlsCallbacks->CallbackIndexes);
+    if (NT_SUCCESS(PhMappedImageRvaToVa(MappedImage, (tlsDirectory->AddressOfCallBacks - tlsCallbacksOffset), &TlsCallbacks->CallbackAddress)))
         return STATUS_SUCCESS;
 
     return STATUS_INVALID_PARAMETER;
@@ -3903,14 +5049,13 @@ NTSTATUS PhGetMappedImageTlsCallbackDirectory64(
     if (!NT_SUCCESS(status))
         return status;
 
-    tlsDirectory = PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         dataDirectory->VirtualAddress,
-        NULL
-        );
+        &tlsDirectory);
 
-    if (!tlsDirectory)
-        return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(status))
+        return status;
 
     __try
     {
@@ -3929,10 +5074,8 @@ NTSTATUS PhGetMappedImageTlsCallbackDirectory64(
     else
         tlsCallbacksOffset = 0;
 
-    //TlsCallbacks->CallbackIndexes = PhMappedImageRvaToVa(MappedImage, PtrToUlong(PTR_SUB_OFFSET(tlsDirectory->AddressOfIndex, tlsCallbacksOffset)), NULL);
-    TlsCallbacks->CallbackAddress = PhMappedImageRvaToVa(MappedImage, PtrToUlong(PTR_SUB_OFFSET(tlsDirectory->AddressOfCallBacks, tlsCallbacksOffset)), NULL);
-
-    if (TlsCallbacks->CallbackAddress)
+    //PhMappedImageRvaToVa(MappedImage, PtrToUlong(PTR_SUB_OFFSET(tlsDirectory->AddressOfIndex, tlsCallbacksOffset)), &TlsCallbacks->CallbackIndexes);
+    if (NT_SUCCESS(PhMappedImageRvaToVa(MappedImage, PtrToUlong(PTR_SUB_OFFSET(tlsDirectory->AddressOfCallBacks, tlsCallbacksOffset)), &TlsCallbacks->CallbackAddress)))
         return STATUS_SUCCESS;
 
     return STATUS_INVALID_PARAMETER;
@@ -3964,23 +5107,38 @@ NTSTATUS PhGetMappedImageTlsCallbacks(
     if (!NT_SUCCESS(status))
         return status;
 
-    // Do a scan to determine how many callbacks there are.
+    // Do a scan to determine how many callbacks there are. The callback array is scanned until a
+    // zero terminator, but a malformed image can place the array near the end of the mapping without
+    // a terminator; bound the scan by the mapped view to avoid an out-of-bounds read (and guard with
+    // SEH as defense-in-depth, matching the other parsers in this file).
 
     if (TlsCallbacks->CallbackAddress)
     {
-        if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
-        {
-            PULONG array = (PULONG)(PULONG_PTR)TlsCallbacks->CallbackAddress;
+        ULONG_PTR viewEnd = (ULONG_PTR)MappedImage->ViewBase + MappedImage->ViewSize;
+        ULONG_PTR callbackAddress = (ULONG_PTR)TlsCallbacks->CallbackAddress;
 
-            for (ULONG i = 0; array[i]; i++)
-                count++;
+        __try
+        {
+            if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+            {
+                PULONG array = (PULONG)(PULONG_PTR)TlsCallbacks->CallbackAddress;
+                ULONG_PTR maxCount = callbackAddress < viewEnd ? (viewEnd - callbackAddress) / sizeof(ULONG) : 0;
+
+                for (ULONG i = 0; i < maxCount && array[i]; i++)
+                    count++;
+            }
+            else
+            {
+                PULONGLONG array = (PULONGLONG)(PULONG_PTR)TlsCallbacks->CallbackAddress;
+                ULONG_PTR maxCount = callbackAddress < viewEnd ? (viewEnd - callbackAddress) / sizeof(ULONGLONG) : 0;
+
+                for (ULONG i = 0; i < maxCount && array[i]; i++)
+                    count++;
+            }
         }
-        else
+        __except (EXCEPTION_EXECUTE_HANDLER)
         {
-            PULONGLONG array = (PULONGLONG)(PULONG_PTR)TlsCallbacks->CallbackAddress;
-
-            for (ULONG i = 0; array[i]; i++)
-                count++;
+            return GetExceptionCode();
         }
     }
 
@@ -4219,7 +5377,7 @@ NTSTATUS PhGetMappedImageProdIdHeader(
                 return GetExceptionCode();
             }
 
-            richHeaderContentBuffer = PhAllocateZero(richHeaderContentLength);
+            richHeaderContentBuffer = PhAllocateZeroSafe(richHeaderContentLength);
 
             if (!richHeaderContentBuffer)
             {
@@ -4623,14 +5781,13 @@ NTSTATUS PhGetMappedImageDebug(
     if (!NT_SUCCESS(status))
         return status;
 
-    debugDirectory = PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         dataDirectory->VirtualAddress,
-        NULL
-        );
+        &debugDirectory);
 
-    if (!debugDirectory)
-        return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(status))
+        return status;
 
     __try
     {
@@ -4679,7 +5836,7 @@ NTSTATUS PhGetMappedImageDebug(
     Debug->MappedImage = MappedImage;
     Debug->DataDirectory = dataDirectory;
     Debug->DebugDirectory = debugDirectory;
-    Debug->NumberOfEntries = currentCount;
+    Debug->NumberOfEntries = (ULONG)PhFinalArrayCount(&debugEntryArray);
     Debug->DebugEntries = PhFinalArrayItems(&debugEntryArray);
 
     return status;
@@ -4717,14 +5874,13 @@ NTSTATUS PhGetMappedImageDebugEntryByType(
     if (!NT_SUCCESS(status))
         return status;
 
-    debugDirectory = PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         dataDirectory->VirtualAddress,
-        NULL
-        );
+        &debugDirectory);
 
-    if (!debugDirectory)
-        return STATUS_UNSUCCESSFUL;
+    if (!NT_SUCCESS(status))
+        return status;
 
     __try
     {
@@ -4785,7 +5941,7 @@ NTSTATUS PhGetMappedImageEhCont32(
     if (!RTL_CONTAINS_FIELD(config32, config32->Size, GuardEHContinuationCount))
         return STATUS_INVALID_VIEW_SIZE;
 
-    EhContConfig->EhContTable = PhMappedImageVaToVa(MappedImage, config32->GuardEHContinuationTable, NULL);
+    PhMappedImageVaToVa(MappedImage, config32->GuardEHContinuationTable, &EhContConfig->EhContTable, NULL);
     EhContConfig->NumberOfEhContEntries = config32->GuardEHContinuationCount;
 
     // taken from nt!RtlGuardRestoreContext
@@ -4832,13 +5988,16 @@ NTSTATUS PhGetMappedImageEhCont64(
     if (!RTL_CONTAINS_FIELD(config64, config64->Size, GuardEHContinuationCount))
         return STATUS_INVALID_VIEW_SIZE;
 
-    EhContConfig->EhContTable = PhMappedImageVaToVa(MappedImage, config64->GuardEHContinuationTable, NULL);
+    // nt!RtlGuardRestoreContext
     EhContConfig->NumberOfEhContEntries = config64->GuardEHContinuationCount;
-
-    // taken from nt!RtlGuardRestoreContext
     EhContConfig->EntrySize = ((config64->GuardFlags & IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK) >> IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT) + sizeof(ULONG);
 
-    if (EhContConfig->EhContTable && EhContConfig->NumberOfEhContEntries)
+    if (EhContConfig->NumberOfEhContEntries && NT_SUCCESS(PhMappedImageVaToVa(
+        MappedImage,
+        (ULONG_PTR)config64->GuardEHContinuationTable,
+        &EhContConfig->EhContTable,
+        NULL
+        )) && EhContConfig->EhContTable)
     {
         __try
         {
@@ -4879,7 +6038,6 @@ NTSTATUS PhGetMappedImageEhCont(
     }
 }
 
-_Success_(return)
 /**
  * Gets mapped image pogo entry by name.
  *
@@ -4889,26 +6047,27 @@ _Success_(return)
  * \param DataBuffer The DataBuffer parameter.
  * \return BOOLEAN TRUE if successful; otherwise, FALSE.
  */
-BOOLEAN PhGetMappedImagePogoEntryByName(
+NTSTATUS PhGetMappedImagePogoEntryByName(
     _In_ PPH_MAPPED_IMAGE MappedImage,
     _In_ PCSTR Name,
     _Out_opt_ ULONG* DataLength,
     _Out_opt_ PVOID* DataBuffer
     )
 {
+    NTSTATUS status;
     ULONG debugEntryLength;
     PIMAGE_DEBUG_POGO_SIGNATURE debugEntry;
     PIMAGE_DEBUG_POGO_ENTRY debugPogoEntry;
 
-    if (!NT_SUCCESS(PhGetMappedImageDebugEntryByType(
+    status = PhGetMappedImageDebugEntryByType(
         MappedImage,
         IMAGE_DEBUG_TYPE_POGO,
         &debugEntryLength,
         &debugEntry
-        )))
-    {
-        return FALSE;
-    }
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
 
     __try
     {
@@ -4916,14 +6075,20 @@ BOOLEAN PhGetMappedImagePogoEntryByName(
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
-        return FALSE;
+        return GetExceptionCode();
     }
 
-    if (debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_LTCG && debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGI && debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGO && debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGU && debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_SPGO)
+    if (
+        debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_LTCG &&
+        debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGI &&
+        debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGO &&
+        debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGU &&
+        debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_SPGO
+        )
     {
         // The signature can be zero but still contain valid entries.
         if (!(debugEntry->Signature == 0 && debugEntryLength > sizeof(IMAGE_DEBUG_POGO_SIGNATURE)))
-            return FALSE;
+            return STATUS_FAIL_CHECK;
     }
 
     debugPogoEntry = PTR_ADD_OFFSET(debugEntry, sizeof(IMAGE_DEBUG_POGO_SIGNATURE));
@@ -4936,7 +6101,7 @@ BOOLEAN PhGetMappedImagePogoEntryByName(
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
-            return FALSE;
+            return GetExceptionCode();
         }
 
         if (!(debugPogoEntry->Rva && debugPogoEntry->Size))
@@ -4954,13 +6119,13 @@ BOOLEAN PhGetMappedImagePogoEntryByName(
                 *DataBuffer = PTR_ADD_OFFSET(MappedImage->ViewBase, debugPogoEntry->Rva);
             }
 
-            return TRUE;
+            return STATUS_SUCCESS;
         }
 
-        debugPogoEntry = PTR_ADD_OFFSET(debugPogoEntry, ALIGN_UP(UFIELD_OFFSET(IMAGE_DEBUG_POGO_ENTRY, Name) + strlen(debugPogoEntry->Name) + sizeof(ANSI_NULL), ULONG));
+        debugPogoEntry = PTR_ADD_OFFSET(debugPogoEntry, ALIGN_UP(UFIELD_OFFSET(IMAGE_DEBUG_POGO_ENTRY, Name) + PhCountBytesZ(debugPogoEntry->Name) + sizeof(ANSI_NULL), ULONG));
     }
 
-    return FALSE;
+    return STATUS_NOT_FOUND;
 }
 
 /**
@@ -5000,7 +6165,13 @@ NTSTATUS PhGetMappedImagePogo(
         return GetExceptionCode();
     }
 
-    if (debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_LTCG && debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGI && debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGO && debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGU && debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_SPGO)
+    if (
+        debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_LTCG &&
+        debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGI &&
+        debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGO &&
+        debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_PGU &&
+        debugEntry->Signature != IMAGE_DEBUG_POGO_SIGNATURE_SPGO
+        )
     {
         // The signature can be zero but still contain valid entries.
         if (!(debugEntry->Signature == 0 && debugEntryLength > sizeof(IMAGE_DEBUG_POGO_SIGNATURE)))
@@ -5048,7 +6219,8 @@ NTSTATUS PhGetMappedImagePogo(
             memset(entry.Name, ANSI_NULL, sizeof(entry.Name));
             entry.Rva = debugPogoEntry->Rva;
             entry.Size = debugPogoEntry->Size;
-            entry.Data = PhMappedImageRvaToVa(MappedImage, debugPogoEntry->Rva, NULL);
+            if (!NT_SUCCESS(PhMappedImageRvaToVa(MappedImage, debugPogoEntry->Rva, &entry.Data)))
+                entry.Data = NULL;
 
             PhCopyStringZFromUtf8(
                 debugPogoEntry->Name,
@@ -5100,14 +6272,13 @@ NTSTATUS PhGetMappedImageRelocations(
     if (!NT_SUCCESS(status))
         return status;
 
-    relocationDirectory = PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         dataDirectory->VirtualAddress,
-        NULL
-        );
+        &relocationDirectory);
 
-    if (!relocationDirectory)
-        return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(status))
+        return status;
 
     Relocations->MappedImage = MappedImage;
     Relocations->DataDirectory = dataDirectory;
@@ -5125,8 +6296,8 @@ NTSTATUS PhGetMappedImageRelocations(
     {
         __try
         {
-            PhMappedImageProbe(MappedImage, relocationDirectory, sizeof(IMAGE_BASE_RELOCATION));
-            PhMappedImageProbe(MappedImage, relocationDirectory, relocationDirectory->SizeOfBlock);
+            PhMappedImageProbeUnaligned(MappedImage, relocationDirectory, sizeof(IMAGE_BASE_RELOCATION));
+            PhMappedImageProbeUnaligned(MappedImage, relocationDirectory, relocationDirectory->SizeOfBlock);
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -5182,7 +6353,8 @@ NTSTATUS PhGetMappedImageRelocations(
                 else if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
                     entry.ImageBaseVa = PTR_ADD_OFFSET(UlongToPtr(MappedImage->NtHeaders32->OptionalHeader.ImageBase), UInt32Add32To64(entry.BlockRva, entry.Record.Offset));
 
-                entry.MappedImageVa = PhMappedImageRvaToVa(MappedImage, UInt32Add32To64(entry.BlockRva, entry.Record.Offset), NULL);
+                if (!NT_SUCCESS(PhMappedImageRvaToVa(MappedImage, UInt32Add32To64(entry.BlockRva, entry.Record.Offset), &entry.MappedImageVa)))
+                    entry.MappedImageVa = NULL;
             }
 
             PhAddItemArray(&relocationArray, &entry);
@@ -5246,20 +6418,20 @@ NTSTATUS PhMappedImageEnumerateRelocations(
     if (!NT_SUCCESS(status))
         return status;
 
-    relocationDirectory = PhMappedImageRvaToVa(
+    status = PhMappedImageRvaToVa(
         MappedImage,
         dataDirectory->VirtualAddress,
-        NULL
+        &relocationDirectory
         );
 
-    if (!relocationDirectory)
-        return STATUS_INVALID_PARAMETER;
+    if (!NT_SUCCESS(status))
+        return status;
 
     relocationDirectoryEnd = PTR_ADD_OFFSET(relocationDirectory, dataDirectory->Size);
 
     __try
     {
-        PhMappedImageProbe(MappedImage, relocationDirectory, dataDirectory->Size);
+        PhMappedImageProbeUnaligned(MappedImage, relocationDirectory, dataDirectory->Size);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -5273,7 +6445,7 @@ NTSTATUS PhMappedImageEnumerateRelocations(
 
         __try
         {
-            PhMappedImageProbe(MappedImage, relocationDirectory, sizeof(IMAGE_BASE_RELOCATION));
+            PhMappedImageProbeUnaligned(MappedImage, relocationDirectory, sizeof(IMAGE_BASE_RELOCATION));
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -5348,7 +6520,7 @@ NTSTATUS PhGetMappedImageDynamicRelocationsTable(
 
         if (RTL_CONTAINS_FIELD(config32, config32->Size, DynamicValueRelocTable) && config32->DynamicValueRelocTable)
         {
-            table = PhMappedImageRvaToVa(MappedImage, config32->DynamicValueRelocTable, NULL);
+            PhMappedImageRvaToVa(MappedImage, config32->DynamicValueRelocTable, &table);
         }
         else if (
             RTL_CONTAINS_FIELD(config32, config32->Size, DynamicValueRelocTableOffset) && config32->DynamicValueRelocTableOffset &&
@@ -5357,10 +6529,10 @@ NTSTATUS PhGetMappedImageDynamicRelocationsTable(
         {
             if (config32->DynamicValueRelocTableSection <= MappedImage->NumberOfSections)
             {
-                PIMAGE_SECTION_HEADER section = &MappedImage->Sections[config32->DynamicValueRelocTableSection - 1];
-                SIZE_T offset = (section->PointerToRawData + config32->DynamicValueRelocTableOffset);
+                const PIMAGE_SECTION_HEADER section = &MappedImage->Sections[config32->DynamicValueRelocTableSection - 1];
+                const SIZE_T offset = UInt32Add32To64(section->PointerToRawData, config32->DynamicValueRelocTableOffset);
 
-                if (offset < (section->PointerToRawData + section->SizeOfRawData))
+                if (offset < UInt32Add32To64(section->PointerToRawData, section->SizeOfRawData))
                 {
                     table = PTR_ADD_OFFSET(MappedImage->ViewBase, offset);
                 }
@@ -5378,7 +6550,7 @@ NTSTATUS PhGetMappedImageDynamicRelocationsTable(
 
         if (RTL_CONTAINS_FIELD(config64, config64->Size, DynamicValueRelocTable) && config64->DynamicValueRelocTable)
         {
-            table = PhMappedImageRvaToVa(MappedImage, (ULONG)config64->DynamicValueRelocTable, NULL);
+            PhMappedImageRvaToVa(MappedImage, (ULONG)config64->DynamicValueRelocTable, &table);
         }
         else if (
             RTL_CONTAINS_FIELD(config64, config64->Size, DynamicValueRelocTableOffset) && config64->DynamicValueRelocTableOffset &&
@@ -5387,10 +6559,10 @@ NTSTATUS PhGetMappedImageDynamicRelocationsTable(
         {
             if (config64->DynamicValueRelocTableSection <= MappedImage->NumberOfSections)
             {
-                PIMAGE_SECTION_HEADER section = &MappedImage->Sections[config64->DynamicValueRelocTableSection - 1];
-                SIZE_T offset = (section->PointerToRawData + config64->DynamicValueRelocTableOffset);
+                const PIMAGE_SECTION_HEADER section = &MappedImage->Sections[config64->DynamicValueRelocTableSection - 1];
+                const SIZE_T offset = UInt32Add32To64(section->PointerToRawData, config64->DynamicValueRelocTableOffset);
 
-                if (offset < (section->PointerToRawData + section->SizeOfRawData))
+                if (offset < UInt32Add32To64(section->PointerToRawData, section->SizeOfRawData))
                 {
                     table = PTR_ADD_OFFSET(MappedImage->ViewBase, offset);
                 }
@@ -5415,6 +6587,7 @@ NTSTATUS PhGetMappedImageDynamicRelocationsTable(
     }
 
     reloc = PTR_ADD_OFFSET(table, RTL_SIZEOF_THROUGH_FIELD(IMAGE_DYNAMIC_RELOCATION_TABLE, Size));
+
     __try
     {
         PhMappedImageProbe(MappedImage, reloc, table->Size);
@@ -5425,7 +6598,9 @@ NTSTATUS PhGetMappedImageDynamicRelocationsTable(
     }
 
     if (Table)
+    {
         *Table = table;
+    }
 
     return STATUS_SUCCESS;
 }
@@ -5461,8 +6636,18 @@ NTSTATUS PhpFillDynamicRelocations(
             PIMAGE_DVRT_ARM64X_FIXUP_RECORD record;
             PVOID blockEnd;
 
+            // SizeOfBlock comes from the file, so the block is bounded by the relocation range as well.
+            if ((ULONG_PTR)BaseRelocsEnd - (ULONG_PTR)base < sizeof(IMAGE_BASE_RELOCATION))
+                break;
+            if (base->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION))
+                break;
+
             record = (PIMAGE_DVRT_ARM64X_FIXUP_RECORD)base;
-            blockEnd = PTR_ADD_OFFSET(base, base->SizeOfBlock);
+
+            if (base->SizeOfBlock > (ULONG_PTR)BaseRelocsEnd - (ULONG_PTR)base)
+                blockEnd = BaseRelocsEnd;
+            else
+                blockEnd = PTR_ADD_OFFSET(base, base->SizeOfBlock);
 
             if (!PhPtrAdvance(&record, blockEnd, RTL_SIZEOF_THROUGH_FIELD(IMAGE_BASE_RELOCATION, SizeOfBlock)))
                 break;
@@ -5470,13 +6655,36 @@ NTSTATUS PhpFillDynamicRelocations(
             for (;;)
             {
                 PH_IMAGE_DYNAMIC_RELOC_ENTRY entry;
+                SIZE_T remaining;
                 SIZE_T consumed;
+
+                remaining = (ULONG_PTR)blockEnd - (ULONG_PTR)record;
+
+                if (remaining < sizeof(IMAGE_DVRT_ARM64X_FIXUP_RECORD))
+                    break;
 
                 if (record->Offset == 0 && record->Type == 0 && record->Size == 0)
                 {
                     // padding block(s), we're done
                     break;
                 }
+
+                // The value follows the record and must lie inside the block before it is read.
+                if (record->Type == IMAGE_DVRT_ARM64X_FIXUP_TYPE_ZEROFILL)
+                    consumed = sizeof(IMAGE_DVRT_ARM64X_FIXUP_RECORD);
+                else if (record->Type == IMAGE_DVRT_ARM64X_FIXUP_TYPE_VALUE && record->Size == IMAGE_DVRT_ARM64X_FIXUP_SIZE_2BYTES)
+                    consumed = sizeof(IMAGE_DVRT_ARM64X_FIXUP_RECORD) + sizeof(USHORT);
+                else if (record->Type == IMAGE_DVRT_ARM64X_FIXUP_TYPE_VALUE && record->Size == IMAGE_DVRT_ARM64X_FIXUP_SIZE_4BYTES)
+                    consumed = sizeof(IMAGE_DVRT_ARM64X_FIXUP_RECORD) + sizeof(ULONG);
+                else if (record->Type == IMAGE_DVRT_ARM64X_FIXUP_TYPE_VALUE && record->Size == IMAGE_DVRT_ARM64X_FIXUP_SIZE_8BYTES)
+                    consumed = sizeof(IMAGE_DVRT_ARM64X_FIXUP_RECORD) + sizeof(ULONG64);
+                else if (record->Type == IMAGE_DVRT_ARM64X_FIXUP_TYPE_DELTA)
+                    consumed = sizeof(IMAGE_DVRT_ARM64X_DELTA_FIXUP_RECORD) + sizeof(USHORT);
+                else
+                    break;
+
+                if (consumed > remaining)
+                    break;
 
                 RtlZeroMemory(&entry, sizeof(entry));
                 entry.Symbol = IMAGE_DYNAMIC_RELOCATION_ARM64X;
@@ -5488,51 +6696,31 @@ NTSTATUS PhpFillDynamicRelocations(
                     MappedImage->NtHeaders->OptionalHeader.ImageBase,
                     UInt32Add32To64(entry.ARM64X.BlockRva, entry.ARM64X.RecordFixup.Offset)
                     );
-                entry.MappedImageVa = PhMappedImageRvaToVa(
+                PhMappedImageRvaToVa(
                     MappedImage,
                     UInt32Add32To64(entry.ARM64X.BlockRva, entry.ARM64X.RecordFixup.Offset),
-                    NULL
-                    );
+                    &entry.MappedImageVa);
 
                 if (record->Type == IMAGE_DVRT_ARM64X_FIXUP_TYPE_ZEROFILL)
                 {
                     entry.ARM64X.Value8 = 0;
-                    consumed = sizeof(IMAGE_DVRT_ARM64X_FIXUP_RECORD);
                 }
                 else if (record->Type == IMAGE_DVRT_ARM64X_FIXUP_TYPE_VALUE)
                 {
-                    consumed = sizeof(IMAGE_DVRT_ARM64X_FIXUP_RECORD);
+                    PVOID value = PTR_ADD_OFFSET(record, sizeof(IMAGE_DVRT_ARM64X_FIXUP_RECORD));
+
                     if (entry.ARM64X.RecordFixup.Size == IMAGE_DVRT_ARM64X_FIXUP_SIZE_2BYTES)
-                    {
-                        entry.ARM64X.Value2 = *(PUSHORT)PTR_ADD_OFFSET(record, consumed);
-                        consumed += sizeof(USHORT);
-                    }
+                        entry.ARM64X.Value2 = *(USHORT UNALIGNED*)value;
                     else if (entry.ARM64X.RecordFixup.Size == IMAGE_DVRT_ARM64X_FIXUP_SIZE_4BYTES)
-                    {
-                        entry.ARM64X.Value4 = *(PULONG)PTR_ADD_OFFSET(record, consumed);
-                        consumed += sizeof(ULONG);
-                    }
-                    else if (entry.ARM64X.RecordFixup.Size == IMAGE_DVRT_ARM64X_FIXUP_SIZE_8BYTES)
-                    {
-                        entry.ARM64X.Value8 = *(PULONG64)PTR_ADD_OFFSET(record, consumed);
-                        consumed += sizeof(ULONG64);
-                    }
+                        entry.ARM64X.Value4 = *(ULONG UNALIGNED*)value;
                     else
-                    {
-                        break;
-                    }
-                }
-                else if (record->Type == IMAGE_DVRT_ARM64X_FIXUP_TYPE_DELTA)
-                {
-                    consumed = sizeof(IMAGE_DVRT_ARM64X_DELTA_FIXUP_RECORD);
-                    entry.ARM64X.Delta = *(PUSHORT)PTR_ADD_OFFSET(record, consumed);
-                    entry.ARM64X.Delta *= entry.ARM64X.RecordDelta.Scale ? 8 : 4;
-                    entry.ARM64X.Delta *= entry.ARM64X.RecordDelta.Sign ? -1 : 1;
-                    consumed += sizeof(USHORT);
+                        entry.ARM64X.Value8 = *(ULONG64 UNALIGNED*)value;
                 }
                 else
                 {
-                    break;
+                    entry.ARM64X.Delta = *(USHORT UNALIGNED*)PTR_ADD_OFFSET(record, sizeof(IMAGE_DVRT_ARM64X_DELTA_FIXUP_RECORD));
+                    entry.ARM64X.Delta *= entry.ARM64X.RecordDelta.Scale ? 8 : 4;
+                    entry.ARM64X.Delta *= entry.ARM64X.RecordDelta.Sign ? -1 : 1;
                 }
 
                 status = Callback(MappedImage, &entry, Context);
@@ -5584,10 +6772,10 @@ NTSTATUS PhpFillDynamicRelocations(
                 MappedImage->NtHeaders->OptionalHeader.ImageBase,
                 base->VirtualAddress
                 );
-            entry.MappedImageVa = PhMappedImageRvaToVa(
+            PhMappedImageRvaToVa(
                 MappedImage,
                 base->VirtualAddress,
-                NULL
+                &entry.MappedImageVa
                 );
 
             status = Callback(MappedImage, &entry, Context);
@@ -5648,11 +6836,10 @@ NTSTATUS PhpFillDynamicRelocations(
                 MappedImage->NtHeaders->OptionalHeader.ImageBase,
                 base->VirtualAddress
                 );
-            entry.MappedImageVa = PhMappedImageRvaToVa(
+            PhMappedImageRvaToVa(
                 MappedImage,
                 base->VirtualAddress,
-                NULL
-                );
+                &entry.MappedImageVa);
 
             status = Callback(MappedImage, &entry, Context);
 
@@ -5694,11 +6881,10 @@ NTSTATUS PhpFillDynamicRelocations(
                     MappedImage->NtHeaders->OptionalHeader.ImageBase,
                     UInt32Add32To64(entry.ImportControl.BlockRva, entry.ImportControl.Record.PageRelativeOffset)
                     );
-                entry.MappedImageVa = PhMappedImageRvaToVa(
+                PhMappedImageRvaToVa(
                     MappedImage,
                     UInt32Add32To64(entry.ImportControl.BlockRva, entry.ImportControl.Record.PageRelativeOffset),
-                    NULL
-                    );
+                    &entry.MappedImageVa);
 
                 status = Callback(MappedImage, &entry, Context);
 
@@ -5746,11 +6932,10 @@ NTSTATUS PhpFillDynamicRelocations(
                     MappedImage->NtHeaders->OptionalHeader.ImageBase,
                     UInt32Add32To64(entry.IndirControl.BlockRva, entry.IndirControl.Record.PageRelativeOffset)
                     );
-                entry.MappedImageVa = PhMappedImageRvaToVa(
+                PhMappedImageRvaToVa(
                     MappedImage,
                     UInt32Add32To64(entry.IndirControl.BlockRva, entry.IndirControl.Record.PageRelativeOffset),
-                    NULL
-                    );
+                    &entry.MappedImageVa);
 
                 status = Callback(MappedImage, &entry, Context);
 
@@ -5799,11 +6984,10 @@ NTSTATUS PhpFillDynamicRelocations(
                     MappedImage->NtHeaders->OptionalHeader.ImageBase,
                     UInt32Add32To64(entry.SwitchBranch.BlockRva, entry.SwitchBranch.Record.PageRelativeOffset)
                     );
-                entry.MappedImageVa = PhMappedImageRvaToVa(
+                PhMappedImageRvaToVa(
                     MappedImage,
                     UInt32Add32To64(entry.SwitchBranch.BlockRva, entry.SwitchBranch.Record.PageRelativeOffset),
-                    NULL
-                    );
+                    &entry.MappedImageVa);
 
                 status = Callback(MappedImage, &entry, Context);
 
@@ -5835,7 +7019,11 @@ NTSTATUS PhpFillDynamicRelocations(
         bddInfoSize = PtrToUlong(PTR_SUB_OFFSET(BaseRelocsEnd, BaseRelocs));
         bddInfoSize -= (bddInfoSize > sizeof(IMAGE_FUNCTION_OVERRIDE_HEADER) ? sizeof(IMAGE_FUNCTION_OVERRIDE_HEADER) : bddInfoSize);
         bddInfoSize -= (bddInfoSize > header->FuncOverrideSize ? header->FuncOverrideSize : bddInfoSize);
-        if (bddInfoSize && bddInfo->Version == 1 && bddInfo->BDDSize >= sizeof(IMAGE_BDD_DYNAMIC_RELOCATION))
+
+        if (bddInfoSize >= RTL_SIZEOF_THROUGH_FIELD(IMAGE_BDD_INFO, BDDSize) &&
+            bddInfo->Version == 1 &&
+            bddInfo->BDDSize >= sizeof(IMAGE_BDD_DYNAMIC_RELOCATION) &&
+            bddInfo->BDDSize <= bddInfoSize - RTL_SIZEOF_THROUGH_FIELD(IMAGE_BDD_INFO, BDDSize))
         {
             bddNodes = PTR_ADD_OFFSET(bddInfo, RTL_SIZEOF_THROUGH_FIELD(IMAGE_BDD_INFO, BDDSize));
             bddNodesCount = bddInfo->BDDSize / sizeof(IMAGE_BDD_DYNAMIC_RELOCATION);
@@ -5896,16 +7084,17 @@ NTSTATUS PhpFillDynamicRelocations(
                         entry.FuncOverride.BDDOffset = funcOverride->BDDOffset;
                         entry.FuncOverride.Rvas = rvas;
                         entry.FuncOverride.RvasCount = rvasCount;
+                        entry.FuncOverride.BDDRegion = bddInfoSize ? bddInfo : NULL;
+                        entry.FuncOverride.BDDRegionSize = bddInfoSize;
 
                         entry.ImageBaseVa = PTR_ADD_OFFSET(
                             MappedImage->NtHeaders->OptionalHeader.ImageBase,
                             UInt32Add32To64(entry.FuncOverride.BlockRva, entry.FuncOverride.Record.Offset)
                             );
-                        entry.MappedImageVa = PhMappedImageRvaToVa(
+                        PhMappedImageRvaToVa(
                             MappedImage,
                             UInt32Add32To64(entry.FuncOverride.BlockRva, entry.FuncOverride.Record.Offset),
-                            NULL
-                            );
+                            &entry.MappedImageVa);
 
                         status = Callback(MappedImage, &entry, Context);
 
@@ -5961,11 +7150,10 @@ NTSTATUS PhpFillDynamicRelocations(
                     MappedImage->NtHeaders->OptionalHeader.ImageBase,
                     UInt32Add32To64(entry.ARM64ImportControl.BlockRva, entry.ARM64ImportControl.Record.PageRelativeOffset << 2)
                     );
-                entry.MappedImageVa = PhMappedImageRvaToVa(
+                PhMappedImageRvaToVa(
                     MappedImage,
                     UInt32Add32To64(entry.ARM64ImportControl.BlockRva, entry.ARM64ImportControl.Record.PageRelativeOffset << 2),
-                    NULL
-                    );
+                    &entry.MappedImageVa);
 
                 status = Callback(MappedImage, &entry, Context);
 
@@ -6009,10 +7197,10 @@ NTSTATUS PhpFillDynamicRelocations(
                     MappedImage->NtHeaders->OptionalHeader.ImageBase,
                     UInt32Add32To64(entry.Other.BlockRva, entry.Other.Record.Offset)
                     );
-                entry.MappedImageVa = PhMappedImageRvaToVa(
+                PhMappedImageRvaToVa(
                     MappedImage,
                     UInt32Add32To64(entry.Other.BlockRva, entry.Other.Record.Offset),
-                    NULL
+                    &entry.MappedImageVa
                     );
 
                 status = Callback(MappedImage, &entry, Context);
@@ -6051,9 +7239,16 @@ PVOID PhpFillDynamicRelocationsArray32(
     PIMAGE_BASE_RELOCATION base;
     PVOID end;
 
+    // The relocation header must fit inside the table before it is read.
+    if ((ULONG_PTR)RelocsEnd - (ULONG_PTR)Relocs < RTL_SIZEOF_THROUGH_FIELD(IMAGE_DYNAMIC_RELOCATION32, BaseRelocSize))
+        return RelocsEnd;
+
     base = PTR_ADD_OFFSET(Relocs, RTL_SIZEOF_THROUGH_FIELD(IMAGE_DYNAMIC_RELOCATION32, BaseRelocSize));
     end = PTR_ADD_OFFSET(Relocs, RTL_SIZEOF_THROUGH_FIELD(IMAGE_DYNAMIC_RELOCATION32, BaseRelocSize));
     end = PTR_ADD_OFFSET(end, Relocs->BaseRelocSize);
+
+    if (end > RelocsEnd)
+        end = RelocsEnd;
 
     PhpFillDynamicRelocations(MappedImage, (ULONGLONG)Relocs->Symbol, base, end, Callback, Context);
 
@@ -6089,9 +7284,16 @@ PVOID PhpFillDynamicRelocationsArray64(
     PIMAGE_BASE_RELOCATION base;
     PVOID end;
 
+    // The relocation header must fit inside the table before it is read.
+    if ((ULONG_PTR)RelocsEnd - (ULONG_PTR)Relocs < RTL_SIZEOF_THROUGH_FIELD(IMAGE_DYNAMIC_RELOCATION64, BaseRelocSize))
+        return RelocsEnd;
+
     base = PTR_ADD_OFFSET(Relocs, RTL_SIZEOF_THROUGH_FIELD(IMAGE_DYNAMIC_RELOCATION64, BaseRelocSize));
     end = PTR_ADD_OFFSET(Relocs, RTL_SIZEOF_THROUGH_FIELD(IMAGE_DYNAMIC_RELOCATION64, BaseRelocSize));
     end = PTR_ADD_OFFSET(end, Relocs->BaseRelocSize);
+
+    if (end > RelocsEnd)
+        end = RelocsEnd;
 
     PhpFillDynamicRelocations(MappedImage, Relocs->Symbol, base, end, Callback, Context);
 
@@ -6130,6 +7332,11 @@ PVOID PhpFillDynamicRelocationsArray32v2(
     base = PTR_ADD_OFFSET(Relocs, Relocs->HeaderSize);
     end = PTR_ADD_OFFSET(base, Relocs->FixupInfoSize);
 
+    if ((PVOID)base > RelocsEnd)
+        base = RelocsEnd;
+    if (end > RelocsEnd)
+        end = RelocsEnd;
+
     PhpFillDynamicRelocations(MappedImage, (ULONGLONG)Relocs->Symbol, base, end, Callback, Context);
 
     next = Relocs;
@@ -6166,6 +7373,11 @@ PVOID PhpFillDynamicRelocationsArray64v2(
 
     base = PTR_ADD_OFFSET(Relocs, Relocs->HeaderSize);
     end = PTR_ADD_OFFSET(base, Relocs->FixupInfoSize);
+
+    if ((PVOID)base > RelocsEnd)
+        base = RelocsEnd;
+    if (end > RelocsEnd)
+        end = RelocsEnd;
 
     PhpFillDynamicRelocations(MappedImage, Relocs->Symbol, base, end, Callback, Context);
 
@@ -6248,6 +7460,7 @@ typedef struct _PHP_DYNAMIC_RELOC_CONTEXT
     PPH_ARRAY Array;
 } PHP_DYNAMIC_RELOC_CONTEXT, *PPHP_DYNAMIC_RELOC_CONTEXT;
 
+_Function_class_(PH_MAPPED_IMAGE_DYNAMIC_RELOC_CALLBACK)
 NTSTATUS NTAPI PhpGetMappedImageDynamicRelocationsCallback(
     _In_ PPH_MAPPED_IMAGE MappedImage,
     _In_ PPH_IMAGE_DYNAMIC_RELOC_ENTRY Entry,
@@ -6323,6 +7536,340 @@ VOID PhFreeMappedImageDynamicRelocations(
     }
 }
 
+#define PH_OVRDCAP_NAMESPACE_WIDTH 0x00010000
+#define PH_OVRDCAP_AMD64_FIRST     0x00000000
+#define PH_OVRDCAP_ARM64_FIRST     0x00010000
+
+BOOLEAN PhFunctionOverrideIsFeatureAlwaysAbsent(
+    _In_ ULONG Feature
+    )
+{
+    // OVRDCAP_ALWAYS_OFF (0x7FFFFFFF) is defined never to be set.
+    if (Feature == 0x7FFFFFFF)
+        return TRUE;
+
+    // A set top bit marks an "OS Special Function"
+    if (Feature & 0x80000000)
+        return FALSE;
+
+    if (Feature - PH_OVRDCAP_AMD64_FIRST < PH_OVRDCAP_NAMESPACE_WIDTH)
+        return FALSE;
+
+    if (Feature - PH_OVRDCAP_ARM64_FIRST < PH_OVRDCAP_NAMESPACE_WIDTH)
+        return FALSE;
+
+    return TRUE;
+}
+
+/**
+ * Locates the sub-BDD (nodes + count) for a function-override entry.
+ *
+ * The BDD region begins with an IMAGE_BDD_INFO header; each override entry names a byte
+ * offset (BDDOffset) into that region where its own IMAGE_BDD_INFO header lives, followed
+ * by BDDSize bytes of nodes. This mirrors the region walk in RtlpParseBinaryDecisionDiagram.
+ *
+ * \param Entry The function-override relocation entry.
+ * \param Nodes Receives a pointer to the entry's BDD node array.
+ * \param NodesCount Receives the number of nodes.
+ * \return NTSTATUS Successful or errant status.
+ */
+static NTSTATUS PhpGetFunctionOverrideBddNodes(
+    _In_ PPH_IMAGE_DYNAMIC_RELOC_ENTRY Entry,
+    _Out_ PIMAGE_BDD_DYNAMIC_RELOCATION* Nodes,
+    _Out_ PULONG NodesCount
+    )
+{
+    PIMAGE_BDD_INFO bddInfo;
+    PIMAGE_BDD_DYNAMIC_RELOCATION nodes;
+    ULONG nodesCount;
+    ULONG available;
+    ULONG headerEnd;
+
+    *Nodes = NULL;
+    *NodesCount = 0;
+
+    if (!Entry->FuncOverride.BDDRegion || Entry->FuncOverride.BDDRegionSize < sizeof(IMAGE_BDD_INFO))
+        return STATUS_INVALID_PARAMETER;
+
+    // The header must sit wholly within the region.
+    if (Entry->FuncOverride.BDDOffset > Entry->FuncOverride.BDDRegionSize - sizeof(IMAGE_BDD_INFO))
+        return STATUS_INVALID_PARAMETER;
+    headerEnd = Entry->FuncOverride.BDDOffset + sizeof(IMAGE_BDD_INFO);
+
+    bddInfo = PTR_ADD_OFFSET(Entry->FuncOverride.BDDRegion, Entry->FuncOverride.BDDOffset);
+
+    if (bddInfo->Version != 1)
+        return STATUS_NOT_SUPPORTED;
+    if (bddInfo->BDDSize < sizeof(IMAGE_BDD_DYNAMIC_RELOCATION))
+        return STATUS_INVALID_PARAMETER;
+
+    // BDDSize bytes of nodes must fit after the header, inside the region.
+    available = Entry->FuncOverride.BDDRegionSize - headerEnd;
+    if (bddInfo->BDDSize > available)
+        return STATUS_INVALID_PARAMETER;
+
+    nodes = PTR_ADD_OFFSET(bddInfo, RTL_SIZEOF_THROUGH_FIELD(IMAGE_BDD_INFO, BDDSize));
+    nodesCount = bddInfo->BDDSize / sizeof(IMAGE_BDD_DYNAMIC_RELOCATION);
+
+    for (ULONG i = 0; i < nodesCount; i++)
+    {
+        if (nodes[i].Left == 0 && nodes[i].Right == 0)
+            continue;
+        if (nodes[i].Left == i && nodes[i].Right == i)
+            continue;
+
+        if (nodes[i].Left >= nodesCount || nodes[i].Right >= nodesCount)
+            return STATUS_INVALID_PARAMETER;
+        if (nodes[i].Right <= i)
+            return STATUS_INVALID_PARAMETER;
+    }
+
+    *Nodes = nodes;
+    *NodesCount = nodesCount;
+    return STATUS_SUCCESS;
+}
+
+/**
+ * Builds a terminal outcome from a reached leaf node.
+ */
+static NTSTATUS PhpFunctionOverrideBuildOutcome(
+    _In_ PPH_IMAGE_DYNAMIC_RELOC_ENTRY Entry,
+    _In_ PIMAGE_BDD_DYNAMIC_RELOCATION Node,
+    _In_ ULONG NodeIndex,
+    _Out_ PPH_FUNCTION_OVERRIDE_OUTCOME Outcome
+    )
+{
+    Outcome->Type = PhFunctionOverrideInvalid;
+    Outcome->NodeIndex = NodeIndex;
+    Outcome->Rva = 0;
+    Outcome->RvaIndex = ULONG_MAX;
+
+    // A node with both edges zero is the "keep original" terminal; otherwise the terminal is
+    // a self-loop (Left == Right == its own index) whose Value indexes the candidate RVAs.
+    if (Node->Left == 0 && Node->Right == 0)
+    {
+        Outcome->Type = PhFunctionOverrideKeepOriginal;
+        Outcome->Rva = Entry->FuncOverride.OriginalRva;
+        return STATUS_SUCCESS;
+    }
+
+    if (Node->Value >= Entry->FuncOverride.RvasCount || !Entry->FuncOverride.Rvas)
+        return STATUS_INVALID_PARAMETER;
+
+    Outcome->Type = PhFunctionOverrideReplace;
+    Outcome->Rva = Entry->FuncOverride.Rvas[Node->Value];
+    Outcome->RvaIndex = Node->Value;
+    return STATUS_SUCCESS;
+}
+
+#define PHP_FUNCTION_OVERRIDE_MAX_BDD_DEPTH 128
+
+typedef struct _PHP_FUNCTION_OVERRIDE_ENUM_CONTEXT
+{
+    PPH_IMAGE_DYNAMIC_RELOC_ENTRY Entry;
+    PPH_FUNCTION_OVERRIDE_BDD_CALLBACK Callback;
+    PVOID Context;
+    PIMAGE_BDD_DYNAMIC_RELOCATION Nodes;
+    ULONG NodesCount;
+    PULONG Visited;    // node indices already emitted as terminals (dedupes shared leaves)
+    ULONG VisitedCount;
+    PBOOLEAN Expanded; // internal nodes already recursed into (a BDD is a DAG; avoids exponential re-walk)
+    BOOLEAN Stopped;
+} PHP_FUNCTION_OVERRIDE_ENUM_CONTEXT, *PPHP_FUNCTION_OVERRIDE_ENUM_CONTEXT;
+
+/**
+ * Depth-first walk of a function-override BDD emitting each distinct terminal once.
+ *
+ * Depth counts only TRUE-edge nesting: the FALSE edge is the else spine, a chain of sibling rungs
+ * rather than nesting, so it is followed in this frame. Root call passes Index = 0, Depth = 0.
+ */
+static NTSTATUS PhpFunctionOverrideWalk(
+    _Inout_ PPHP_FUNCTION_OVERRIDE_ENUM_CONTEXT Context,
+    _In_ ULONG Index,
+    _In_ ULONG Depth
+    )
+{
+    if (Depth >= PHP_FUNCTION_OVERRIDE_MAX_BDD_DEPTH)
+        return STATUS_INVALID_PARAMETER;
+
+    for (;;)
+    {
+        PIMAGE_BDD_DYNAMIC_RELOCATION node;
+
+        if (Context->Stopped)
+            return STATUS_SUCCESS;
+
+        if (Index >= Context->NodesCount)
+            return STATUS_INVALID_PARAMETER;
+
+        node = &Context->Nodes[Index];
+
+        if ((node->Left == 0 && node->Right == 0) ||
+            (node->Left == Index && node->Right == Index))
+        {
+            PH_FUNCTION_OVERRIDE_OUTCOME outcome;
+            NTSTATUS status;
+
+            // Emit each terminal node only once even when multiple paths converge on it.
+            for (ULONG i = 0; i < Context->VisitedCount; i++)
+            {
+                if (Context->Visited[i] == Index)
+                    return STATUS_SUCCESS;
+            }
+
+            status = PhpFunctionOverrideBuildOutcome(Context->Entry, node, Index, &outcome);
+
+            if (!NT_SUCCESS(status))
+                return status;
+
+            Context->Visited[Context->VisitedCount++] = Index;
+
+            if (!Context->Callback(Context->Entry, &outcome, Context->Context))
+                Context->Stopped = TRUE;
+
+            return STATUS_SUCCESS;
+        }
+
+        // A BDD is a DAG: internal nodes are shared across paths. Expand each at most once so a
+        // diamond-shaped diagram is walked in O(nodes) rather than exponentially (and so any
+        // malformed back-edge terminates). This is also what bounds the loop below.
+        if (Context->Expanded[Index])
+            return STATUS_SUCCESS;
+
+        Context->Expanded[Index] = TRUE;
+
+        if (!PhFunctionOverrideIsFeatureAlwaysAbsent(node->Value))
+        {
+            NTSTATUS status;
+
+            // Both edges are reachable for a real feature; the TRUE edge is a genuine sub-decision.
+            status = PhpFunctionOverrideWalk(Context, node->Right, Depth + 1);
+
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+
+        // A feature outside every known namespace only ever takes the FALSE edge.
+        Index = node->Left;
+    }
+}
+
+/**
+ * Enumerates every distinct terminal reachable in a function-override BDD.
+ *
+ * \param Entry The function-override relocation entry.
+ * \param Callback Invoked once per distinct terminal; return FALSE to stop.
+ * \param Context Optional caller context passed to \a Callback.
+ * \return NTSTATUS Successful or errant status.
+ */
+NTSTATUS PhFunctionOverrideEnumerateBdd(
+    _In_ PPH_IMAGE_DYNAMIC_RELOC_ENTRY Entry,
+    _In_ PPH_FUNCTION_OVERRIDE_BDD_CALLBACK Callback,
+    _In_opt_ PVOID Context
+    )
+{
+    NTSTATUS status;
+    PHP_FUNCTION_OVERRIDE_ENUM_CONTEXT context;
+    PIMAGE_BDD_DYNAMIC_RELOCATION nodes;
+    ULONG nodesCount;
+
+    if (Entry->Symbol != IMAGE_DYNAMIC_RELOCATION_FUNCTION_OVERRIDE)
+        return STATUS_INVALID_PARAMETER;
+
+    status = PhpGetFunctionOverrideBddNodes(Entry, &nodes, &nodesCount);
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    RtlZeroMemory(&context, sizeof(context));
+    context.Entry = Entry;
+    context.Callback = Callback;
+    context.Context = Context;
+    context.Nodes = nodes;
+    context.NodesCount = nodesCount;
+
+    context.Visited = PhAllocateSafe(nodesCount * sizeof(ULONG));
+    if (!context.Visited)
+        return STATUS_NO_MEMORY;
+
+    context.Expanded = PhAllocateZeroSafe(nodesCount * sizeof(BOOLEAN));
+    if (!context.Expanded)
+    {
+        PhFree(context.Visited);
+        return STATUS_NO_MEMORY;
+    }
+
+    status = PhpFunctionOverrideWalk(&context, 0, 0);
+
+    PhFree(context.Expanded);
+    PhFree(context.Visited);
+
+    return status;
+}
+
+/**
+ * Enumerates every node of a function-override sub-BDD in index order for tree layout.
+ *
+ * Each node is classified as an internal capability-test (feature number + FALSE/TRUE edges)
+ * or a terminal (resolved outcome). Nodes are reported in index order so callers can build the
+ * tree directly from the edges without a second pass.
+ *
+ * \param Entry The function-override relocation entry.
+ * \param Callback Invoked once per node; return FALSE to stop.
+ * \param Context Optional caller context passed to \a Callback.
+ * \return NTSTATUS Successful or errant status.
+ */
+NTSTATUS PhFunctionOverrideEnumerateBddNodes(
+    _In_ PPH_IMAGE_DYNAMIC_RELOC_ENTRY Entry,
+    _In_ PPH_FUNCTION_OVERRIDE_NODE_CALLBACK Callback,
+    _In_opt_ PVOID Context
+    )
+{
+    NTSTATUS status;
+    PIMAGE_BDD_DYNAMIC_RELOCATION nodes;
+    ULONG nodesCount;
+
+    if (Entry->Symbol != IMAGE_DYNAMIC_RELOCATION_FUNCTION_OVERRIDE)
+        return STATUS_INVALID_PARAMETER;
+
+    status = PhpGetFunctionOverrideBddNodes(Entry, &nodes, &nodesCount);
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    for (ULONG index = 0; index < nodesCount; index++)
+    {
+        PIMAGE_BDD_DYNAMIC_RELOCATION node = &nodes[index];
+        PH_FUNCTION_OVERRIDE_BDD_NODE item;
+
+        RtlZeroMemory(&item, sizeof(item));
+        item.Index = index;
+
+        if ((node->Left == 0 && node->Right == 0) ||
+            (node->Left == index && node->Right == index))
+        {
+            item.IsTerminal = TRUE;
+
+            // A malformed leaf (out-of-range RVA index) is still reported so the caller sees the node
+            // exists; PhpFunctionOverrideBuildOutcome marks it Invalid rather than leaving it zeroed,
+            // since zero is KeepOriginal and would make a corrupt leaf look like a genuine one.
+            PhpFunctionOverrideBuildOutcome(Entry, node, index, &item.Terminal);
+        }
+        else
+        {
+            item.IsTerminal = FALSE;
+            item.Internal.FeatureNumber = node->Value;
+            item.Internal.FalseEdge = node->Left;
+            item.Internal.TrueEdge = node->Right;
+        }
+
+        if (!Callback(Entry, &item, Context))
+            break;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 /**
  * Gets mapped image exceptions.
  *
@@ -6384,7 +7931,7 @@ NTSTATUS PhGetMappedImageExceptionsEx(
             if (config32->SEHandlerTable)
             {
                 exceptionTotal = config32->SEHandlerCount;
-                exceptionHandlerTable = PhMappedImageVaToVa(MappedImage, config32->SEHandlerTable, NULL);
+                PhMappedImageVaToVa(MappedImage, config32->SEHandlerTable, &exceptionHandlerTable, NULL);
             }
 
             if (!exceptionHandlerTable)
@@ -6443,14 +7990,14 @@ NTSTATUS PhGetMappedImageExceptionsEx(
         if (!NT_SUCCESS(status))
             return status;
 
-        exceptionDirectory = PhMappedImageRvaToVa(
+        status = PhMappedImageRvaToVa(
             MappedImage,
             Exceptions->DataDirectoryARM64X.VirtualAddress,
-            NULL
+            &exceptionDirectory
             );
 
-        if (!exceptionDirectory)
-            return STATUS_INVALID_PARAMETER;
+        if (!NT_SUCCESS(status))
+            return status;
 
         __try
         {
@@ -6482,14 +8029,14 @@ NTSTATUS PhGetMappedImageExceptionsEx(
     }
     else
     {
-        exceptionDirectory = PhMappedImageRvaToVa(
+        status = PhMappedImageRvaToVa(
             MappedImage,
             dataDirectory->VirtualAddress,
-            NULL
+            &exceptionDirectory
             );
 
-        if (!exceptionDirectory)
-            return STATUS_INVALID_PARAMETER;
+        if (!NT_SUCCESS(status))
+            return status;
 
         __try
         {
@@ -6579,11 +8126,15 @@ NTSTATUS PhGetMappedImageVolatileMetadata(
         if (config32->VolatileMetadataPointer == 0)
             return STATUS_INVALID_FILE_FOR_SECTION;
 
-        metadata = PhMappedImageVaToVa(
+        status = PhMappedImageVaToVa(
             MappedImage,
             config32->VolatileMetadataPointer,
+            &metadata,
             NULL
             );
+
+        if (!NT_SUCCESS(status))
+            return status;
     }
     else if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
     {
@@ -6598,11 +8149,15 @@ NTSTATUS PhGetMappedImageVolatileMetadata(
         if (config64->VolatileMetadataPointer == 0)
             return STATUS_INVALID_FILE_FOR_SECTION;
 
-        metadata = PhMappedImageVaToVa(
+        status = PhMappedImageVaToVa(
             MappedImage,
-            config64->VolatileMetadataPointer,
+            (ULONG_PTR)config64->VolatileMetadataPointer,
+            &metadata,
             NULL
             );
+
+        if (!NT_SUCCESS(status))
+            return status;
     }
     else
     {
@@ -6634,11 +8189,14 @@ NTSTATUS PhGetMappedImageVolatileMetadata(
         PVOID volatileAccessTable;
         PIMAGE_VOLATILE_RVA_METADATA entry;
 
-        volatileAccessTable = PhMappedImageRvaToVa(
+        status = PhMappedImageRvaToVa(
             MappedImage,
             metadata->VolatileAccessTable,
-            NULL
+            &volatileAccessTable
             );
+
+        if (!NT_SUCCESS(status))
+            return status;
 
         if (volatileAccessTable)
         {
@@ -6681,11 +8239,14 @@ NTSTATUS PhGetMappedImageVolatileMetadata(
         PVOID volatileRangeTable;
         PIMAGE_VOLATILE_RANGE_METADATA entry;
 
-        volatileRangeTable = PhMappedImageRvaToVa(
+        status = PhMappedImageRvaToVa(
             MappedImage,
             metadata->VolatileInfoRangeTable,
-            NULL
+            &volatileRangeTable
             );
+
+        if (!NT_SUCCESS(status))
+            return status;
 
         if (volatileRangeTable)
         {
@@ -6734,6 +8295,873 @@ NTSTATUS PhGetMappedImageVolatileMetadata(
 }
 
 /**
+ * Gets the lock prefix table from the load configuration directory.
+ *
+ * \param MappedImage The MappedImage parameter.
+ * \param LockPrefix Receives the enumerated lock prefix entries. The caller must free the
+ * \a Entries array with PhFree.
+ * \return NTSTATUS Successful or errant status.
+ */
+NTSTATUS PhGetMappedImageLockPrefixTable(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _Out_ PPH_MAPPED_IMAGE_LOCK_PREFIX LockPrefix
+    )
+{
+    NTSTATUS status;
+    PVOID table;
+    BOOLEAN image64;
+    PH_ARRAY entryArray = { 0 };
+
+    if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+    {
+        PIMAGE_LOAD_CONFIG_DIRECTORY32 config32;
+
+        status = PhGetMappedImageLoadConfig32(MappedImage, &config32);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        if (!RTL_CONTAINS_FIELD(config32, config32->Size, LockPrefixTable))
+            return STATUS_INVALID_VIEW_SIZE;
+        if (config32->LockPrefixTable == 0)
+            return STATUS_INVALID_FILE_FOR_SECTION;
+
+        image64 = FALSE;
+        PhMappedImageVaToVa(MappedImage, config32->LockPrefixTable, &table, NULL);
+    }
+    else if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    {
+        PIMAGE_LOAD_CONFIG_DIRECTORY64 config64;
+
+        status = PhGetMappedImageLoadConfig64(MappedImage, &config64);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        if (!RTL_CONTAINS_FIELD(config64, config64->Size, LockPrefixTable))
+            return STATUS_INVALID_VIEW_SIZE;
+        if (config64->LockPrefixTable == 0)
+            return STATUS_INVALID_FILE_FOR_SECTION;
+
+        image64 = TRUE;
+        PhMappedImageVaToVa(MappedImage, (ULONG_PTR)config64->LockPrefixTable, &table, NULL);
+    }
+    else
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (!table)
+        return STATUS_INVALID_PARAMETER;
+
+    PhInitializeArray(&entryArray, sizeof(ULONGLONG), 1);
+
+    for (;;)
+    {
+        ULONGLONG value;
+        PVOID slot = PTR_ADD_OFFSET(table, UInt32x32To64((ULONG)entryArray.Count, image64 ? sizeof(ULONGLONG) : sizeof(ULONG)));
+
+        __try
+        {
+            PhMappedImageProbe(MappedImage, slot, image64 ? sizeof(ULONGLONG) : sizeof(ULONG));
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            break;
+        }
+
+        value = image64 ? *(PULONGLONG)slot : *(PULONG)slot;
+
+        if (value == 0) // NULL-terminated list
+            break;
+
+        PhAddItemArray(&entryArray, &value);
+    }
+
+    LockPrefix->MappedImage = MappedImage;
+    LockPrefix->NumberOfEntries = (ULONG)entryArray.Count;
+    LockPrefix->Entries = PhFinalArrayItems(&entryArray);
+
+    return STATUS_SUCCESS;
+}
+
+/**
+ * Gets the enclave configuration and its import list from the load configuration directory.
+ *
+ * \param MappedImage The MappedImage parameter.
+ * \param EnclaveConfig Receives the enclave configuration. The \a EnclaveConfig and \a Imports
+ * pointers reference the mapped view and must not be freed.
+ * \return NTSTATUS Successful or errant status.
+ */
+NTSTATUS PhGetMappedImageEnclaveConfig(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _Out_ PPH_MAPPED_IMAGE_ENCLAVE_CONFIG EnclaveConfig
+    )
+{
+    NTSTATUS status;
+    PVOID enclave;
+    ULONG numberOfImports = 0;
+    ULONG importList = 0;
+
+    if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+    {
+        PIMAGE_LOAD_CONFIG_DIRECTORY32 config32;
+
+        status = PhGetMappedImageLoadConfig32(MappedImage, &config32);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        if (!RTL_CONTAINS_FIELD(config32, config32->Size, EnclaveConfigurationPointer))
+            return STATUS_INVALID_VIEW_SIZE;
+        if (config32->EnclaveConfigurationPointer == 0)
+            return STATUS_INVALID_FILE_FOR_SECTION;
+
+        status = PhMappedImageVaToVa(MappedImage, config32->EnclaveConfigurationPointer, &enclave, NULL);
+
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    else if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    {
+        PIMAGE_LOAD_CONFIG_DIRECTORY64 config64;
+
+        status = PhGetMappedImageLoadConfig64(MappedImage, &config64);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        if (!RTL_CONTAINS_FIELD(config64, config64->Size, EnclaveConfigurationPointer))
+            return STATUS_INVALID_VIEW_SIZE;
+        if (config64->EnclaveConfigurationPointer == 0)
+            return STATUS_INVALID_FILE_FOR_SECTION;
+
+        status = PhMappedImageVaToVa(MappedImage, (ULONG_PTR)config64->EnclaveConfigurationPointer, &enclave, NULL);
+
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    else
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (!enclave)
+        return STATUS_INVALID_PARAMETER;
+
+    // The enclave configuration is identical between 32-bit and 64-bit images through the
+    // ImportEntrySize field, so a single read covers both variants.
+
+    __try
+    {
+        PhMappedImageProbe(MappedImage, enclave, RTL_SIZEOF_THROUGH_FIELD(IMAGE_ENCLAVE_CONFIG32, ImportEntrySize));
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+
+    numberOfImports = ((PIMAGE_ENCLAVE_CONFIG32)enclave)->NumberOfImports;
+    importList = ((PIMAGE_ENCLAVE_CONFIG32)enclave)->ImportList;
+
+    EnclaveConfig->MappedImage = MappedImage;
+    EnclaveConfig->EnclaveConfig = enclave;
+    EnclaveConfig->NumberOfImports = numberOfImports;
+    EnclaveConfig->Imports = NULL;
+
+    if (numberOfImports && importList)
+    {
+        PIMAGE_ENCLAVE_IMPORT imports = NULL;
+
+        PhMappedImageRvaToVa(MappedImage, importList, &imports);
+
+        if (imports)
+        {
+            __try
+            {
+                PhMappedImageProbe(MappedImage, imports, UInt32x32To64(numberOfImports, sizeof(IMAGE_ENCLAVE_IMPORT)));
+                EnclaveConfig->Imports = imports;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                EnclaveConfig->NumberOfImports = 0;
+            }
+        }
+        else
+        {
+            EnclaveConfig->NumberOfImports = 0;
+        }
+    }
+    else
+    {
+        EnclaveConfig->NumberOfImports = 0;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/**
+ * Resolves an ARM64EC/CHPE metadata table and validates the entry count against the mapped view.
+ */
+VOID PhpGetMappedImageChpeTable(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ ULONG TableRva,
+    _In_ ULONG Count,
+    _In_ SIZE_T EntrySize,
+    _Out_ PVOID *Table,
+    _Out_ PULONG NumberOfEntries
+    )
+{
+    PVOID table;
+
+    *Table = NULL;
+    *NumberOfEntries = 0;
+
+    if (TableRva == 0 || Count == 0)
+        return;
+
+    if (!NT_SUCCESS(PhMappedImageRvaToVa(MappedImage, TableRva, &table)))
+        return;
+
+    __try
+    {
+        PhMappedImageProbe(MappedImage, table, UInt32x32To64(Count, EntrySize));
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return;
+    }
+
+    *Table = table;
+    *NumberOfEntries = Count;
+}
+
+/**
+ * Gets the CHPE (x86) or ARM64EC hybrid metadata and its tables from the load configuration directory.
+ *
+ * \param MappedImage The MappedImage parameter.
+ * \param Chpe Receives the hybrid metadata. The \a Metadata and table pointers reference the
+ * mapped view and must not be freed.
+ * \return NTSTATUS Successful or errant status.
+ */
+NTSTATUS PhGetMappedImageCHPE(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _Out_ PPH_MAPPED_IMAGE_CHPE Chpe
+    )
+{
+    NTSTATUS status;
+    PVOID metadata;
+
+    memset(Chpe, 0, sizeof(PH_MAPPED_IMAGE_CHPE));
+
+    if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+    {
+        PIMAGE_LOAD_CONFIG_DIRECTORY32 config32;
+
+        status = PhGetMappedImageLoadConfig32(MappedImage, &config32);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        if (!RTL_CONTAINS_FIELD(config32, config32->Size, CHPEMetadataPointer))
+            return STATUS_INVALID_VIEW_SIZE;
+        if (config32->CHPEMetadataPointer == 0)
+            return STATUS_INVALID_FILE_FOR_SECTION;
+
+        status = PhMappedImageVaToVa(MappedImage, config32->CHPEMetadataPointer, &metadata, NULL);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        // The trailing CompilerIATPointer/WowA64RdtscFunctionPointer fields are version-gated, so
+        // probe only the portion present in every version (callers gate on Version for the rest).
+        __try
+        {
+            PhMappedImageProbe(MappedImage, metadata, RTL_SIZEOF_THROUGH_FIELD(IMAGE_CHPE_METADATA_X86, WowA64DispatchJumpFunctionPointer));
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return GetExceptionCode();
+        }
+
+        {
+            PIMAGE_CHPE_METADATA_X86 chpe32 = metadata;
+
+            Chpe->MappedImage = MappedImage;
+            Chpe->Metadata = metadata;
+            Chpe->Version = chpe32->Version;
+            Chpe->IsArm64ec = FALSE;
+
+            PhpGetMappedImageChpeTable(
+                MappedImage,
+                chpe32->CHPECodeAddressRangeOffset,
+                chpe32->CHPECodeAddressRangeCount,
+                sizeof(IMAGE_CHPE_RANGE_ENTRY),
+                (PVOID*)&Chpe->CodeRanges,
+                &Chpe->NumberOfCodeRangeEntries
+                );
+        }
+    }
+    else if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    {
+        PIMAGE_LOAD_CONFIG_DIRECTORY64 config64;
+
+        status = PhGetMappedImageLoadConfig64(MappedImage, &config64);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        if (!RTL_CONTAINS_FIELD(config64, config64->Size, CHPEMetadataPointer))
+            return STATUS_INVALID_VIEW_SIZE;
+        if (config64->CHPEMetadataPointer == 0)
+            return STATUS_INVALID_FILE_FOR_SECTION;
+
+        status = PhMappedImageVaToVa(MappedImage, (ULONG_PTR)config64->CHPEMetadataPointer, &metadata, NULL);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        __try
+        {
+            PhMappedImageProbe(MappedImage, metadata, sizeof(IMAGE_ARM64EC_METADATA));
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return GetExceptionCode();
+        }
+
+        {
+            PIMAGE_ARM64EC_METADATA chpe64 = metadata;
+
+            Chpe->MappedImage = MappedImage;
+            Chpe->Metadata = metadata;
+            Chpe->Version = chpe64->Version;
+            Chpe->IsArm64ec = TRUE;
+
+            PhpGetMappedImageChpeTable(
+                MappedImage,
+                chpe64->CodeMap,
+                chpe64->CodeMapCount,
+                sizeof(IMAGE_ARM64EC_CODE_MAP_ENTRY),
+                (PVOID*)&Chpe->CodeMap,
+                &Chpe->NumberOfCodeMapEntries
+                );
+            PhpGetMappedImageChpeTable(
+                MappedImage,
+                chpe64->CodeRangesToEntryPoints,
+                chpe64->CodeRangesToEntryPointsCount,
+                sizeof(IMAGE_ARM64EC_CODE_RANGE_ENTRY_POINT),
+                (PVOID*)&Chpe->CodeRangesToEntryPoints,
+                &Chpe->NumberOfCodeRangeEntryPoints
+                );
+            PhpGetMappedImageChpeTable(
+                MappedImage,
+                chpe64->RedirectionMetadata,
+                chpe64->RedirectionMetadataCount,
+                sizeof(IMAGE_ARM64EC_REDIRECTION_ENTRY),
+                (PVOID*)&Chpe->RedirectionMetadata,
+                &Chpe->NumberOfRedirectionEntries
+                );
+        }
+    }
+    else
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/**
+ * Gets the hot patch table of a hot patch image, its base images and its patch records.
+ *
+ * \param MappedImage The mapped image.
+ * \param HotPatch Receives the hot patch information. Free it with PhFreeMappedImageHotPatch.
+ * \return NTSTATUS Successful or errant status.
+ * \remarks The table is accepted only if the kernel would accept it (RtlFindHotPatchInformation
+ * and RtlValidateHotPatchBase). The kernel also checks patch source and target ranges against the
+ * loaded base and patch images; those checks need the base image and are not made here.
+ */
+NTSTATUS PhGetMappedImageHotPatch(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _Out_ PPH_MAPPED_IMAGE_HOT_PATCH HotPatch
+    )
+{
+    NTSTATUS status;
+    PIMAGE_DATA_DIRECTORY directory;
+    USHORT machine;
+    ULONG imageMachine;
+    ULONG imageSize;
+    ULONG tableOffset;
+    BOOLEAN hybrid;
+    PIMAGE_HOT_PATCH_INFO info;
+    ULONG infoSize;
+    PULONG baseList;
+    ULONG recordSize;
+    ULONG machines;
+    PIMAGE_HOT_PATCH_BASE previousBase;
+    PH_ARRAY baseArray;
+    PH_ARRAY recordArray;
+
+    memset(HotPatch, 0, sizeof(PH_MAPPED_IMAGE_HOT_PATCH));
+
+    status = PhGetMappedImageDataDirectory(MappedImage, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &directory);
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    machine = MappedImage->NtHeaders->FileHeader.Machine;
+
+    if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+    {
+        PIMAGE_LOAD_CONFIG_DIRECTORY32 config32;
+
+        if (machine != IMAGE_FILE_MACHINE_I386)
+            return STATUS_NOT_SUPPORTED;
+
+        status = PhGetMappedImageLoadConfig32(MappedImage, &config32);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        // 32-bit images may declare the original 64 byte directory whatever the real size is.
+        if (directory->Size != 64 && directory->Size != config32->Size)
+            return STATUS_INVALID_IMAGE_FORMAT;
+        if (!RTL_CONTAINS_FIELD(config32, config32->Size, HotPatchTableOffset))
+            return STATUS_INVALID_VIEW_SIZE;
+
+        tableOffset = config32->HotPatchTableOffset;
+        imageSize = ((PIMAGE_OPTIONAL_HEADER32)&MappedImage->NtHeaders32->OptionalHeader)->SizeOfImage;
+        imageMachine = IMAGE_HOT_PATCH_BASE_MACHINE_I386;
+        hybrid = FALSE;
+    }
+    else if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    {
+        PIMAGE_LOAD_CONFIG_DIRECTORY64 config64;
+
+        if (machine == IMAGE_FILE_MACHINE_AMD64)
+            imageMachine = IMAGE_HOT_PATCH_BASE_MACHINE_AMD64;
+        else if (machine == IMAGE_FILE_MACHINE_ARM64)
+            imageMachine = IMAGE_HOT_PATCH_BASE_MACHINE_ARM64;
+        else
+            return STATUS_NOT_SUPPORTED;
+
+        status = PhGetMappedImageLoadConfig64(MappedImage, &config64);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        if (directory->Size != config64->Size)
+            return STATUS_INVALID_IMAGE_FORMAT;
+        if (!RTL_CONTAINS_FIELD(config64, config64->Size, HotPatchTableOffset))
+            return STATUS_INVALID_VIEW_SIZE;
+
+        tableOffset = config64->HotPatchTableOffset;
+        imageSize = ((PIMAGE_OPTIONAL_HEADER64)&MappedImage->NtHeaders->OptionalHeader)->SizeOfImage;
+        hybrid = config64->CHPEMetadataPointer != 0;
+    }
+    else
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (tableOffset == 0)
+        return STATUS_INVALID_FILE_FOR_SECTION;
+    if (tableOffset > imageSize || imageSize - tableOffset < RTL_SIZEOF_THROUGH_FIELD(IMAGE_HOT_PATCH_INFO, Size))
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    status = PhMappedImageRvaToVa(MappedImage, tableOffset, &info);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    if (!info)
+        return STATUS_INVALID_PARAMETER;
+
+    __try
+    {
+        PhMappedImageProbe(MappedImage, info, RTL_SIZEOF_THROUGH_FIELD(IMAGE_HOT_PATCH_INFO, Size));
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+
+    switch (info->Version)
+    {
+    case 1:
+        infoSize = RTL_SIZEOF_THROUGH_FIELD(IMAGE_HOT_PATCH_INFO, BaseImageCount);
+        break;
+    case 2:
+        infoSize = RTL_SIZEOF_THROUGH_FIELD(IMAGE_HOT_PATCH_INFO, BufferOffset);
+        break;
+    case 3:
+        infoSize = RTL_SIZEOF_THROUGH_FIELD(IMAGE_HOT_PATCH_INFO, ExtraPatchSize);
+        break;
+    case 4:
+        infoSize = RTL_SIZEOF_THROUGH_FIELD(IMAGE_HOT_PATCH_INFO, Flags);
+        break;
+    default:
+        return STATUS_UNKNOWN_REVISION;
+    }
+
+    if (info->Size < infoSize || info->Size > imageSize - tableOffset)
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    __try
+    {
+        PhMappedImageProbe(MappedImage, info, info->Size);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+
+    if (info->SequenceNumber == 0 || info->BaseImageList == 0)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    if (info->BaseImageCount > (MAXULONG - info->BaseImageList) / sizeof(ULONG))
+        return STATUS_INVALID_IMAGE_FORMAT;
+    if (info->BaseImageList + info->BaseImageCount * sizeof(ULONG) > info->Size)
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    if (hybrid)
+    {
+        if (info->BaseImageCount == 0)
+            return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    else if (info->BaseImageCount != 1)
+    {
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    if (info->Version >= 3)
+    {
+        if (info->ExtraPatchSize > MAXUSHORT)
+            return STATUS_INVALID_IMAGE_FORMAT;
+
+        recordSize = 2 + info->ExtraPatchSize;
+    }
+    else
+    {
+        recordSize = 2;
+    }
+
+    baseList = PTR_ADD_OFFSET(info, info->BaseImageList);
+    machines = 0;
+    previousBase = NULL;
+    status = STATUS_INVALID_IMAGE_FORMAT;
+
+    PhInitializeArray(&baseArray, sizeof(PIMAGE_HOT_PATCH_BASE), 3);
+    PhInitializeArray(&recordArray, sizeof(PH_IMAGE_HOT_PATCH_RECORD), 16);
+
+    for (ULONG i = 0; i < info->BaseImageCount; i++)
+    {
+        PIMAGE_HOT_PATCH_BASE base;
+        ULONG baseMachine;
+        PULONG patchTable;
+        ULONG remaining;
+
+        if (baseList[i] == 0 || (ULONG64)baseList[i] + sizeof(IMAGE_HOT_PATCH_BASE) > info->Size)
+            goto CleanupExit;
+
+        base = PTR_ADD_OFFSET(info, baseList[i]);
+
+        if (base->Flags & IMAGE_HOT_PATCH_BASE_MACHINE_I386)
+            baseMachine = IMAGE_HOT_PATCH_BASE_MACHINE_I386;
+        else if (base->Flags & IMAGE_HOT_PATCH_BASE_MACHINE_AMD64)
+            baseMachine = IMAGE_HOT_PATCH_BASE_MACHINE_AMD64;
+        else
+            baseMachine = base->Flags & IMAGE_HOT_PATCH_BASE_MACHINE_ARM64;
+
+        if (hybrid)
+        {
+            if (baseMachine == 0 || FlagOn(machines, baseMachine))
+                goto CleanupExit;
+
+            machines |= baseMachine;
+        }
+        else if (baseMachine != 0 && baseMachine != imageMachine)
+        {
+            goto CleanupExit;
+        }
+
+        // The base images of a hybrid patch describe one original image.
+        if (previousBase && (
+            base->SequenceNumber != previousBase->SequenceNumber ||
+            base->OriginalTimeDateStamp != previousBase->OriginalTimeDateStamp ||
+            base->OriginalCheckSum != previousBase->OriginalCheckSum ||
+            base->CodeIntegritySize != previousBase->CodeIntegritySize
+            ))
+        {
+            goto CleanupExit;
+        }
+
+        previousBase = base;
+        PhAddItemArray(&baseArray, &base);
+
+        if (base->PatchTable == 0 || base->PatchTable >= info->Size)
+            goto CleanupExit;
+
+        patchTable = PTR_ADD_OFFSET(info, base->PatchTable);
+        remaining = (ULONG)((info->Size - base->PatchTable) / sizeof(ULONG));
+
+        while (TRUE)
+        {
+            ULONG chunk;
+            ULONG type;
+            ULONG count;
+
+            if (remaining == 0)
+                goto CleanupExit;
+
+            chunk = *patchTable++;
+            remaining--;
+
+            if (chunk == 0)
+                break;
+
+            type = chunk & IMAGE_HOT_PATCH_CHUNK_TYPE;
+            count = chunk & IMAGE_HOT_PATCH_CHUNK_SIZE;
+
+            if (chunk & (IMAGE_HOT_PATCH_CHUNK_RESERVED | IMAGE_HOT_PATCH_CHUNK_OBLIGATORY))
+                goto CleanupExit;
+            if (!(chunk & IMAGE_HOT_PATCH_CHUNK_INVERSE) && type != IMAGE_HOT_PATCH_FUNCTION)
+                goto CleanupExit;
+            if (count > remaining / recordSize)
+                goto CleanupExit;
+
+            remaining -= count * recordSize;
+
+            for (ULONG j = 0; j < count; j++)
+            {
+                PH_IMAGE_HOT_PATCH_RECORD record;
+
+                if (type == IMAGE_HOT_PATCH_DYNAMIC_VALUE && patchTable[1] == MAXULONG)
+                    goto CleanupExit;
+
+                record.BaseIndex = i;
+                record.Chunk = chunk;
+                record.NumberOfValues = recordSize;
+                record.Values = patchTable;
+                PhAddItemArray(&recordArray, &record);
+
+                patchTable += recordSize;
+            }
+        }
+    }
+
+    HotPatch->MappedImage = MappedImage;
+    HotPatch->Info = info;
+    HotPatch->InfoSize = infoSize;
+    HotPatch->NumberOfBases = (ULONG)baseArray.Count;
+    HotPatch->Bases = PhFinalArrayItems(&baseArray);
+    HotPatch->NumberOfRecords = (ULONG)recordArray.Count;
+    HotPatch->Records = PhFinalArrayItems(&recordArray);
+
+    return STATUS_SUCCESS;
+
+CleanupExit:
+    PhDeleteArray(&baseArray);
+    PhDeleteArray(&recordArray);
+
+    return status;
+}
+
+/**
+ * Frees the hot patch information returned by PhGetMappedImageHotPatch.
+ *
+ * \param HotPatch The hot patch information.
+ */
+VOID PhFreeMappedImageHotPatch(
+    _In_ PPH_MAPPED_IMAGE_HOT_PATCH HotPatch
+    )
+{
+    if (HotPatch->Bases)
+    {
+        PhFree(HotPatch->Bases);
+        HotPatch->Bases = NULL;
+    }
+
+    if (HotPatch->Records)
+    {
+        PhFree(HotPatch->Records);
+        HotPatch->Records = NULL;
+    }
+
+    HotPatch->NumberOfBases = 0;
+    HotPatch->NumberOfRecords = 0;
+}
+
+static int __cdecl PhpCompareHotSwapEndpointNames(
+    _In_ const void *Name1,
+    _In_ const void *Name2
+    )
+{
+    return strcmp(*(PCSTR *)Name1, *(PCSTR *)Name2);
+}
+
+/**
+ * Gets the driver hot-swap (DriverProxy) endpoint table from the .shsept section.
+ *
+ * \param MappedImage The mapped image.
+ * \param Endpoints Receives the endpoint table. Free it with PhFreeMappedImageHotSwapEndpoints.
+ * \return NTSTATUS Successful or errant status.
+ * \remarks The table is accepted only if the secure kernel would accept it
+ * (SkmiValidateDriverProxyEndpointInfo): the entries fill the section exactly, their number
+ * matches the header, and every name starts right after the machine-specific fields and is unique.
+ * Callers pick the x64 or ARM64 entry layout from the image machine.
+ */
+NTSTATUS PhGetMappedImageHotSwapEndpoints(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _Out_ PPH_MAPPED_IMAGE_HOTSWAP_ENDPOINTS Endpoints
+    )
+{
+    NTSTATUS status;
+    PIMAGE_SECTION_HEADER section;
+    PIMAGE_HOTSWAP_ENDPOINT_INFO_HEADER_V2 header;
+    ULONG sectionSize;
+    ULONG nameOffset;
+    ULONG offset;
+    ULONG entryCapacity;
+    PH_ARRAY entryArray;
+    PCSTR *names;
+
+    memset(Endpoints, 0, sizeof(PH_MAPPED_IMAGE_HOTSWAP_ENDPOINTS));
+
+    if (!(section = PhMappedImageSectionByName(MappedImage, L"" IMAGE_HOTSWAP_ENDPOINT_TABLE_SECTION, FALSE)))
+        return STATUS_NOT_FOUND;
+
+    switch (MappedImage->NtHeaders->FileHeader.Machine)
+    {
+    case IMAGE_FILE_MACHINE_AMD64:
+        nameOffset = UFIELD_OFFSET(IMAGE_HOTSWAP_X64_ENDPOINT_INFO_ENTRY_V2, Name);
+        break;
+    case IMAGE_FILE_MACHINE_ARM64:
+        nameOffset = UFIELD_OFFSET(IMAGE_HOTSWAP_ARM64_ENDPOINT_INFO_ENTRY_V2, Name);
+        break;
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    // The secure kernel validates VirtualSize bytes of the loaded section. A file that backs
+    // fewer of them cannot be walked the same way.
+    sectionSize = section->Misc.VirtualSize;
+
+    if (!FlagOn(MappedImage->Flags, PH_MAPPED_IMAGE_FLAG_SEC_IMAGE) && sectionSize > section->SizeOfRawData)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    if (sectionSize < sizeof(IMAGE_HOTSWAP_ENDPOINT_INFO_HEADER_V2))
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    status = PhMappedImageRvaToVa(MappedImage, section->VirtualAddress, &header);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    if (!header)
+        return STATUS_INVALID_PARAMETER;
+
+    __try
+    {
+        PhMappedImageProbe(MappedImage, header, sectionSize);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+
+    if (header->Common.Version != IMAGE_HOTSWAP_ENDPOINT_INFO_V2)
+        return STATUS_UNKNOWN_REVISION;
+    if (header->Common.Size < sizeof(IMAGE_HOTSWAP_ENDPOINT_INFO_HEADER_V2) || header->Common.Size > sectionSize)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    if (header->Count == 0)
+        return STATUS_INVALID_IMAGE_FORMAT;
+
+    entryCapacity = (sectionSize - header->Common.Size) / sizeof(IMAGE_HOTSWAP_ENDPOINT_INFO_ENTRY_COMMON);
+
+    if (entryCapacity > header->Count)
+        entryCapacity = header->Count;
+
+    PhInitializeArray(&entryArray, sizeof(PH_IMAGE_HOTSWAP_ENDPOINT), entryCapacity);
+    status = STATUS_INVALID_IMAGE_FORMAT;
+
+    for (offset = header->Common.Size; offset < sectionSize; )
+    {
+        PIMAGE_HOTSWAP_ENDPOINT_INFO_ENTRY_COMMON entry;
+        PH_IMAGE_HOTSWAP_ENDPOINT endpoint;
+        PCSTR name;
+
+        if (sectionSize - offset < sizeof(IMAGE_HOTSWAP_ENDPOINT_INFO_ENTRY_COMMON))
+            goto CleanupExit;
+
+        entry = PTR_ADD_OFFSET(header, offset);
+
+        if (
+            entry->Size < sizeof(IMAGE_HOTSWAP_ENDPOINT_INFO_ENTRY_COMMON) ||
+            entry->Size > sectionSize - offset ||
+            entry->NameSize == 0 ||
+            entry->NameOffset != nameOffset ||
+            entry->NameOffset > entry->Size ||
+            entry->NameSize > entry->Size - entry->NameOffset
+            )
+        {
+            goto CleanupExit;
+        }
+
+        name = PTR_ADD_OFFSET(entry, entry->NameOffset);
+
+        if (name[entry->NameSize - 1] != ANSI_NULL)
+            goto CleanupExit;
+        if (entryArray.Count == header->Count)
+            goto CleanupExit;
+
+        endpoint.Entry = entry;
+        endpoint.Name = name;
+        PhAddItemArray(&entryArray, &endpoint);
+
+        offset += entry->Size;
+    }
+
+    if (entryArray.Count != header->Count)
+        goto CleanupExit;
+
+    names = PhAllocate(entryArray.Count * sizeof(PCSTR));
+
+    for (SIZE_T i = 0; i < entryArray.Count; i++)
+        names[i] = ((PPH_IMAGE_HOTSWAP_ENDPOINT)PhItemArray(&entryArray, i))->Name;
+
+    qsort(names, entryArray.Count, sizeof(PCSTR), PhpCompareHotSwapEndpointNames);
+
+    for (SIZE_T i = 1; i < entryArray.Count; i++)
+    {
+        if (strcmp(names[i], names[i - 1]) == 0)
+        {
+            PhFree(names);
+            goto CleanupExit;
+        }
+    }
+
+    PhFree(names);
+
+    Endpoints->MappedImage = MappedImage;
+    Endpoints->Header = header;
+    Endpoints->NumberOfEntries = (ULONG)entryArray.Count;
+    Endpoints->Entries = PhFinalArrayItems(&entryArray);
+
+    return STATUS_SUCCESS;
+
+CleanupExit:
+    PhDeleteArray(&entryArray);
+
+    return status;
+}
+
+/**
+ * Frees the endpoint table returned by PhGetMappedImageHotSwapEndpoints.
+ *
+ * \param Endpoints The endpoint table.
+ */
+VOID PhFreeMappedImageHotSwapEndpoints(
+    _In_ PPH_MAPPED_IMAGE_HOTSWAP_ENDPOINTS Endpoints
+    )
+{
+    if (Endpoints->Entries)
+    {
+        PhFree(Endpoints->Entries);
+        Endpoints->Entries = NULL;
+    }
+
+    Endpoints->NumberOfEntries = 0;
+}
+
+/**
  * Maps PE image update hash data.
  *
  * \param HashContext The HashContext parameter.
@@ -6751,6 +9179,9 @@ NTSTATUS PhMappedImageUpdateHashData(
 
     __try
     {
+#if defined(_WIN64)
+        status = PhUpdateHash(HashContext, Buffer, (SIZE_T)BufferLength);
+#else
         if (BufferLength >= ULONG_MAX)
         {
             PBYTE address;
@@ -6758,7 +9189,7 @@ NTSTATUS PhMappedImageUpdateHashData(
             ULONG blockSize;
 
             // Chunk the data into smaller blocks when the buffer length
-            // overflows the maximum length of the BCryptHashData function.
+            // overflows the 32-bit SIZE_T length of the PhUpdateHash function.
 
             address = (PBYTE)Buffer;
             numberOfBytes = BufferLength;
@@ -6780,8 +9211,9 @@ NTSTATUS PhMappedImageUpdateHashData(
         }
         else
         {
-            status = PhUpdateHash(HashContext, Buffer, (ULONG)BufferLength);
+            status = PhUpdateHash(HashContext, Buffer, (SIZE_T)BufferLength);
         }
+#endif
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -6797,17 +9229,169 @@ typedef struct _PH_MAPPED_IMAGE_HASH_REGION
     ULONG64 Length;
 } PH_MAPPED_IMAGE_HASH_REGION;
 
+// WIN_CERTIFICATE header layout (wintrust.h) decoded locally to avoid the
+// heavy wintrust.h dependency. The attribute certificate table is a packed
+// array of these, each 8-byte (quadword) aligned. N.B. the security data
+// directory's VirtualAddress is a file offset, not an RVA.
+typedef struct _PH_WIN_CERTIFICATE_HEADER
+{
+    ULONG Length;            // dwLength: size of the whole entry incl. this header
+    USHORT Revision;         // wRevision
+    USHORT CertificateType;  // wCertificateType
+    // BYTE bCertificate[] follows
+} PH_WIN_CERTIFICATE_HEADER, *PPH_WIN_CERTIFICATE_HEADER;
+
+/**
+ * Enumerates the WIN_CERTIFICATE entries in the image security directory
+ * (IMAGE_DIRECTORY_ENTRY_SECURITY).
+ *
+ * \param MappedImage The mapped image to inspect.
+ * \param Security Receives the enumerated entries. Free with PhFreeMappedImageSecurity.
+ * \return NTSTATUS Successful or errant status. STATUS_NOT_FOUND when the image has no
+ * security directory.
+ */
+NTSTATUS PhGetMappedImageSecurity(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _Out_ PPH_MAPPED_IMAGE_SECURITY Security
+    )
+{
+    NTSTATUS status;
+    PIMAGE_DATA_DIRECTORY dataDirectory;
+    PBYTE directoryBase;
+    ULONG directorySize;
+    ULONG offset;
+    ULONG count;
+    PPH_IMAGE_SECURITY_ENTRY entries = NULL;
+
+    memset(Security, 0, sizeof(PH_MAPPED_IMAGE_SECURITY));
+
+    status = PhGetMappedImageDataDirectory(
+        MappedImage,
+        IMAGE_DIRECTORY_ENTRY_SECURITY,
+        &dataDirectory
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (dataDirectory->VirtualAddress == 0 || dataDirectory->Size == 0)
+        return STATUS_NOT_FOUND;
+
+    directorySize = dataDirectory->Size;
+
+    // The security directory VirtualAddress is a file offset (not an RVA).
+
+    directoryBase = PTR_ADD_OFFSET(MappedImage->ViewBase, dataDirectory->VirtualAddress);
+
+    __try
+    {
+        PhMappedImageProbe(MappedImage, directoryBase, directorySize);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+
+    // First count valid, in-bounds entries.
+    count = 0;
+    offset = 0;
+
+    while (offset < directorySize)
+    {
+        PPH_WIN_CERTIFICATE_HEADER header;
+        ULONG entryLength;
+
+        if (directorySize - offset < sizeof(PH_WIN_CERTIFICATE_HEADER))
+            break;
+
+        header = (PPH_WIN_CERTIFICATE_HEADER)PTR_ADD_OFFSET(directoryBase, offset);
+        entryLength = header->Length;
+
+        if (entryLength < sizeof(PH_WIN_CERTIFICATE_HEADER))
+            break;
+        if (entryLength > directorySize - offset)
+            break;
+
+        count++;
+
+        // Advance to the next 8-byte aligned entry.
+        offset += ALIGN_UP_BY(entryLength, 8);
+    }
+
+    if (count == 0)
+        return STATUS_NOT_FOUND;
+
+    entries = PhAllocateSafe(count * sizeof(PH_IMAGE_SECURITY_ENTRY));
+    if (!entries) return STATUS_NO_MEMORY;
+
+    // Second pass: fill the entry array.
+
+    count = 0;
+    offset = 0;
+
+    while (offset < directorySize)
+    {
+        PPH_WIN_CERTIFICATE_HEADER header;
+        ULONG entryLength;
+
+        if (directorySize - offset < sizeof(PH_WIN_CERTIFICATE_HEADER))
+            break;
+
+        header = (PPH_WIN_CERTIFICATE_HEADER)PTR_ADD_OFFSET(directoryBase, offset);
+        entryLength = header->Length;
+
+        if (entryLength < sizeof(PH_WIN_CERTIFICATE_HEADER))
+            break;
+        if (entryLength > directorySize - offset)
+            break;
+
+        entries[count].Revision = header->Revision;
+        entries[count].CertificateType = header->CertificateType;
+        entries[count].CertificateLength = entryLength - sizeof(PH_WIN_CERTIFICATE_HEADER);
+        entries[count].Certificate = PTR_ADD_OFFSET(header, sizeof(PH_WIN_CERTIFICATE_HEADER));
+        count++;
+
+        offset += ALIGN_UP_BY(entryLength, 8);
+    }
+
+    Security->MappedImage = MappedImage;
+    Security->DataDirectory = dataDirectory;
+    Security->NumberOfEntries = count;
+    Security->Entries = entries;
+
+    return STATUS_SUCCESS;
+}
+
+/**
+ * Frees the entries returned by PhGetMappedImageSecurity.
+ *
+ * \param Security The structure populated by PhGetMappedImageSecurity.
+ */
+VOID PhFreeMappedImageSecurity(
+    _In_opt_ PPH_MAPPED_IMAGE_SECURITY Security
+    )
+{
+    if (Security && Security->Entries)
+    {
+        PhFree(Security->Entries);
+        Security->Entries = NULL;
+        Security->NumberOfEntries = 0;
+    }
+}
+
 /**
  * Gets mapped image authenticode hash.
  *
  * \param MappedImage The MappedImage parameter.
  * \param Algorithm The Algorithm parameter.
+ * \param Flags PH_GET_IMAGE_AUTHENTICODE_* flags (e.g. PH_GET_IMAGE_AUTHENTICODE_PADDED).
  * \param AuthenticodeHash The AuthenticodeHash parameter.
  * \return NTSTATUS Successful or errant status.
  */
-NTSTATUS PhGetMappedImageAuthenticodeHash(
+NTSTATUS PhGetMappedImageAuthenticodeHashEx(
     _In_ PPH_MAPPED_IMAGE MappedImage,
     _In_ PH_HASH_ALGORITHM Algorithm,
+    _In_ ULONG Flags,
     _Out_ PPH_STRING* AuthenticodeHash
     )
 {
@@ -6894,6 +9478,23 @@ NTSTATUS PhGetMappedImageAuthenticodeHash(
             }
         }
 
+        // Append zero bytes to the hash stream to align the file size to 8 bytes
+        // when either security directory field is zero, matching the Windows PE
+        // SIP. Use the same condition as the region selection above. (dmex)
+        if (NT_SUCCESS(status) &&
+            FlagOn(Flags, PH_GET_IMAGE_AUTHENTICODE_PADDED) &&
+            (!imageSecurityAddress || !imageSecuritySize))
+        {
+            ULONG padding = (8 - (ULONG)(MappedImage->ViewSize & 7)) & 7;
+
+            if (padding)
+            {
+                UCHAR zeros[8] = { 0 };
+
+                status = PhMappedImageUpdateHashData(&hashContext, zeros, padding);
+            }
+        }
+
         if (NT_SUCCESS(status))
         {
             ULONG hashLength = PH_HASH_SHA256_LENGTH;
@@ -6918,6 +9519,23 @@ NTSTATUS PhGetMappedImageAuthenticodeHash(
     }
 
     return status;
+}
+
+/**
+ * Gets mapped image authenticode hash.
+ *
+ * \param MappedImage The MappedImage parameter.
+ * \param Algorithm The Algorithm parameter.
+ * \param AuthenticodeHash The AuthenticodeHash parameter.
+ * \return NTSTATUS Successful or errant status.
+ */
+NTSTATUS PhGetMappedImageAuthenticodeHash(
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ PH_HASH_ALGORITHM Algorithm,
+    _Out_ PPH_STRING* AuthenticodeHash
+    )
+{
+    return PhGetMappedImageAuthenticodeHashEx(MappedImage, Algorithm, 0, AuthenticodeHash);
 }
 
 /**
@@ -7108,12 +9726,33 @@ NTSTATUS PhGetMappedImageWdacHash(
             if (offset >= imageSizeOfHeaders)
                 break;
 
-            status = PhUpdateHash(&hashContext, PTR_ADD_OFFSET(MappedImage->ViewBase, offset), sizeof(BYTE));
+            {
+                ULONG end = min(PAGE_SIZE, imageSizeOfHeaders);
 
-            if (!NT_SUCCESS(status))
-                break;
+                if (imageChecksumOffset > offset && imageChecksumOffset < end)
+                    end = imageChecksumOffset;
+                if (imageSecurityOffset > offset && imageSecurityOffset < end)
+                    end = imageSecurityOffset;
 
-            offset++;
+                // The original loop hashes one byte after a skip, even if the
+                // skip crosses PAGE_SIZE. Retain that behavior for malformed headers.
+
+                if (end <= offset)
+                {
+                    end = offset + 1;
+                }
+
+                status = PhMappedImageUpdateHashData(
+                    &hashContext,
+                    PTR_ADD_OFFSET(MappedImage->ViewBase, offset),
+                    end - offset
+                    );
+
+                if (!NT_SUCCESS(status))
+                    break;
+
+                offset = end;
+            }
         }
 
         if (NT_SUCCESS(status))
@@ -7124,7 +9763,8 @@ NTSTATUS PhGetMappedImageWdacHash(
                 PVOID paddingBuffer;
 
                 paddingLength = PAGE_SIZE - offset;
-                paddingBuffer = PhAllocateZero(paddingLength);
+                paddingBuffer = PhAllocateZeroSafe(paddingLength);
+                if (!paddingBuffer) return STATUS_NO_MEMORY;
 
                 status = PhUpdateHash(&hashContext, paddingBuffer, paddingLength);
                 PhFree(paddingBuffer);
@@ -7207,30 +9847,36 @@ ULONG PhGetMappedImageCHPEVersion(
     {
         PIMAGE_LOAD_CONFIG_DIRECTORY32 config32;
 
-        if (NT_SUCCESS(PhGetMappedImageLoadConfig32(MappedImage, &config32)) &&
+        if (
+            NT_SUCCESS(PhGetMappedImageLoadConfig32(MappedImage, &config32)) &&
             RTL_CONTAINS_FIELD(config32, config32->Size, CHPEMetadataPointer) &&
-            config32->CHPEMetadataPointer)
+            config32->CHPEMetadataPointer
+            )
         {
             PIMAGE_CHPE_METADATA_X86 chpe32;
 
-            chpe32 = PhMappedImageVaToVa(MappedImage, config32->CHPEMetadataPointer, NULL);
-            if (chpe32)
+            if (NT_SUCCESS(PhMappedImageVaToVa(MappedImage, (ULONG_PTR)config32->CHPEMetadataPointer, &chpe32, NULL)))
+            {
                 return chpe32->Version;
+            }
         }
     }
     else if (MappedImage->Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
     {
         PIMAGE_LOAD_CONFIG_DIRECTORY64 config64;
 
-        if (NT_SUCCESS(PhGetMappedImageLoadConfig64(MappedImage, &config64)) &&
+        if (
+            NT_SUCCESS(PhGetMappedImageLoadConfig64(MappedImage, &config64)) &&
             RTL_CONTAINS_FIELD(config64, config64->Size, CHPEMetadataPointer) &&
-            config64->CHPEMetadataPointer)
+            config64->CHPEMetadataPointer
+            )
         {
             PIMAGE_ARM64EC_METADATA chpe64;
 
-            chpe64 = PhMappedImageVaToVa(MappedImage, config64->CHPEMetadataPointer, NULL);
-            if (chpe64)
+            if (NT_SUCCESS(PhMappedImageVaToVa(MappedImage, (ULONG_PTR)config64->CHPEMetadataPointer, &chpe64, NULL)))
+            {
                 return chpe64->Version;
+            }
         }
     }
 
@@ -7656,7 +10302,10 @@ NTSTATUS PhGetMappedImageTraceLogging(
     // Scan for "ETW0" signature
     //
 
-    while (PhPtrAdvance(&baseAddress, &endAddress, sizeof(BYTE[4])))
+    while (
+        (ULONG_PTR)baseAddress <= (ULONG_PTR)endAddress &&
+        (ULONG_PTR)endAddress - (ULONG_PTR)baseAddress >= sizeof(BYTE[4])
+        )
     {
         if (
             ((PUCHAR)baseAddress)[0] == 'E' &&

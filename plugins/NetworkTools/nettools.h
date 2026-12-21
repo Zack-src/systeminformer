@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2013
- *     dmex    2012-2023
+ *     dmex    2012-2026
  *
  */
 
@@ -35,6 +35,7 @@
 #define SETTING_NAME_TRACERT_TREE_LIST_COLUMNS (PLUGIN_NAME L".TracertTreeColumns")
 #define SETTING_NAME_TRACERT_TREE_LIST_SORT (PLUGIN_NAME L".TracertTreeSort")
 #define SETTING_NAME_TRACERT_MAX_HOPS (PLUGIN_NAME L".TracertMaxHops")
+#define SETTING_NAME_TRACERT_PING_CONTINUOUS (PLUGIN_NAME L".TracertPingContinuous")
 #define SETTING_NAME_WHOIS_WINDOW_POSITION (PLUGIN_NAME L".WhoisWindowPosition")
 #define SETTING_NAME_WHOIS_WINDOW_SIZE (PLUGIN_NAME L".WhoisWindowSize")
 #define SETTING_NAME_WHOIS_IPV6_SUPPORT (PLUGIN_NAME L".WhoisProtocolSupport")
@@ -50,6 +51,7 @@ extern SIZE GeoCountryImageSize;
 extern CONST PH_STRINGREF GeoDbCityFileName;
 extern CONST PH_STRINGREF GeoDbCountryFileName;
 extern HWND NetworkTreeNewHandle;
+extern BOOLEAN NetworkExtensionEnabled;
 extern PPH_STRING SearchboxText;
 
 // ICMP Packet Length: (msdn: IcmpSendEcho2/Icmp6SendEcho2)
@@ -104,6 +106,7 @@ typedef struct _NETWORK_PING_CONTEXT
     HWND ParentWindowHandle;
     HWND StatusHandle;
     HWND PingGraphHandle;
+    HWND PanelWindowHandle;
     HFONT FontHandle;
 
     ULONG Timeout;
@@ -120,6 +123,8 @@ typedef struct _NETWORK_PING_CONTEXT
 
     PH_NETWORK_ACTION Action;
     PH_LAYOUT_MANAGER LayoutManager;
+    RECT PingGraphMargin;
+    RECT PingGraphMarginScaled;
     PH_WORK_QUEUE PingWorkQueue;
     PH_GRAPH_STATE PingGraphState;
     PH_CIRCULAR_BUFFER_FLOAT PingSuccessHistory;
@@ -140,10 +145,32 @@ VOID ShowPingWindow(
 
 VOID ShowPingWindowFromAddress(
     _In_ HWND ParentWindowHandle,
-    _In_ PH_IP_ENDPOINT RemoteEndpoint
+    _In_ PPH_IP_ENDPOINT RemoteEndpoint
     );
 
 // whois.c
+
+typedef _Function_class_(NETWORKTOOLS_WHOIS_PROGRESS)
+VOID NTAPI NETWORKTOOLS_WHOIS_PROGRESS(
+    _In_ PCWSTR Message,
+    _In_opt_ PVOID Context
+    );
+typedef NETWORKTOOLS_WHOIS_PROGRESS* PNETWORKTOOLS_WHOIS_PROGRESS;
+
+_Success_(return)
+BOOLEAN NetworkToolsQueryWhois(
+    _In_ PCWSTR Address,
+    _In_ BOOLEAN Ipv6Support,
+    _In_opt_ PNETWORKTOOLS_WHOIS_PROGRESS Progress,
+    _In_opt_ PVOID Context,
+    _Out_ PPH_STRING* Response
+    );
+
+BOOLEAN NTAPI NetworkToolsWhoisQuery(
+    _In_ PCWSTR Address,
+    _In_ BOOLEAN Ipv6Support,
+    _Out_ PPH_STRING* Response
+    );
 
 typedef struct _NETWORK_WHOIS_CONTEXT
 {
@@ -169,7 +196,29 @@ VOID ShowWhoisWindow(
 
 VOID ShowWhoisWindowFromAddress(
     _In_ HWND ParentWindowHandle,
-    _In_ PH_IP_ENDPOINT RemoteEndpoint
+    _In_ PPH_IP_ENDPOINT RemoteEndpoint
+    );
+
+_Success_(return)
+BOOLEAN WhoisExtractServerUrl(
+    _In_ PPH_STRING WhoisResponse,
+    _Out_opt_ PPH_STRING *WhoisServerAddress
+    );
+
+_Success_(return)
+BOOLEAN WhoisExtractReferralServer(
+    _In_ PPH_STRING WhoisResponse,
+    _Out_opt_ PPH_STRING *WhoisServerAddress,
+    _Out_opt_ USHORT *WhoisServerPort
+    );
+
+_Success_(return)
+BOOLEAN WhoisQueryServer(
+    _In_ PCWSTR WhoisServerAddress,
+    _In_ USHORT WhoisServerPort,
+    _In_ PCWSTR WhoisQueryAddress,
+    _In_ BOOLEAN Ipv6Support,
+    _Out_ PPH_STRING* WhoisQueryResponse
     );
 
 // tracert.c
@@ -183,21 +232,33 @@ typedef struct _NETWORK_TRACERT_CONTEXT
     HFONT FontHandle;
     HFONT TreeNewFont;
     PH_LAYOUT_MANAGER LayoutManager;
+    HIMAGELIST CountryImageList;
+    SIZE CountryImageSize;
+    PPH_LIST CountryImageCache;
 
     ULONG Timeout;
     ULONG MaximumHops;
+    volatile LONG MaximumTTL;
     BOOLEAN Cancel;
     PH_WORK_QUEUE WorkQueue;
 
     ULONG TreeNewSortColumn;
     PH_SORT_ORDER TreeNewSortOrder;
+    PH_TN_FILTER_SUPPORT FilterSupport;
+    PPH_TN_FILTER_ENTRY TreeFilterEntry;
     PPH_HASHTABLE NodeHashtable;
     PPH_LIST NodeList;
     PPH_LIST NodeRootList;
+    SLIST_HEADER ReplyListHead;
 
     PH_IP_ENDPOINT RemoteEndpoint;
     ULONG RemoteAddressStringLength;
     WCHAR RemoteAddressString[INET6_ADDRSTRLEN];
+
+    ULONG PingIndex;
+    LONG WindowDpi;
+    volatile BOOLEAN PingContinuous;
+    volatile BOOLEAN TracingActive;
 } NETWORK_TRACERT_CONTEXT, *PNETWORK_TRACERT_CONTEXT;
 
 VOID ShowTracertWindow(
@@ -207,7 +268,12 @@ VOID ShowTracertWindow(
 
 VOID ShowTracertWindowFromAddress(
     _In_ HWND ParentWindowHandle,
-    _In_ PH_IP_ENDPOINT RemoteEndpoint
+    _In_ PPH_IP_ENDPOINT RemoteEndpoint
+    );
+
+BOOLEAN TracertInitializeCountryImageList(
+    _Inout_ PNETWORK_TRACERT_CONTEXT Context,
+    _In_ ULONG WindowDpi
     );
 
 // options.c
@@ -234,7 +300,8 @@ typedef struct _NETWORK_EXTENSION
             BOOLEAN LocalValid : 1;
             BOOLEAN RemoteValid : 1;
             BOOLEAN StatsEnabled : 1;
-            BOOLEAN Spare : 4;
+            BOOLEAN NodePresent : 1;
+            BOOLEAN Spare : 3;
         };
     };
 
@@ -272,13 +339,36 @@ typedef enum _NETWORK_COLUMN_ID
 
 // country.c
 
+_Success_(return)
+BOOLEAN NetToolsLookupCountryResource(
+    _In_ ULONG GeoNameID,
+    _Out_ LONG *ResourceID
+    );
+
+HIMAGELIST NetToolsGetCountryImageList(
+    _In_ HWND WindowHandle
+    );
+
+BOOLEAN NetToolsInitializeCountryImageList(
+    _In_ HWND WindowHandle,
+    _In_ LONG WindowDpi
+    );
+
 VOID FreeGeoLiteDb(
     VOID
     );
 
 _Success_(return)
+BOOLEAN LookupCountryCodeEx(
+    _In_ PPH_IP_ADDRESS RemoteAddress,
+    _Out_opt_ PULONG CountryNameId,
+    _Out_opt_ PPH_STRING *CountryName,
+    _Out_opt_ PLONG CountryIconIndex
+    );
+
+_Success_(return)
 BOOLEAN LookupCountryCode(
-    _In_ PH_IP_ADDRESS RemoteAddress,
+    _In_ PPH_IP_ADDRESS RemoteAddress,
     _Out_ ULONG *CountryNameId,
     _Out_ PPH_STRING *CountryName
     );
@@ -292,7 +382,7 @@ BOOLEAN LookupSockInAddr4CountryCode(
 
 _Success_(return)
 BOOLEAN LookupSockInAddr6CountryCode(
-    _In_ IN6_ADDR RemoteAddress,
+    _In_ PIN6_ADDR RemoteAddress,
     _Out_ ULONG *CountryNameId,
     _Out_ PPH_STRING *CountryName
     );
@@ -303,8 +393,8 @@ LONG LookupCountryIcon(
 
 VOID DrawCountryIcon(
     _In_ HDC hdc,
-    _In_ RECT rect,
-    _In_ INT Index
+    _In_ PRECT rect,
+    _In_ LONG Index
     );
 
 VOID NetworkToolsGeoDbFlushCache(
@@ -361,15 +451,17 @@ VOID ShowDbInvalidSettingsDialog(
 // ports.c
 typedef struct _RESOLVED_PORT
 {
-    PWSTR Name;
+    PWSTR Name;       // PPH_STRINGREF via SREF()
     USHORT Port;
+    USHORT Protocol;  // IPPROTO_TCP / IPPROTO_UDP
 } RESOLVED_PORT;
 
-extern CONST RESOLVED_PORT ResolvedPortsTable[6265];
+extern CONST RESOLVED_PORT ResolvedPortsTable[];
 
 _Success_(return)
 BOOLEAN LookupPortServiceName(
     _In_ ULONG Port,
+    _In_ ULONG ProtocolType, // IPPROTO_TCP / IPPROTO_UDP
     _Out_ PPH_STRINGREF* ServiceName
     );
 

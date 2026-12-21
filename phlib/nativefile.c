@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2009-2016
- *     dmex    2017-2024
+ *     dmex    2017-2026
  *
  */
 
@@ -91,20 +91,6 @@ NTSTATUS PhCreateFileWin32(
  * \li \c FILE_DOES_NOT_EXIST The file was not opened because it did not exist and \c FILE_OPEN or
  * \c FILE_OVERWRITE was specified in \a CreateDisposition.
  */
-/**
- * Creates or opens a file with extended options.
- *
- * \param FileHandle A variable that receives the file handle.
- * \param FileName The Win32 file name.
- * \param DesiredAccess The desired access to the file.
- * \param AllocationSize The initial allocation size if the file is being created, overwritten, or superseded.
- * \param FileAttributes File attributes applied if the file is created or overwritten.
- * \param ShareAccess The file access granted to other threads.
- * \param CreateDisposition The action to perform if the file does or does not exist.
- * \param CreateOptions The options to apply when the file is opened or created.
- * \param CreateStatus A variable that receives creation information.
- * \return NTSTATUS Successful or errant status.
- */
 NTSTATUS PhCreateFileWin32Ex(
     _Out_ PHANDLE FileHandle,
     _In_ PCWSTR FileName,
@@ -159,9 +145,17 @@ NTSTATUS PhCreateFileWin32Ex(
         status == STATUS_SHARING_VIOLATION &&
         (DesiredAccess & KPH_FILE_READ_ACCESS) == DesiredAccess &&
         CreateDisposition == KPH_FILE_READ_DISPOSITION &&
-        KsiLevel() >= KphLevelMed
+        KsiLevel() == KphLevelMax
         )
     {
+        InitializeObjectAttributes(
+            &objectAttributes,
+            &fileName,
+            OBJ_CASE_INSENSITIVE,
+            NULL,
+            NULL
+            );
+
         status = KphCreateFile(
             &fileHandle,
             DesiredAccess,
@@ -265,9 +259,20 @@ NTSTATUS PhCreateFileWin32ExAlt(
         status == STATUS_SHARING_VIOLATION &&
         (DesiredAccess & KPH_FILE_READ_ACCESS) == DesiredAccess &&
         CreateDisposition == KPH_FILE_READ_DISPOSITION &&
-        KsiLevel() >= KphLevelMed
+        KsiLevel() == KphLevelMax
         )
     {
+        InitializeObjectAttributes(
+            &objectAttributes,
+            &fileName,
+            OBJ_CASE_INSENSITIVE,
+            NULL,
+            NULL
+            );
+
+        memset(&extendedInfo, 0, sizeof(EXTENDED_CREATE_INFORMATION));
+        extendedInfo.ExtendedCreateFlags = CreateFlags;
+
         status = KphCreateFile(
             &fileHandle,
             DesiredAccess,
@@ -301,7 +306,7 @@ NTSTATUS PhCreateFileWin32ExAlt(
  * Creates or opens a file.
  *
  * \param FileHandle A variable that receives the file handle.
- * \param FileName The Win32 file name.
+ * \param FileName The native file name.
  * \param DesiredAccess The desired access to the file.
  * \param FileAttributes File attributes applied if the file is created or overwritten.
  * \param ShareAccess The file access granted to other threads.
@@ -363,9 +368,17 @@ NTSTATUS PhCreateFile(
         status == STATUS_SHARING_VIOLATION &&
         (DesiredAccess & KPH_FILE_READ_ACCESS) == DesiredAccess &&
         CreateDisposition == KPH_FILE_READ_DISPOSITION &&
-        KsiLevel() >= KphLevelMed
+        KsiLevel() == KphLevelMax
         )
     {
+        InitializeObjectAttributes(
+            &objectAttributes,
+            &fileName,
+            OBJ_CASE_INSENSITIVE,
+            NULL,
+            NULL
+            );
+
         status = KphCreateFile(
             &fileHandle,
             DesiredAccess,
@@ -394,7 +407,7 @@ NTSTATUS PhCreateFile(
  * Creates or opens a file.
  *
  * \param FileHandle A variable that receives the file handle.
- * \param FileName The Win32 file name.
+ * \param FileName The native file name.
  * \param DesiredAccess The desired access to the file.
  * \param RootDirectory The root object directory for the file.
  * \param AllocationSize The initial allocation size if the file is being created, overwritten, or superseded.
@@ -474,9 +487,17 @@ NTSTATUS PhCreateFileEx(
         status == STATUS_SHARING_VIOLATION &&
         (DesiredAccess & KPH_FILE_READ_ACCESS) == DesiredAccess &&
         CreateDisposition == KPH_FILE_READ_DISPOSITION &&
-        KsiLevel() >= KphLevelMed
+        KsiLevel() == KphLevelMax
         )
     {
+        InitializeObjectAttributes(
+            &objectAttributes,
+            &fileName,
+            OBJ_CASE_INSENSITIVE,
+            RootDirectory,
+            NULL
+            );
+
         status = KphCreateFile(
             &fileHandle,
             DesiredAccess,
@@ -742,6 +763,12 @@ NTSTATUS PhOpenFileById(
 /**
  * Reopens the specified file handle with different access rights, sharing mode, and flags.
  * Note: This function creates new FILE_OBJECTs compared to other functions simply referencing the existing object.
+ * Note: The reopen is relative to the original handle (RootDirectory with an empty name), so the new handle
+ * refers to the same file and stream as the original handle (including after a rename) and not the original path.
+ * Note: Unlike ReOpenFile, FILE_NON_DIRECTORY_FILE is not implied, so directory handles can be reopened
+ * (ReOpenFile always fails directory handles with STATUS_FILE_IS_A_DIRECTORY/ERROR_ACCESS_DENIED
+ * regardless of FILE_FLAG_BACKUP_SEMANTICS, see https://github.com/MicrosoftDocs/sdk-api/pull/2262).
+ * Pass FILE_NON_DIRECTORY_FILE or FILE_DIRECTORY_FILE in OpenOptions to restrict the handle type.
  *
  * \param FileHandle A variable that receives the file handle.
  * \param OriginalFileHandle A handle to the object to be reopened.
@@ -790,10 +817,19 @@ NTSTATUS PhReOpenFile(
     if (
         status == STATUS_SHARING_VIOLATION &&
         (DesiredAccess & KPH_FILE_READ_ACCESS) == DesiredAccess &&
-        KsiLevel() >= KphLevelMed
+        KsiLevel() == KphLevelMax
         )
     {
         assert(KPH_FILE_READ_DISPOSITION == FILE_OPEN);
+
+        RtlInitEmptyUnicodeString(&fileName, NULL, 0);
+        InitializeObjectAttributes(
+            &objectAttributes,
+            &fileName,
+            OBJ_CASE_INSENSITIVE,
+            OriginalFileHandle,
+            NULL
+            );
 
         status = KphCreateFile(
             &fileHandle,
@@ -1238,16 +1274,9 @@ BOOLEAN PhDoesFileExistWin32(
 
     status = PhQueryAttributesFileWin32(FileName, &basicInfo);
 
-    if (
-        NT_SUCCESS(status) ||
+    return NT_SUCCESS(status) ||
         status == STATUS_SHARING_VIOLATION ||
-        status == STATUS_ACCESS_DENIED
-        )
-    {
-        return TRUE;
-    }
-
-    return FALSE;
+        status == STATUS_ACCESS_DENIED;
 }
 
 /**
@@ -1451,6 +1480,8 @@ NTSTATUS PhDeleteFile(
     UNICODE_STRING fileName;
     OBJECT_ATTRIBUTES objectAttributes;
 
+    status = PhStringRefToUnicodeString(FileName, &fileName);
+
     if (!NT_SUCCESS(status))
         return status;
 
@@ -1509,24 +1540,32 @@ NTSTATUS PhCreateDirectory(
     PH_STRINGREF directoryPart;
     PH_STRINGREF remainingPart;
 
+    //
     // Check if the target directory already exists.
+    //
 
     if (PhDoesDirectoryExist(DirectoryPath))
         return STATUS_SUCCESS;
 
+    //
     // Resolve the longest existing path prefix to determine where to start creating subdirectories.
+    //
 
     directoryPath = PhGetExistingPathPrefix(DirectoryPath);
 
     if (PhIsNullOrEmptyString(directoryPath))
         return STATUS_UNSUCCESSFUL;
 
+    //
     // Calculate the remaining part of the path that needs to be created.
+    //
 
     remainingPart.Length = DirectoryPath->Length - directoryPath->Length - sizeof(OBJ_NAME_PATH_SEPARATOR);
     remainingPart.Buffer = PTR_ADD_OFFSET(DirectoryPath->Buffer, directoryPath->Length + sizeof(OBJ_NAME_PATH_SEPARATOR));
 
+    //
     // Iterate through each component of the remaining path.
+    //
 
     while (remainingPart.Length != 0)
     {
@@ -1534,7 +1573,9 @@ NTSTATUS PhCreateDirectory(
 
         if (directoryPart.Length != 0)
         {
+            //
             // Construct the full path for the current component.
+            //
 
             directoryName = PhConcatStringRef3(
                 &directoryPath->sr,
@@ -1542,13 +1583,17 @@ NTSTATUS PhCreateDirectory(
                 &directoryPart
                 );
 
+            //
             // Verify the directory does not already exist before attempting creation.
+            //
 
             if (!PhDoesDirectoryExist(&directoryName->sr))
             {
                 HANDLE directoryHandle;
 
+                //
                 // Attempt to create the directory component.
+                //
 
                 if (NT_SUCCESS(PhCreateFile(
                     &directoryHandle,
@@ -1564,7 +1609,9 @@ NTSTATUS PhCreateDirectory(
                 }
             }
 
+            //
             // Update the current path prefix and move to the next component.
+            //
 
             PhMoveReference(&directoryPath, directoryName);
         }
@@ -1593,24 +1640,32 @@ NTSTATUS PhCreateDirectoryWin32(
     PH_STRINGREF directoryPart;
     PH_STRINGREF remainingPart;
 
+    //
     // Check if the target directory already exists.
+    //
 
     if (PhDoesDirectoryExistWin32(PhGetStringRefZ(DirectoryPath)))
         return STATUS_SUCCESS;
 
+    //
     // Resolve the longest existing path prefix to determine where to start creating subdirectories.
+    //
 
     directoryPath = PhGetExistingPathPrefixWin32(DirectoryPath);
 
     if (PhIsNullOrEmptyString(directoryPath))
         return STATUS_UNSUCCESSFUL;
 
+    //
     // Calculate the remaining part of the path that needs to be created.
+    //
 
     remainingPart.Length = DirectoryPath->Length - directoryPath->Length - sizeof(OBJ_NAME_PATH_SEPARATOR);
     remainingPart.Buffer = PTR_ADD_OFFSET(DirectoryPath->Buffer, directoryPath->Length + sizeof(OBJ_NAME_PATH_SEPARATOR));
 
+    //
     // Iterate through each component of the remaining path.
+    //
 
     while (remainingPart.Length != 0)
     {
@@ -1624,17 +1679,23 @@ NTSTATUS PhCreateDirectoryWin32(
             }
             else
             {
+                //
                 // Construct the full path for the current component.
+                //
 
                 directoryName = PhConcatStringRef3(&directoryPath->sr, &PhNtPathSeparatorString, &directoryPart);
 
+                //
                 // Verify the directory does not already exist before attempting creation.
+                //
 
                 if (!PhDoesDirectoryExistWin32(PhGetString(directoryName)))
                 {
                     HANDLE directoryHandle;
 
+                    //
                     // Attempt to create the directory component.
+                    //
 
                     if (NT_SUCCESS(PhCreateFileWin32(
                         &directoryHandle,
@@ -1698,7 +1759,7 @@ NTSTATUS PhCreateDirectoryFullPathWin32(
 /**
  * Creates a directory path recursively.
  *
- * \param DirectoryPath The directory path.
+ * \param FileName The directory or filepath.
  * \return NTSTATUS Successful or errant status.
  */
 NTSTATUS PhCreateDirectoryFullPath(
@@ -1744,6 +1805,33 @@ static BOOLEAN PhDeleteDirectoryCallback(
         if (PATH_IS_WIN32_RELATIVE_PREFIX(&fileName))
             return TRUE;
 
+        //
+        // Delete junctions and directory symlinks themselves. Never follow them,
+        // otherwise the contents of the target (outside this tree) get deleted. (dmex)
+        //
+
+        if (FlagOn(Information->FileAttributes, FILE_ATTRIBUTE_REPARSE_POINT))
+        {
+            if (NT_SUCCESS(PhCreateFileEx(
+                &fileHandle,
+                &fileName,
+                FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+                RootDirectory,
+                NULL,
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+                NULL
+                )))
+            {
+                PhSetFileDelete(fileHandle);
+                NtClose(fileHandle);
+            }
+
+            return TRUE;
+        }
+
         if (NT_SUCCESS(PhCreateFileEx(
             &fileHandle,
             &fileName,
@@ -1766,6 +1854,17 @@ static BOOLEAN PhDeleteDirectoryCallback(
     }
     else
     {
+        ULONG openOptions = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+
+        //
+        // Delete file symlinks (and other reparse points) themselves, not their targets. (dmex)
+        //
+
+        if (FlagOn(Information->FileAttributes, FILE_ATTRIBUTE_REPARSE_POINT))
+        {
+            SetFlag(openOptions, FILE_OPEN_REPARSE_POINT);
+        }
+
         if (NT_SUCCESS(PhCreateFileEx(
             &fileHandle,
             &fileName,
@@ -1775,7 +1874,7 @@ static BOOLEAN PhDeleteDirectoryCallback(
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, // | FILE_OPEN_REPARSE_POINT
+            openOptions,
             NULL
             )))
         {
@@ -1811,7 +1910,10 @@ NTSTATUS PhDeleteDirectory(
     NTSTATUS status;
     HANDLE directoryHandle;
 
+    //
     // Open the directory with permissions required for deletion and enumeration.
+    //
+
     status = PhCreateFile(
         &directoryHandle,
         DirectoryPath,
@@ -1824,7 +1926,10 @@ NTSTATUS PhDeleteDirectory(
 
     if (NT_SUCCESS(status))
     {
+        //
         // Enumerate the directory content and remove files and sub-directories.
+        //
+
         status = PhEnumDirectoryFile(
             directoryHandle,
             NULL,
@@ -1834,15 +1939,24 @@ NTSTATUS PhDeleteDirectory(
 
         if (NT_SUCCESS(status))
         {
+            //
             // Remove the now-empty directory.
+            //
+
             status = PhSetFileDelete(directoryHandle);
         }
 
+        //
         // Close the handle to the directory.
+        //
+
         NtClose(directoryHandle);
     }
 
+    //
     // Verify if the directory was actually deleted.
+    //
+
     if (!PhDoesDirectoryExist(DirectoryPath))
         return STATUS_SUCCESS;
 
@@ -1910,7 +2024,7 @@ NTSTATUS PhDeleteDirectoryWin32(
 /**
  * Deletes a directory path recursively.
  *
- * \param DirectoryPath The directory path.
+ * \param FileName The directory or filepath.
  * \return NTSTATUS Successful or errant status.
  */
 NTSTATUS PhDeleteDirectoryFullPath(
@@ -2403,9 +2517,20 @@ NTSTATUS PhMoveFile(
     if (!NT_SUCCESS(status))
         goto CleanupExit;
 
-    renameInfoLength = sizeof(FILE_RENAME_INFORMATION) + fileNameLength + sizeof(UNICODE_NULL);
+    status = RtlULongAdd(sizeof(FILE_RENAME_INFORMATION), fileNameLength, &renameInfoLength);
+    if (!NT_SUCCESS(status))
+        goto CleanupExit;
+    status = RtlULongAdd(renameInfoLength, sizeof(UNICODE_NULL), &renameInfoLength);
+    if (!NT_SUCCESS(status))
+        goto CleanupExit;
+
     renameInfo = PhAllocateStack(renameInfoLength);
-    if (!renameInfo) return STATUS_NO_MEMORY;
+
+    if (!renameInfo)
+    {
+        status = STATUS_NO_MEMORY;
+        goto CleanupExit;
+    }
 
     memset(renameInfo, 0, renameInfoLength);
     renameInfo->ReplaceIfExists = FailIfExists ? FALSE : TRUE;
@@ -2566,7 +2691,12 @@ NTSTATUS PhMoveFileWin32(
 
     renameInfoLength = sizeof(FILE_RENAME_INFORMATION) + newFileName.Length + sizeof(UNICODE_NULL);
     renameInfo = PhAllocateStack(renameInfoLength);
-    if (!renameInfo) return STATUS_NO_MEMORY;
+
+    if (!renameInfo)
+    {
+        status = STATUS_NO_MEMORY;
+        goto CleanupExit;
+    }
 
     memset(renameInfo, 0, renameInfoLength);
     renameInfo->ReplaceIfExists = FailIfExists ? FALSE : TRUE;
@@ -2931,25 +3061,66 @@ NTSTATUS PhSetFileExtendedAttributes(
 {
     NTSTATUS status;
     ULONG infoLength;
+    ULONG nameLength;
+    ULONG valueLength;
+    UCHAR eaNameLength;
+    USHORT eaValueLength;
     PFILE_FULL_EA_INFORMATION info;
     IO_STATUS_BLOCK ioStatusBlock;
 
-    infoLength = sizeof(FILE_FULL_EA_INFORMATION) + (ULONG)Name->Length + sizeof(ANSI_NULL);
-    if (Value) infoLength += (ULONG)Value->Length + sizeof(ANSI_NULL);
+    status = RtlSIZETToULong(Name->Length, &nameLength);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = RtlULongToUChar(nameLength, &eaNameLength);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = RtlULongAdd(sizeof(FILE_FULL_EA_INFORMATION), nameLength, &infoLength);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = RtlULongAdd(infoLength, sizeof(ANSI_NULL), &infoLength);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (Value)
+    {
+        status = RtlSIZETToULong(Value->Length, &valueLength);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = RtlULongToUShort(valueLength, &eaValueLength);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        status = RtlULongAdd(infoLength, valueLength, &infoLength);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = RtlULongAdd(infoLength, sizeof(ANSI_NULL), &infoLength);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    else
+    {
+        valueLength = 0;
+        eaValueLength = 0;
+    }
 
     info = PhAllocateStack(infoLength);
     if (!info) return STATUS_NO_MEMORY;
 
-    info->EaNameLength = (UCHAR)Name->Length;
-    memcpy(info->EaName, Name->Buffer, Name->Length);
+    memset(info, 0, infoLength);
+    info->NextEntryOffset = 0;
+    info->Flags = 0;
+    info->EaNameLength = eaNameLength;
+    info->EaValueLength = eaValueLength;
+    RtlCopyMemory(info->EaName, Name->Buffer, nameLength);
+    info->EaName[eaNameLength] = ANSI_NULL;
 
     if (Value)
     {
-        info->EaValueLength = (USHORT)Value->Length;
-        memcpy(
-            PTR_ADD_OFFSET(info->EaName, info->EaNameLength + sizeof(ANSI_NULL)),
+        RtlCopyMemory(
+            PTR_ADD_OFFSET(info->EaName, eaNameLength + sizeof(ANSI_NULL)),
             Value->Buffer,
-            Value->Length
+            valueLength
             );
     }
 
@@ -3010,7 +3181,15 @@ NTSTATUS PhpQueryFileVariableSize(
 
     if (NT_SUCCESS(status))
     {
-        *Buffer = buffer;
+        if (ioStatusBlock.Information == 0)
+        {
+            PhFree(buffer);
+            status = STATUS_NO_MORE_ENTRIES;
+        }
+        else
+        {
+            *Buffer = buffer;
+        }
     }
     else
     {
@@ -3025,7 +3204,7 @@ NTSTATUS PhpQueryFileVariableSize(
  *
  * \param FileHandle Handle to the file.
  * \param Streams Receives a pointer to the allocated buffer with stream information.
- * \return NTSTATUS Successful or errant status.
+ * \return NTSTATUS Successful or errant status. STATUS_NO_MORE_ENTRIES when the file has no streams.
  */
 NTSTATUS PhEnumFileStreams(
     _In_ HANDLE FileHandle,
@@ -3044,7 +3223,7 @@ NTSTATUS PhEnumFileStreams(
  *
  * \param FileHandle Handle to the file.
  * \param HardLinks Receives a pointer to the allocated buffer with hard link information.
- * \return NTSTATUS Successful or errant status.
+ * \return NTSTATUS Successful or errant status. STATUS_NO_MORE_ENTRIES when the file has no links.
  */
 NTSTATUS PhEnumFileHardLinks(
     _In_ HANDLE FileHandle,
@@ -3570,24 +3749,32 @@ NTSTATUS PhSetFileRename(
 
     if (WindowsVersion >= WINDOWS_10_RS2)
     {
-        PFILE_RENAME_INFORMATION_EX renameInfo;
-        IO_STATUS_BLOCK ioStatusBlock;
-        ULONG renameInfoLength;
-
-        renameInfoLength = sizeof(FILE_RENAME_INFORMATION_EX) + (ULONG)NewFileName->Length + sizeof(UNICODE_NULL);
-        renameInfo = PhAllocateStack(renameInfoLength);
-
-        if (renameInfo)
+        for (ULONG i = 0; i < 2; i++)
         {
-            RtlZeroMemory(renameInfo, renameInfoLength);
-            renameInfo->Flags = (ReplaceIfExists ? FILE_RENAME_REPLACE_IF_EXISTS : 0) | FILE_RENAME_POSIX_SEMANTICS;
-            renameInfo->RootDirectory = RootDirectory;
-            renameInfo->FileNameLength = (ULONG)NewFileName->Length;
-            RtlCopyMemory(renameInfo->FileName, NewFileName->Buffer, NewFileName->Length);
+            PFILE_RENAME_INFORMATION_EX renameInfo;
+            IO_STATUS_BLOCK ioStatusBlock;
+            ULONG renameInfoLength;
+            ULONG renameFlags;
+
+            renameInfoLength = sizeof(FILE_RENAME_INFORMATION_EX) + (ULONG)NewFileName->Length + sizeof(UNICODE_NULL);
+            renameInfo = PhAllocateStack(renameInfoLength);
+
+            if (!renameInfo)
+            {
+                status = STATUS_NO_MEMORY;
+                break;
+            }
+
+            renameFlags = ReplaceIfExists ? FILE_RENAME_REPLACE_IF_EXISTS : 0;
+
+            if (i == 0)
+            {
+                SetFlag(renameFlags, FILE_RENAME_POSIX_SEMANTICS);
+            }
 
             if (WindowsVersion >= WINDOWS_10_RS5)
             {
-                SetFlag(renameInfo->Flags, FILE_RENAME_IGNORE_READONLY_ATTRIBUTE);
+                SetFlag(renameFlags, FILE_RENAME_IGNORE_READONLY_ATTRIBUTE);
             }
             else
             {
@@ -3599,6 +3786,12 @@ NTSTATUS PhSetFileRename(
                 PhSetFileBasicInformation(FileHandle, &basicInfo);
             }
 
+            RtlZeroMemory(renameInfo, renameInfoLength);
+            renameInfo->Flags = renameFlags;
+            renameInfo->RootDirectory = RootDirectory;
+            renameInfo->FileNameLength = (ULONG)NewFileName->Length;
+            RtlCopyMemory(renameInfo->FileName, NewFileName->Buffer, NewFileName->Length);
+
             status = NtSetInformationFile(
                 FileHandle,
                 &ioStatusBlock,
@@ -3608,10 +3801,9 @@ NTSTATUS PhSetFileRename(
                 );
 
             PhFreeStack(renameInfo);
-        }
-        else
-        {
-            status = STATUS_NO_MEMORY;
+
+            if (NT_SUCCESS(status))
+                break;
         }
     }
 
@@ -4031,12 +4223,12 @@ NTSTATUS PhGetFileUsn(
 {
     NTSTATUS status;
     ULONG recordLength;
-    PUSN_RECORD_V2 recordBuffer; // USN_RECORD_UNION
-    UCHAR buffer[sizeof(USN_RECORD_V2) + MAXIMUM_FILENAME_LENGTH * sizeof(WCHAR)];
+    PUSN_RECORD_COMMON_HEADER recordBuffer; // USN_RECORD_UNION
+    UCHAR buffer[sizeof(USN_RECORD_V3) + MAXIMUM_FILENAME_LENGTH * sizeof(WCHAR)];
     IO_STATUS_BLOCK ioStatusBlock;
 
     recordLength = sizeof(buffer);
-    recordBuffer = (PUSN_RECORD_V2)buffer;
+    recordBuffer = (PUSN_RECORD_COMMON_HEADER)buffer;
 
     status = NtFsControlFile(
         FileHandle,
@@ -4051,25 +4243,43 @@ NTSTATUS PhGetFileUsn(
         recordLength
         );
 
-    if (NT_SUCCESS(status))
-    {
-        *Usn = recordBuffer->Usn;
+    if (!NT_SUCCESS(status))
+        return status;
+    if (ioStatusBlock.Information < sizeof(USN_RECORD_COMMON_HEADER))
+        return STATUS_INFO_LENGTH_MISMATCH;
 
-        //switch (recordBuffer->Header.MajorVersion)
-        //{
-        //case 2:
-        //    *Usn = recordBuffer->V2.Usn;
-        //    break;
-        //case 3:
-        //    *Usn = recordBuffer->V3.Usn;
-        //    break;
-        //case 4:
-        //    *Usn = recordBuffer->V4.Usn;
-        //    break;
-        //}
+    // ReFS returns version 3 records, where the USN is at a different offset than in version 2.
+    switch (recordBuffer->MajorVersion)
+    {
+    case 2:
+        {
+            if (ioStatusBlock.Information < RTL_SIZEOF_THROUGH_FIELD(USN_RECORD_V2, Usn))
+                return STATUS_INFO_LENGTH_MISMATCH;
+
+            *Usn = ((PUSN_RECORD_V2)recordBuffer)->Usn;
+        }
+        break;
+    case 3:
+        {
+            if (ioStatusBlock.Information < RTL_SIZEOF_THROUGH_FIELD(USN_RECORD_V3, Usn))
+                return STATUS_INFO_LENGTH_MISMATCH;
+
+            *Usn = ((PUSN_RECORD_V3)recordBuffer)->Usn;
+        }
+        break;
+    case 4:
+        {
+            if (ioStatusBlock.Information < RTL_SIZEOF_THROUGH_FIELD(USN_RECORD_V4, Usn))
+                return STATUS_INFO_LENGTH_MISMATCH;
+
+            *Usn = ((PUSN_RECORD_V4)recordBuffer)->Usn;
+        }
+        break;
+    default:
+        return STATUS_UNKNOWN_REVISION;
     }
 
-    return status;
+    return STATUS_SUCCESS;
 }
 
 /**

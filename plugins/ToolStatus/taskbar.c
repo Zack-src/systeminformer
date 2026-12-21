@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2020-2023
+ *     dmex    2020-2026
  *
  */
 
@@ -252,8 +252,13 @@ HICON PhGetBlackIcon(
 
         PhBeginBitmap2(&PhBlackBitmapContext, &width, &height, &PhBlackBitmap, &bits, &hdc, &oldBitmap);
 
-        if (!NT_SUCCESS(RtlSizeTMult(width, height, &bitsSize)) ||
-            !NT_SUCCESS(RtlSizeTMult(bitsSize, sizeof(RGBQUAD), &bitsSize)))
+        if (!NT_SUCCESS(RtlSIZETMult(width, height, &bitsSize)))
+        {
+            SelectBitmap(hdc, oldBitmap);
+            return NULL;
+        }
+
+        if (!NT_SUCCESS(RtlSIZETMult(bitsSize, sizeof(RGBQUAD), &bitsSize)))
         {
             SelectBitmap(hdc, oldBitmap);
             return NULL;
@@ -262,7 +267,10 @@ HICON PhGetBlackIcon(
         memset(bits, TaskbarTransparencyEnabled ? 1 : 0, bitsSize);
 
         if (!(mask = CreateBitmap(width, height, 1, 1, NULL)))
+        {
+            SelectBitmap(hdc, oldBitmap);
             return NULL;
+        }
 
         iconInfo.fIcon = TRUE;
         iconInfo.xHotspot = 0;
@@ -282,17 +290,30 @@ HICON PhBitmapToIcon(
     _In_ HBITMAP Bitmap
     )
 {
+    HICON iconHandle;
+    HBITMAP mask;
     ICONINFO iconInfo;
+    BITMAP bitmapInfo;
 
-    PhGetBlackIcon();
+    memset(&bitmapInfo, 0, sizeof(BITMAP));
 
+    if (GetObject(Bitmap, sizeof(BITMAP), &bitmapInfo) == 0)
+        return NULL;
+
+    if (!(mask = CreateBitmap(bitmapInfo.bmWidth, bitmapInfo.bmHeight, 1, 1, NULL)))
+        return NULL;
+
+    memset(&iconInfo, 0, sizeof(ICONINFO));
     iconInfo.fIcon = TRUE;
     iconInfo.xHotspot = 0;
     iconInfo.yHotspot = 0;
-    iconInfo.hbmMask = PhBlackBitmap;
+    iconInfo.hbmMask = mask;
     iconInfo.hbmColor = Bitmap;
 
-    return CreateIconIndirect(&iconInfo);
+    iconHandle = CreateIconIndirect(&iconInfo);
+    DeleteBitmap(mask);
+
+    return iconHandle;
 }
 
 HICON PhUpdateIconCpuHistory(
@@ -329,9 +350,16 @@ HICON PhUpdateIconCpuHistory(
     maxDataCount = drawInfo.Width / 2 + 1;
 
     if (!(lineData1 = _malloca(maxDataCount * sizeof(FLOAT))))
+    {
+        SelectBitmap(hdc, oldBitmap);
         return NULL;
+    }
     if (!(lineData2 = _malloca(maxDataCount * sizeof(FLOAT))))
+    {
+        _freea(lineData1);
+        SelectBitmap(hdc, oldBitmap);
         return NULL;
+    }
 
     lineDataCount = min(maxDataCount, Statistics->CpuKernelHistory->Count);
     PhCopyCircularBuffer_FLOAT(Statistics->CpuKernelHistory, lineData1, lineDataCount);
@@ -340,10 +368,7 @@ HICON PhUpdateIconCpuHistory(
     drawInfo.LineDataCount = lineDataCount;
     drawInfo.LineData1 = lineData1;
     drawInfo.LineData2 = lineData2;
-    drawInfo.LineColor1 = PhGetIntegerSetting(SETTING_COLOR_CPU_KERNEL);
-    drawInfo.LineColor2 = PhGetIntegerSetting(SETTING_COLOR_CPU_USER);
-    drawInfo.LineBackColor1 = PhHalveColorBrightness(drawInfo.LineColor1);
-    drawInfo.LineBackColor2 = PhHalveColorBrightness(drawInfo.LineColor2);
+    PhSiSetGraphStyleColors(&drawInfo, PhGetIntegerSetting(SETTING_COLOR_CPU_KERNEL), PhGetIntegerSetting(SETTING_COLOR_CPU_USER), PhGraphSurfaceIcon);
     PhDrawGraphDirect(hdc, bits, &drawInfo);
 
     SelectBitmap(hdc, oldBitmap);
@@ -359,6 +384,7 @@ HICON PhUpdateIconIoHistory(
     _In_ PPH_PLUGIN_SYSTEM_STATISTICS Statistics
     )
 {
+    BOOLEAN transparent;
     static PH_GRAPH_DRAW_INFO drawInfo =
     {
         16,
@@ -391,21 +417,47 @@ HICON PhUpdateIconIoHistory(
     maxDataCount = drawInfo.Width / 2 + 1;
 
     if (!(lineData1 = _malloca(maxDataCount * sizeof(FLOAT))))
+    {
+        SelectBitmap(hdc, oldBitmap);
         return NULL;
+    }
     if (!(lineData2 = _malloca(maxDataCount * sizeof(FLOAT))))
+    {
+        _freea(lineData1);
+        SelectBitmap(hdc, oldBitmap);
         return NULL;
+    }
 
     lineDataCount = min(maxDataCount, Statistics->IoReadHistory->Count);
     max = 1024 * 1024; // minimum scaling of 1 MB.
 
-    for (i = 0; i < lineDataCount; i++)
-    {
-        lineData1[i] = (FLOAT)PhGetItemCircularBuffer_ULONG64(Statistics->IoReadHistory, i)
-                     + (FLOAT)PhGetItemCircularBuffer_ULONG64(Statistics->IoOtherHistory, i);
-        lineData2[i] = (FLOAT)PhGetItemCircularBuffer_ULONG64(Statistics->IoWriteHistory, i);
+    // Data1 = read + other (stacked), Data2 = write.
+    PhCopyConvertCircularBufferULONG64(Statistics->IoReadHistory, lineData1, lineDataCount);
+    PhCopyConvertCircularBufferULONG64(Statistics->IoWriteHistory, lineData2, lineDataCount);
 
-        if (max < lineData1[i] + lineData2[i])
-            max = lineData1[i] + lineData2[i];
+    {
+        PFLOAT scratch = PhAllocateStack(lineDataCount * sizeof(FLOAT));
+
+        if (scratch)
+        {
+            PhCopyConvertCircularBufferULONG64(Statistics->IoOtherHistory, scratch, lineDataCount);
+            PhAddMemorySingles(lineData1, scratch, lineDataCount);
+            PhFreeStack(scratch);
+        }
+        else
+        {
+            for (i = 0; i < lineDataCount; i++)
+            {
+                lineData1[i] += (FLOAT)PhGetItemCircularBuffer_ULONG64(Statistics->IoOtherHistory, i);
+            }
+        }
+    }
+
+    {
+        FLOAT dataMax = PhAddPlusMaxMemorySingles(lineData1, lineData2, lineDataCount);
+
+        if (max < dataMax)
+            max = dataMax;
     }
 
     PhDivideSinglesBySingle(lineData1, max, lineDataCount);
@@ -414,13 +466,10 @@ HICON PhUpdateIconIoHistory(
     drawInfo.LineDataCount = lineDataCount;
     drawInfo.LineData1 = lineData1;
     drawInfo.LineData2 = lineData2;
-    drawInfo.LineColor1 = PhGetIntegerSetting(SETTING_COLOR_IO_READ_OTHER);
-    drawInfo.LineColor2 = PhGetIntegerSetting(SETTING_COLOR_IO_WRITE);
-    drawInfo.LineBackColor1 = PhHalveColorBrightness(drawInfo.LineColor1);
-    drawInfo.LineBackColor2 = PhHalveColorBrightness(drawInfo.LineColor2);
+    transparent = PhSiSetGraphStyleColors(&drawInfo, PhGetIntegerSetting(SETTING_COLOR_IO_READ_OTHER), PhGetIntegerSetting(SETTING_COLOR_IO_WRITE), PhGraphSurfaceIcon);
     PhDrawGraphDirect(hdc, bits, &drawInfo);
 
-    if (TaskbarTransparencyEnabled)
+    if (transparent)
     {
         PhBitmapSetAlpha(bits, drawInfo.Width, drawInfo.Height);
     }
@@ -438,6 +487,7 @@ HICON PhUpdateIconCommitHistory(
     _In_ PPH_PLUGIN_SYSTEM_STATISTICS Statistics
     )
 {
+    BOOLEAN transparent;
     static PH_GRAPH_DRAW_INFO drawInfo =
     {
         16,
@@ -456,7 +506,6 @@ HICON PhUpdateIconCommitHistory(
     ULONG maxDataCount;
     ULONG lineDataCount;
     PFLOAT lineData1;
-    ULONG i;
     HBITMAP bitmap;
     PVOID bits;
     HDC hdc;
@@ -468,22 +517,23 @@ HICON PhUpdateIconCommitHistory(
     maxDataCount = drawInfo.Width / 2 + 1;
 
     if (!(lineData1 = _malloca(maxDataCount * sizeof(FLOAT))))
+    {
+        SelectBitmap(hdc, oldBitmap);
         return NULL;
+    }
 
     lineDataCount = min(maxDataCount, Statistics->CommitHistory->Count);
 
-    for (i = 0; i < lineDataCount; i++)
-        lineData1[i] = (FLOAT)PhGetItemCircularBuffer_ULONG(Statistics->CommitHistory, i);
+    PhCopyConvertCircularBufferULONG(Statistics->CommitHistory, lineData1, lineDataCount);
 
     PhDivideSinglesBySingle(lineData1, (FLOAT)Statistics->Performance->CommitLimit, lineDataCount);
 
     drawInfo.LineDataCount = lineDataCount;
     drawInfo.LineData1 = lineData1;
-    drawInfo.LineColor1 = PhGetIntegerSetting(SETTING_COLOR_PRIVATE);
-    drawInfo.LineBackColor1 = PhHalveColorBrightness(drawInfo.LineColor1);
+    transparent = PhSiSetGraphStyleColors(&drawInfo, PhGetIntegerSetting(SETTING_COLOR_PRIVATE), 0, PhGraphSurfaceIcon);
     PhDrawGraphDirect(hdc, bits, &drawInfo);
 
-    if (TaskbarTransparencyEnabled)
+    if (transparent)
     {
         PhBitmapSetAlpha(bits, drawInfo.Width, drawInfo.Height);
     }
@@ -518,7 +568,6 @@ HICON PhUpdateIconPhysicalHistory(
     ULONG maxDataCount;
     ULONG lineDataCount;
     PFLOAT lineData1;
-    ULONG i;
     HBITMAP bitmap;
     PVOID bits;
     HDC hdc;
@@ -530,19 +579,20 @@ HICON PhUpdateIconPhysicalHistory(
     maxDataCount = drawInfo.Width / 2 + 1;
 
     if (!(lineData1 = _malloca(maxDataCount * sizeof(FLOAT))))
+    {
+        SelectBitmap(hdc, oldBitmap);
         return NULL;
+    }
 
     lineDataCount = min(maxDataCount, Statistics->CommitHistory->Count);
 
-    for (i = 0; i < lineDataCount; i++)
-        lineData1[i] = (FLOAT)PhGetItemCircularBuffer_ULONG(Statistics->PhysicalHistory, i);
+    PhCopyConvertCircularBufferULONG(Statistics->PhysicalHistory, lineData1, lineDataCount);
 
     PhDivideSinglesBySingle(lineData1, (FLOAT)PhSystemBasicInformation.NumberOfPhysicalPages, lineDataCount);
 
     drawInfo.LineDataCount = lineDataCount;
     drawInfo.LineData1 = lineData1;
-    drawInfo.LineColor1 = PhGetIntegerSetting(SETTING_COLOR_PHYSICAL);
-    drawInfo.LineBackColor1 = PhHalveColorBrightness(drawInfo.LineColor1);
+    PhSiSetGraphStyleColors(&drawInfo, PhGetIntegerSetting(SETTING_COLOR_PHYSICAL), 0, PhGraphSurfaceIcon);
     PhDrawGraphDirect(hdc, bits, &drawInfo);
 
     SelectBitmap(hdc, oldBitmap);
@@ -551,7 +601,6 @@ HICON PhUpdateIconPhysicalHistory(
     _freea(lineData1);
 
     return icon;
-    return 0;
 }
 
 HICON PhUpdateIconCpuUsage(

@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2011
- *     dmex    2016-2023
+ *     dmex    2016-2026
  *
  */
 
@@ -21,7 +21,8 @@ typedef struct _UNLOADED_DLLS_CONTEXT
     PVOID CapturedEventTrace;
     HANDLE ProcessId;
     HANDLE QueryHandle;
-    HFONT WindowFont;
+    PPH_PROCESS_ITEM ProcessItem;
+    PPH_FONT WindowFont;
 } UNLOADED_DLLS_CONTEXT, *PUNLOADED_DLLS_CONTEXT;
 
 INT_PTR CALLBACK EtpUnloadedDllsDlgProc(
@@ -36,28 +37,11 @@ VOID EtShowUnloadedDllsDialog(
     _In_ PPH_PROCESS_ITEM ProcessItem
     )
 {
-    NTSTATUS status;
     PUNLOADED_DLLS_CONTEXT context;
-    HANDLE queryHandle;
 
-    status = PhOpenProcess(
-        &queryHandle,
-        PROCESS_QUERY_INFORMATION,
-        ProcessItem->ProcessId
-        );
-
-    if (!NT_SUCCESS(status))
+    if (!ProcessItem->QueryHandle)
     {
-        status = PhOpenProcess(
-            &queryHandle,
-            PROCESS_QUERY_LIMITED_INFORMATION,
-            ProcessItem->ProcessId
-            );
-    }
-
-    if (!NT_SUCCESS(status))
-    {
-        PhShowStatus(ParentWindowHandle, L"Unable to open the process.", status, 0);
+        PhShowStatus(ParentWindowHandle, L"Unable to open the process.", STATUS_INVALID_HANDLE, 0);
         return;
     }
 
@@ -65,7 +49,8 @@ VOID EtShowUnloadedDllsDialog(
     context->ParentWindowHandle = ParentWindowHandle;
     context->ProcessId = ProcessItem->ProcessId;
     context->IsWow64Process = !!ProcessItem->IsWow64Process;
-    context->QueryHandle = queryHandle;
+    context->ProcessItem = PhReferenceObject(ProcessItem);
+    context->QueryHandle = ProcessItem->QueryHandle;
 
     PhDialogBox(
         PluginInstance->DllBase,
@@ -482,13 +467,13 @@ INT_PTR CALLBACK EtpUnloadedDllsDlgProc(
             HWND lvHandle;
 
             context->ListViewHandle = lvHandle = GetDlgItem(WindowHandle, IDC_LIST);
-            context->WindowFont = PhCreateApplicationFont(PhGetWindowDpi(WindowHandle));
+            context->WindowFont = PhCreateTreeWindowFontObject(PhGetWindowDpi(WindowHandle));
 
             PhSetApplicationWindowIcon(WindowHandle);
 
             PhSetListViewStyle(lvHandle, TRUE, TRUE);
             PhSetControlTheme(lvHandle, L"explorer");
-            SetWindowFont(lvHandle, context->WindowFont, FALSE);
+            SetWindowFont(lvHandle, PhGetFontHandle(context->WindowFont), FALSE);
             PhAddListViewColumn(lvHandle, 0, 0, 0, LVCFMT_LEFT, 40, L"No.");
             PhAddListViewColumn(lvHandle, 1, 1, 1, LVCFMT_LEFT, 120, L"Name");
             PhAddListViewColumn(lvHandle, 2, 2, 2, LVCFMT_LEFT, 100, L"Base Address");
@@ -535,13 +520,12 @@ INT_PTR CALLBACK EtpUnloadedDllsDlgProc(
             PhDeleteLayoutManager(&context->LayoutManager);
 
             if (context->WindowFont)
-                DeleteFont(context->WindowFont);
+                PhDereferenceObject(context->WindowFont);
 
             if (context->CapturedEventTrace)
                 PhFree(context->CapturedEventTrace);
 
-            if (context->QueryHandle)
-                NtClose(context->QueryHandle);
+            PhDereferenceObject(context->ProcessItem);
 
             PhFree(context);
         }
@@ -572,10 +556,10 @@ INT_PTR CALLBACK EtpUnloadedDllsDlgProc(
         break;
     case WM_DPICHANGED:
         {
-            HFONT windowFont;
+            PPH_FONT windowFont;
 
-            if (windowFont = PhCreateApplicationFont(PhGetWindowDpi(WindowHandle)))
-                PhReplaceWindowFont(&context->WindowFont, context->ListViewHandle, windowFont, TRUE);
+            if (windowFont = PhCreateTreeWindowFontObject(LOWORD(wParam)))
+                PhSwapOwnedFont(&context->WindowFont, context->ListViewHandle, windowFont, TRUE);
 
             PhLayoutManagerUpdate(&context->LayoutManager, LOWORD(wParam));
             PhLayoutManagerLayout(&context->LayoutManager);
@@ -597,9 +581,7 @@ INT_PTR CALLBACK EtpUnloadedDllsDlgProc(
                 if (point.x == -1 && point.y == -1)
                     PhGetListViewContextMenuPoint(context->ListViewHandle, &point);
 
-                PhGetSelectedListViewItemParams(context->ListViewHandle, &listviewItems, &numberOfItems);
-
-                if (numberOfItems != 0)
+                if (PhGetSelectedListViewItemParams(context->ListViewHandle, &listviewItems, &numberOfItems))
                 {
                     menu = PhCreateEMenu();
                     PhInsertEMenuItem(menu, PhCreateEMenuItem(0, PHAPP_IDC_COPY, L"&Copy", NULL, NULL), ULONG_MAX);
@@ -629,9 +611,8 @@ INT_PTR CALLBACK EtpUnloadedDllsDlgProc(
 
                     PhDestroyEMenu(menu);
                 }
-
-                PhFree(listviewItems);
-            }
+                    PhFree(listviewItems);
+                }
         }
         break;
     case WM_CTLCOLORBTN:
@@ -644,3 +625,5 @@ INT_PTR CALLBACK EtpUnloadedDllsDlgProc(
 
     return FALSE;
 }
+
+

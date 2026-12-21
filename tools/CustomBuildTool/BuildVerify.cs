@@ -38,9 +38,9 @@ namespace CustomBuildTool
         /// <param name="Salt">The salt value or key name for encryption.</param>
         /// <param name="Iterations">The iterations value or key name for encryption.</param>
         /// <returns>True if encryption succeeds; otherwise, false.</returns>
-        public static bool EncryptFile(string FileName, string OutFileName, string Secret, string Salt, string Iterations)
+        public static bool EncryptFile(string FileName, string OutFileName, ReadOnlySpan<char> Secret, string Salt, string Iterations)
         {
-            if (string.IsNullOrWhiteSpace(FileName) || string.IsNullOrWhiteSpace(OutFileName) || string.IsNullOrWhiteSpace(Secret) || string.IsNullOrWhiteSpace(Salt))
+            if (string.IsNullOrWhiteSpace(FileName) || string.IsNullOrWhiteSpace(OutFileName) || Secret.IsEmpty || string.IsNullOrWhiteSpace(Salt))
             {
                 Program.PrintColorMessage($"Unable to encrypt file: Invalid arguments.", ConsoleColor.Yellow);
                 return false;
@@ -73,9 +73,9 @@ namespace CustomBuildTool
         /// <param name="Salt">The salt value or key name for decryption.</param>
         /// <param name="Iterations">The iterations value or key name for encryption.</param>
         /// <returns>True if decryption succeeds; otherwise, false.</returns>
-        public static bool DecryptFile(string FileName, string OutFileName, string Secret, string Salt, string Iterations)
+        public static bool DecryptFile(string FileName, string OutFileName, ReadOnlySpan<char> Secret, string Salt, string Iterations)
         {
-            if (string.IsNullOrWhiteSpace(FileName) || string.IsNullOrWhiteSpace(OutFileName) || string.IsNullOrWhiteSpace(Secret) || string.IsNullOrWhiteSpace(Salt))
+            if (string.IsNullOrWhiteSpace(FileName) || string.IsNullOrWhiteSpace(OutFileName) || Secret.IsEmpty || string.IsNullOrWhiteSpace(Salt))
             {
                 Program.PrintColorMessage($"Unable to decrypt file: Invalid arguments.", ConsoleColor.Yellow);
                 return false;
@@ -153,13 +153,13 @@ namespace CustomBuildTool
         {
             if (string.IsNullOrWhiteSpace(KeyName))
             {
-                Program.PrintColorMessage($"[ERROR] CreateSigFile: KeyName is empty.", ConsoleColor.Red);
+                Program.PrintErrorMessage("CreateSigFile: KeyName is empty.");
                 return false;
             }
 
             if (string.IsNullOrWhiteSpace(FileName))
             {
-                Program.PrintColorMessage($"[ERROR] CreateSigFile: FileName is empty.", ConsoleColor.Red);
+                Program.PrintErrorMessage("CreateSigFile: FileName is empty.");
                 return false;
             }
 
@@ -167,7 +167,7 @@ namespace CustomBuildTool
             {
                 if (!File.Exists(FileName))
                 {
-                    Program.PrintColorMessage($"[ERROR] File missing: {FileName}", ConsoleColor.Red);
+                    Program.PrintErrorMessage($"File missing: {FileName}");
                     return false;
                 }
 
@@ -183,18 +183,25 @@ namespace CustomBuildTool
                     return true;
                 }
 
-                if (StrictChecks)
+                try
                 {
-                    if (File.Exists(sigFileName) && Win32.GetFileSize(sigFileName) != 0)
+                    if (StrictChecks)
                     {
-                        Program.PrintColorMessage($"[Signature File Exists] ({sigFileName})", ConsoleColor.Red);
-                        return false;
+                        if (File.Exists(sigFileName) && Win32.GetFileSize(sigFileName) != 0)
+                        {
+                            Program.PrintColorMessage($"[Signature File Exists] ({sigFileName})", ConsoleColor.Red);
+                            return false;
+                        }
                     }
+
+                    byte[] signature = SignFile(keyMaterial, FileName);
+
+                    Utils.WriteAllBytes(sigFileName, signature);
                 }
-
-                byte[] signature = SignFile(keyMaterial, FileName);
-
-                Utils.WriteAllBytes(sigFileName, signature);
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(keyMaterial);
+                }
             }
             catch (Exception e)
             {
@@ -220,11 +227,18 @@ namespace CustomBuildTool
             {
                 if (GetKeyMaterial(KeyName, out byte[] keyMaterial))
                 {
-                    byte[] signature = SignFile(keyMaterial, FileName);
-
-                    if (signature.Length != 0)
+                    try
                     {
-                        return Convert.ToHexString(signature);
+                        byte[] signature = SignFile(keyMaterial, FileName);
+
+                        if (signature.Length != 0)
+                        {
+                            return Convert.ToHexString(signature);
+                        }
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(keyMaterial);
                     }
                 }
             }
@@ -244,7 +258,7 @@ namespace CustomBuildTool
         /// <param name="Salt">The salt value for encryption.</param>
         /// <param name="Iterations">The iterations value for encryption.</param>
         /// <returns>The encrypted byte array, or null if encryption fails.</returns>
-        private static byte[] Encrypt(Stream Stream, string Secret, string Salt, int Iterations)
+        private static byte[] Encrypt(Stream Stream, ReadOnlySpan<char> Secret, string Salt, int Iterations)
         {
             try
             {
@@ -280,7 +294,7 @@ namespace CustomBuildTool
         /// <param name="Salt">The salt used in key derivation.</param>
         /// <param name="Iterations">The number of iterations for the key derivation function.</param>
         /// <returns>A byte array containing the decrypted data, or null if decryption fails.</returns>
-        private static byte[] Decrypt(Stream Stream, string Secret, string Salt, int Iterations)
+        private static byte[] Decrypt(Stream Stream, ReadOnlySpan<char> Secret, string Salt, int Iterations)
         {
             try
             {
@@ -316,7 +330,7 @@ namespace CustomBuildTool
         /// <param name="Salt">The salt used in key derivation.</param>
         /// <param name="Iterations">The number of iterations for the key derivation function.</param>
         /// <returns>The decrypted byte array, or null if decryption fails.</returns>
-        private static byte[] Decrypt(byte[] Bytes, string Secret, string Salt, int Iterations)
+        private static byte[] Decrypt(byte[] Bytes, ReadOnlySpan<char> Secret, string Salt, int Iterations)
         {
             try
             {
@@ -333,7 +347,7 @@ namespace CustomBuildTool
             return null;
         }
 
-        private static byte[] Encrypt(byte[] Bytes, string Secret, string Salt, int Iterations)
+        private static byte[] Encrypt(byte[] Bytes, ReadOnlySpan<char> Secret, string Salt, int Iterations)
         {
             try
             {
@@ -350,13 +364,13 @@ namespace CustomBuildTool
             return null;
         }
 
-        private static Aes GetRijndael(string Secret, string Salt, int Iterations)
+        private static Aes GetRijndael(ReadOnlySpan<char> Secret, string Salt, int Iterations)
         {
             ReadOnlySpan<byte> saltBytes = Convert.FromBase64String(Salt);
             Span<byte> keyMaterial = stackalloc byte[48];
 
             Rfc2898DeriveBytes.Pbkdf2(
-                Secret.AsSpan(),
+                Secret,
                 saltBytes,
                 keyMaterial,
                 Iterations,
@@ -447,11 +461,11 @@ namespace CustomBuildTool
         /// Attempts to extract the algorithm OID from a SubjectPublicKeyInfo ASN.1 blob.
         /// Returns "RSA", "ECDSA", or null if unknown.
         /// </summary>
-        private static CngAlgorithmGroup GetPublicKeyAlgorithmOid(byte[] keyBlob)
+        private static CngAlgorithmGroup GetPublicKeyAlgorithmOid(byte[] KeyBlob)
         {
             try
             {
-                var reader = new System.Formats.Asn1.AsnReader(keyBlob, System.Formats.Asn1.AsnEncodingRules.DER);
+                var reader = new System.Formats.Asn1.AsnReader(KeyBlob, System.Formats.Asn1.AsnEncodingRules.DER);
                 var seq = reader.ReadSequence(); // SubjectPublicKeyInfo SEQUENCE
                 var algId = seq.ReadSequence(); // AlgorithmIdentifier SEQUENCE
                 var oid = algId.ReadObjectIdentifier();
@@ -547,11 +561,11 @@ namespace CustomBuildTool
         {
             if (Win32.GetEnvironmentVariable("BUILD_DRM", out string value))
             {
-                return Path.Join(value, FileName);
+                return Path.Join([value, FileName]);
             }
 
             // N.B. Local developers are instructed to put keys in this path.
-            return Path.Join(Build.BuildWorkingFolder, "tools", "CustomSignTool", "Resources", FileName);
+            return Path.Join([Build.BuildWorkingFolder, "tools", "CustomSignTool", "Resources", FileName]);
         }
 
         /// <summary>
@@ -571,7 +585,7 @@ namespace CustomBuildTool
                 string saltFile = GetPath($"{KeyNameOrSalt}.salt");
                 if (File.Exists(saltFile))
                 {
-                    return File.ReadAllText(saltFile).Trim();
+                    return Utils.ReadFirstLine(saltFile);
                 }
             }
 
@@ -596,7 +610,7 @@ namespace CustomBuildTool
                 string iterationsFile = GetPath($"{KeyNameOrIterations}.iterations");
                 if (File.Exists(iterationsFile))
                 {
-                    return int.Parse(File.ReadAllText(iterationsFile).Trim());
+                    return int.Parse(Utils.ReadFirstLine(iterationsFile));
                 }
             }
 
@@ -611,14 +625,16 @@ namespace CustomBuildTool
         /// <param name="KeyMaterial">The output key material byte array.</param>
         /// <returns>True if key material is found; otherwise, false.</returns>
         private static bool GetKeyMaterial(string KeyName, out byte[] KeyMaterial)
-        {    
+        {
             string fileName = GetPath($"{KeyName}");
 
             if (File.Exists(fileName))
             {
-                string secret = File.ReadAllText(fileName);
-                byte[] bytes = Utils.ReadAllBytes(GetPath($"{KeyName}.s"));
-                KeyMaterial = Decrypt(bytes, secret, GetSalt(KeyName), GetIterations(KeyName));
+                using (var secret = Utils.ReadAllTextSecure(fileName))
+                {
+                    byte[] bytes = Utils.ReadAllBytes(GetPath($"{KeyName}.s"));
+                    KeyMaterial = Decrypt(bytes, secret.Span, GetSalt(KeyName), GetIterations(KeyName));
+                }
                 return true;
             }
             else if (File.Exists(GetPath($"{KeyName}.key")))
@@ -626,10 +642,13 @@ namespace CustomBuildTool
                 KeyMaterial = Utils.ReadAllBytes(GetPath($"{KeyName}.key"));
                 return true;
             }
-            else if (Win32.GetEnvironmentVariable(KeyName_Vars[KeyName].Key, out string secret))
+            else if (Win32.GetEnvironmentVariableSecure(KeyName_Vars[KeyName].Key, out SecureBuffer secret))
             {
-                byte[] bytes = Utils.ReadAllBytes(GetPath($"{KeyName}.s"));
-                KeyMaterial = Decrypt(bytes, secret, GetSalt(KeyName), GetIterations(KeyName));
+                using (secret)
+                {
+                    byte[] bytes = Utils.ReadAllBytes(GetPath($"{KeyName}.s"));
+                    KeyMaterial = Decrypt(bytes, secret.Span, GetSalt(KeyName), GetIterations(KeyName));
+                }
                 return true;
             }
             else

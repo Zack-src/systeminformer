@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2011-2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -32,6 +32,14 @@ extern PH_PROVIDER_REGISTRATION PhMwpProcessProviderRegistration;
 extern PH_PROVIDER_REGISTRATION PhMwpServiceProviderRegistration;
 extern PH_PROVIDER_REGISTRATION PhMwpNetworkProviderRegistration;
 extern BOOLEAN PhMwpUpdateAutomatically;
+
+VOID PhMwpSetUpdateAutomatically(
+    _In_ BOOLEAN UpdateAutomatically
+    );
+
+VOID PhMwpSetTemporaryUpdatePause(
+    _In_ BOOLEAN Pause
+    );
 
 extern ULONG PhMwpNotifyIconNotifyMask;
 extern ULONG PhMwpLastNotificationType;
@@ -61,6 +69,7 @@ VOID PhMwpInitializeProviders(
     );
 
 VOID PhMwpShowWindow(
+    _In_ HWND WindowHandle,
     _In_ LONG ShowCommand
     );
 
@@ -270,7 +279,8 @@ VOID PhMwpOnDeviceChanged(
 
 VOID PhMwpOnDpiChanged(
     _In_ HWND WindowHandle,
-    _In_ LONG WindowDpi
+    _In_ LONG WindowDpi,
+    _In_opt_ PRECT SuggestedRect
     );
 
 LRESULT PhMwpOnUserMessage(
@@ -299,6 +309,14 @@ VOID PhMwpSaveWindowState(
 //
 // Misc.
 //
+
+VOID PhMwpSaveTabLayoutSetting(
+    VOID
+    );
+
+VOID PhMwpRestoreTabLayout(
+    VOID
+    );
 
 VOID PhMwpUpdateLayoutPadding(
     VOID
@@ -436,6 +454,11 @@ NTSTATUS NTAPI INVOKE_START_ROUTINE(
     _In_ PVOID ThreadParameter
     );
 typedef INVOKE_START_ROUTINE* PINVOKE_START_ROUTINE;
+
+NTSTATUS PhInvokeOnMainThread(
+    _In_opt_ PINVOKE_START_ROUTINE Command,
+    _In_opt_ PVOID Parameter
+    );
 
 typedef struct DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) _PH_INVOKE_ENTRY
 {

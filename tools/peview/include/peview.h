@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2011
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -22,6 +22,7 @@
 #include <hexedit.h>
 #include <prsht.h>
 #include <prpsh.h>
+#include <graphscroll.h>
 #include <treenew.h>
 #include <secedit.h>
 #include <settings.h>
@@ -34,22 +35,67 @@
 #include <shlobj.h>
 
 #include "colmgr.h"
+#include "pvtheme.h"
 
 #include "..\resource.h"
 
 EXTERN_C PPH_STRING PvFileName;
+EXTERN_C LARGE_INTEGER PvFileLastAccessTime;
 EXTERN_C PH_MAPPED_IMAGE PvMappedImage;
-extern PIMAGE_COR20_HEADER PvImageCor20Header;
-extern PPH_SYMBOL_PROVIDER PvSymbolProvider;
-extern HICON PvImageSmallIcon;
-extern HICON PvImageLargeIcon;
-extern PH_IMAGE_VERSION_INFO PvImageVersionInfo;
+EXTERN_C PIMAGE_COR20_HEADER PvImageCor20Header;
+EXTERN_C PPH_SYMBOL_PROVIDER PvSymbolProvider;
+EXTERN_C HICON PvImageSmallIcon;
+EXTERN_C HICON PvImageLargeIcon;
+EXTERN_C PH_IMAGE_VERSION_INFO PvImageVersionInfo;
+
+HWND PvGetPePropertiesWindowHandle(
+    VOID
+    );
+
+// start
+
+BOOLEAN PvShowStartPage(
+    _In_ LONG ShowCommand
+    );
+
+VOID PvStartPageFinishLoading(
+    VOID
+    );
+
+BOOLEAN PvSelectFile(
+    VOID
+    );
+
+VOID PvAddRecentFile(
+    _In_ PPH_STRING FileName
+    );
 
 FORCEINLINE PCWSTR PvpGetStringOrNa(
     _In_ PPH_STRING String
     )
 {
     return PhGetStringOrDefault(String, L"N/A");
+}
+
+FORCEINLINE LONG PvpGetTreeNewRowHeight(
+    _In_ HWND WindowHandle
+    )
+{
+    LONG rowHeight;
+
+    rowHeight = (LONG)PhGetIntegerSetting(L"TreeListCustomRowSize");
+
+    if (rowHeight)
+    {
+        if (rowHeight < 15)
+            rowHeight = 15;
+
+        return rowHeight;
+    }
+
+    // Unset means "control default", which is shorter than the listview pages. Match
+    // them instead so a treenew page and a listview page line up. (dmex)
+    return PhScaleToDisplay(PV_LISTVIEW_ROW_HEIGHT, PhGetWindowDpi(WindowHandle));
 }
 
 BOOLEAN PvpLoadDbgHelp(
@@ -119,11 +165,11 @@ VOID PvCopyListView(
     _In_ HWND ListViewHandle
     );
 
-BOOLEAN PvHandleCopyListViewEMenuItem(
+EXTERN_C BOOLEAN PvHandleCopyListViewEMenuItem(
     _In_ struct _PH_EMENU_ITEM* SelectedItem
     );
 
-BOOLEAN PvInsertCopyListViewEMenuItem(
+EXTERN_C BOOLEAN PvInsertCopyListViewEMenuItem(
     _In_ struct _PH_EMENU_ITEM* Menu,
     _In_ ULONG InsertAfterId,
     _In_ HWND ListViewHandle
@@ -152,6 +198,11 @@ VOID PvSaveWindowState(
 
 VOID PvConfigTreeBorders(
     _In_ HWND WindowHandle
+    );
+
+VOID PvConfigListViewFont(
+    _In_ HWND WindowHandle,
+    _In_ HWND ListViewHandle
     );
 
 VOID PvSetListViewImageList(
@@ -183,7 +234,7 @@ VOID PvUpdateCachedSettings(
     VOID
     );
 
-VOID PvShowOptionsWindow(
+EXTERN_C VOID PvShowOptionsWindow(
     _In_ HWND ParentWindow
     );
 
@@ -229,6 +280,16 @@ PvSearchControlMatchLongHintZ(
 
 FORCEINLINE
 BOOLEAN
+PvSearchControlMatchResult(
+    _In_ ULONG_PTR MatchHandle,
+    _In_ BOOLEAN Matched
+    )
+{
+    return PhSearchControlMatchResult(MatchHandle, Matched);
+}
+
+FORCEINLINE
+BOOLEAN
 PvSearchControlMatchPointer(
     _In_ ULONG_PTR MatchHandle,
     _In_ PVOID Pointer
@@ -267,6 +328,8 @@ typedef enum _PV_SYMBOL_COLUMN_ITEM_NAME
     TREE_COLUMN_ITEM_NAME,
     TREE_COLUMN_ITEM_SYMBOL,
     TREE_COLUMN_ITEM_SIZE,
+    TREE_COLUMN_ITEM_OFFSET,
+    TREE_COLUMN_ITEM_VALUE,
     TREE_COLUMN_ITEM_SECTION,
     TREE_COLUMN_ITEM_MAXIMUM
 } PV_SYMBOL_COLUMN_ITEM_NAME;
@@ -305,6 +368,8 @@ typedef struct _PV_SYMBOL_NODE
     PPH_STRING Name;
     PPH_STRING SizeText;
     PPH_STRING Value;
+    PPH_STRING DataString;
+    PPH_STRING LocationString;
     PPH_STRINGREF Data;
     WCHAR Index[PH_INT64_STR_LEN_1];
     WCHAR Pointer[PH_PTR_STR_LEN_1];
@@ -491,6 +556,8 @@ typedef struct _PDB_SYMBOL_CONTEXT
             ULONG Spare : 21;
         };
     };
+
+    PH_RUNDOWN_PROTECT WorkerRundown;
 } PDB_SYMBOL_CONTEXT, *PPDB_SYMBOL_CONTEXT;
 
 INT_PTR CALLBACK PvpSymbolsDlgProc(
@@ -590,6 +657,11 @@ INT_PTR CALLBACK PvPeDirectoryDlgProc(
     _In_ LPARAM lParam
     );
 
+typedef struct _PV_CLR_PAGECONTEXT
+{
+    PVOID PdbMetadataAddress;
+} PV_CLR_PAGECONTEXT, *PPV_CLR_PAGECONTEXT;
+
 INT_PTR CALLBACK PvpPeClrDlgProc(
     _In_ HWND hwndDlg,
     _In_ UINT uMsg,
@@ -604,7 +676,7 @@ INT_PTR CALLBACK PvpPeClrImportsDlgProc(
     _In_ LPARAM lParam
     );
 
-INT_PTR CALLBACK PvpPeClrTablesDlgProc(
+INT_PTR CALLBACK PvPeClrTablesDlgProc(
     _In_ HWND hwndDlg,
     _In_ UINT uMsg,
     _In_ WPARAM wParam,
@@ -623,6 +695,16 @@ INT_PTR CALLBACK PvPeResourcesDlgProc(
     _In_ UINT uMsg,
     _In_ WPARAM wParam,
     _In_ LPARAM lParam
+    );
+
+PPH_STRING PvpGetResourceTypeString(
+    _In_ ULONG_PTR Type
+    );
+
+VOID PvShowResourceViewerDialog(
+    _In_ HWND ParentWindowHandle,
+    _In_ PPH_MAPPED_IMAGE MappedImage,
+    _In_ ULONG ResourceOffset
     );
 
 INT_PTR CALLBACK PvPeAppManifestDlgProc(
@@ -743,6 +825,13 @@ INT_PTR CALLBACK PvpPeDebugDlgProc(
     _In_ LPARAM lParam
     );
 
+INT_PTR CALLBACK PvPeRuntimeDebugDlgProc(
+    _In_ HWND hwndDlg,
+    _In_ UINT uMsg,
+    _In_ WPARAM wParam,
+    _In_ LPARAM lParam
+    );
+
 INT_PTR CALLBACK PvpPeEhContDlgProc(
     _In_ HWND hwndDlg,
     _In_ UINT uMsg,
@@ -786,6 +875,20 @@ INT_PTR CALLBACK PvpPeVersionInfoDlgProc(
     );
 
 INT_PTR CALLBACK PvpPeCHPEDlgProc(
+    _In_ HWND hwndDlg,
+    _In_ UINT uMsg,
+    _In_ WPARAM wParam,
+    _In_ LPARAM lParam
+    );
+
+INT_PTR CALLBACK PvpPeHotPatchDlgProc(
+    _In_ HWND hwndDlg,
+    _In_ UINT uMsg,
+    _In_ WPARAM wParam,
+    _In_ LPARAM lParam
+    );
+
+INT_PTR CALLBACK PvpPeHotSwapDlgProc(
     _In_ HWND hwndDlg,
     _In_ UINT uMsg,
     _In_ WPARAM wParam,
@@ -874,13 +977,6 @@ typedef struct _PV_CLR_IMAGE_IMPORT_DLL
     PPH_STRING ImportName;
     PPH_LIST Functions;
 } PV_CLR_IMAGE_IMPORT_DLL, *PPV_CLR_IMAGE_IMPORT_DLL;
-
-EXTERN_C
-PPH_STRING
-NTAPI
-PvClrImportFlagsToString(
-    _In_ ULONG Flags
-    );
 
 EXTERN_C
 PPH_STRING

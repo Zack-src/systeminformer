@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2016-2019
+ *     dmex    2016-2026
  *
  */
 
@@ -16,6 +16,15 @@ static TASKDIALOG_BUTTON TaskDialogButtonArray[] =
     { IDOK, L"Download" }
 };
 
+/**
+ * \brief Callback procedure for the Update Available task dialog page.
+ * \param WindowHandle Handle to the dialog window.
+ * \param WindowMessage The window message.
+ * \param wParam Additional message-specific information.
+ * \param lParam Additional message-specific information.
+ * \param dwRefData The updater context.
+ * \return HRESULT Successful or errant status.
+ */
 HRESULT CALLBACK ShowAvailableCallbackProc(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
@@ -33,7 +42,7 @@ HRESULT CALLBACK ShowAvailableCallbackProc(
         break;
     case TDN_BUTTON_CLICKED:
         {
-            if ((INT)wParam == IDOK)
+            if ((LONG)wParam == IDOK)
             {
                 ShowProgressDialog(context);
                 return S_FALSE;
@@ -51,6 +60,10 @@ HRESULT CALLBACK ShowAvailableCallbackProc(
     return S_OK;
 }
 
+/**
+ * \brief Shows the Update Available dialog page.
+ * \param Context The updater context.
+ */
 VOID ShowAvailableDialog(
     _In_ PPH_UPDATER_CONTEXT Context
     )

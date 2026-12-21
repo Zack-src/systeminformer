@@ -6,12 +6,15 @@
  * Authors:
  *
  *     wj32    2009-2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
 #ifndef _PH_PHUTIL_H
 #define _PH_PHUTIL_H
+
+#include <phcrypt.h>
+#include <ntd3dkmt.h>
 
 EXTERN_C_START
 
@@ -284,6 +287,28 @@ PhGetMessage(
     _In_ ULONG MessageTableId,
     _In_ ULONG MessageLanguageId,
     _In_ ULONG MessageId
+    );
+
+PHLIBAPI
+PPH_STRING
+NTAPI
+PhFormatMessage_V(
+    _In_ PVOID DllHandle,
+    _In_ ULONG MessageTableId,
+    _In_ ULONG MessageLanguageId,
+    _In_ ULONG MessageId,
+    _In_ va_list ArgPtr
+    );
+
+PHLIBAPI
+PPH_STRING
+NTAPI
+PhFormatMessage(
+    _In_ PVOID DllHandle,
+    _In_ ULONG MessageTableId,
+    _In_ ULONG MessageLanguageId,
+    _In_ ULONG MessageId,
+    ...
     );
 
 PHLIBAPI
@@ -717,6 +742,13 @@ PhGenerateGuid(
     _Out_ PGUID Guid
     );
 
+PHLIBAPI
+VOID
+NTAPI
+PhGenerateGuidEx(
+    _Out_ PGUID Guid
+    );
+
 /**
  * Reverses the byte order of a GUID.
  *
@@ -823,6 +855,58 @@ BOOLEAN
 NTAPI
 PhGenerateRandomSeed(
     _Out_ PLARGE_INTEGER Seed
+    );
+
+// Correlation vector (MS-CV) tracing
+// Lightweight implementation of the Microsoft Correlation Vector protocol used to
+// thread a request identifier through a sequence of related online operations.
+
+// HTTP header name (including separator) carrying the correlation vector value.
+#define PH_CORRELATION_VECTOR_HEADER_NAME L"MS-CV: "
+
+typedef struct _PH_CORRELATION_VECTOR_CONTEXT
+{
+#if defined(PHNT_CORRELATIONVECTOR_FUTURE)
+    CORRELATION_VECTOR Vector;  // native ntdll-managed vector
+#else
+    PPH_STRING BaseVector;      // base64 entropy without trailing padding
+    LONG CurrentIndex;          // monotonically increasing extension counter
+#endif
+} PH_CORRELATION_VECTOR_CONTEXT, *PPH_CORRELATION_VECTOR_CONTEXT;
+
+PHLIBAPI
+NTSTATUS
+NTAPI
+PhInitializeCorrelationVector(
+    _Out_ PPH_CORRELATION_VECTOR_CONTEXT Context
+    );
+
+PHLIBAPI
+VOID
+NTAPI
+PhDeleteCorrelationVector(
+    _Inout_ PPH_CORRELATION_VECTOR_CONTEXT Context
+    );
+
+PHLIBAPI
+PPH_STRING
+NTAPI
+PhIncrementCorrelationVector(
+    _Inout_ PPH_CORRELATION_VECTOR_CONTEXT Context
+    );
+
+PHLIBAPI
+NTSTATUS
+NTAPI
+PhExtendCorrelationVector(
+    _Inout_ PPH_CORRELATION_VECTOR_CONTEXT Context
+    );
+
+PHLIBAPI
+NTSTATUS
+NTAPI
+PhValidateCorrelationVector(
+    _In_ PPH_CORRELATION_VECTOR_CONTEXT Context
     );
 
 PHLIBAPI
@@ -991,6 +1075,20 @@ PhFormatSizeToBuffer(
     _Out_opt_ PSIZE_T ReturnLength
     );
 
+#define PH_ENERGY_MJ 0
+#define PH_ENERGY_J  1
+#define PH_ENERGY_KJ 2
+#define PH_ENERGY_MJ_UNIT 3
+#define PH_ENERGY_GJ 4
+
+PHLIBAPI
+PPH_STRING
+NTAPI
+PhFormatEnergy(
+    _In_ ULONGLONG MilliJoules,
+    _In_ ULONG MaxEnergyUnit
+    );
+
 PHLIBAPI
 PPH_STRING
 NTAPI
@@ -1015,6 +1113,27 @@ PhStringToGuid(
     _In_ PCPH_STRINGREF GuidString,
     _Out_ PGUID Guid
     );
+
+/**
+ * Converts a string representation of a GUID to a GUID structure.
+ *
+ * \param[in] GuidString The string representation of the GUID.
+ * \param[out] Guid A pointer to the GUID structure to receive the converted GUID.
+ * \return Standard NTSTATUS status code.
+ */
+FORCEINLINE
+NTSTATUS
+PhGuidFromStringZ(
+    _In_ PCWSTR GuidString,
+    _Out_ PGUID Guid
+    )
+{
+    PH_STRINGREF string;
+
+    PhInitializeStringRef(&string, GuidString);
+
+    return PhStringToGuid(&string, Guid);
+}
 
 typedef struct _VS_VERSION_INFO_STRUCT16
 {
@@ -1192,6 +1311,17 @@ PhFlushImageVersionInfoCache(
 PHLIBAPI
 NTSTATUS
 NTAPI
+PhGetFullPathName(
+    _In_ PCWSTR FileName,
+    _In_ SIZE_T BufferLength,
+    _Out_writes_bytes_(BufferLength) PWSTR Buffer,
+    _Out_opt_ PWSTR *FilePart,
+    _Out_opt_ PULONG BytesRequired
+    );
+
+PHLIBAPI
+NTSTATUS
+NTAPI
 PhGetFullPath(
     _In_ PCWSTR FileName,
     _Out_ PPH_STRING *FullPath,
@@ -1336,6 +1466,13 @@ PhGetSystemDirectoryWin32Z(
 
     return PhGetSystemDirectoryWin32(&string);
 }
+
+PHLIBAPI
+PPH_STRING
+NTAPI
+PhGetWindowsBuildString(
+    VOID
+    );
 
 PHLIBAPI
 VOID
@@ -1520,8 +1657,11 @@ PhGetKnownLocationZ(
 DEFINE_GUID(FOLDERID_LocalAppData, 0xF1B32785, 0x6FBA, 0x4FCF, 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91);
 DEFINE_GUID(FOLDERID_RoamingAppData, 0x3EB685DB, 0x65F9, 0x4CF6, 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D);
 DEFINE_GUID(FOLDERID_ProgramFiles, 0x905e63b6, 0xc1bf, 0x494e, 0xb2, 0x9c, 0x65, 0xb7, 0x32, 0xd3, 0xd2, 0x1a);
+DEFINE_GUID(FOLDERID_ProgramFilesX86, 0x7C5A40EF, 0xA0FB, 0x4BFC, 0x87, 0x4A, 0xC0, 0xF2, 0xE0, 0xB9, 0xFA, 0x8E);
+DEFINE_GUID(FOLDERID_ProgramFilesX64, 0x6D809377, 0x6AF0, 0x444B, 0x89, 0x57, 0xA3, 0x77, 0x3F, 0x02, 0x20, 0x0E);
 DEFINE_GUID(FOLDERID_ProgramData, 0x62AB5D82, 0xFDC1, 0x4DC3, 0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97);
 
+#define PH_KF_FLAG_FORCE_NONE 0x0
 #define PH_KF_FLAG_FORCE_PACKAGE_REDIRECTION 0x1
 #define PH_KF_FLAG_FORCE_APPCONTAINER_REDIRECTION 0x2
 
@@ -1600,6 +1740,8 @@ typedef struct _PH_CREATE_PROCESS_INFO
     PUNICODE_STRING RuntimeData;
 } PH_CREATE_PROCESS_INFO, *PPH_CREATE_PROCESS_INFO;
 
+// Flags for PhCreateProcess / PhCreateProcessWin32(Ex). Do not mix with the
+// PH_CREATE_PROCESS_AS_USER_* flags below; the two sets are independent.
 #define PH_CREATE_PROCESS_INHERIT_HANDLES 0x1
 #define PH_CREATE_PROCESS_UNICODE_ENVIRONMENT 0x2
 #define PH_CREATE_PROCESS_SUSPENDED 0x4
@@ -1609,7 +1751,8 @@ typedef struct _PH_CREATE_PROCESS_INFO
 #define PH_CREATE_PROCESS_DEBUG_ONLY_THIS_PROCESS 0x40
 #define PH_CREATE_PROCESS_EXTENDED_STARTUPINFO 0x80
 #define PH_CREATE_PROCESS_DEFAULT_ERROR_MODE 0x100
-
+#define PH_CREATE_PROCESS_DETACHED_PROCESS 0x200
+#define PH_CREATE_PROCESS_NO_WINDOW 0x400
 PHLIBAPI
 NTSTATUS
 NTAPI
@@ -1621,6 +1764,19 @@ PhCreateProcess(
     _In_opt_ PPH_CREATE_PROCESS_INFO Information,
     _In_ ULONG Flags,
     _In_opt_ HANDLE ParentProcessHandle,
+    _Out_opt_ PCLIENT_ID ClientId,
+    _Out_opt_ PHANDLE ProcessHandle,
+    _Out_opt_ PHANDLE ThreadHandle
+    );
+
+PHLIBAPI
+NTSTATUS
+NTAPI
+PhCreateUserProcess(
+    _In_ PCWSTR FileName,
+    _In_opt_ PCPH_STRINGREF CommandLine,
+    _In_opt_ PCPH_STRINGREF CurrentDirectory,
+    _In_ ULONG Flags,
     _Out_opt_ PCLIENT_ID ClientId,
     _Out_opt_ PHANDLE ProcessHandle,
     _Out_opt_ PHANDLE ThreadHandle
@@ -1663,8 +1819,8 @@ typedef struct _PH_CREATE_PROCESS_AS_USER_INFO
     _In_opt_ PCWSTR CurrentDirectory;
     _In_opt_ PVOID Environment;
     _In_opt_ PCWSTR DesktopName;
-    _In_opt_ ULONG SessionId; // use PH_CREATE_PROCESS_SET_SESSION_ID
-    _In_opt_ ULONG LogonId; // use PH_CREATE_PROCESS_SET_LOGON_ID
+    _In_opt_ ULONG SessionId; // use PH_CREATE_PROCESS_AS_USER_SET_SESSION_ID
+    _In_opt_ ULONG LogonId; // use PH_CREATE_PROCESS_AS_USER_SET_LOGON_ID
     union
     {
         struct
@@ -1675,18 +1831,20 @@ typedef struct _PH_CREATE_PROCESS_AS_USER_INFO
             _In_opt_ ULONG LogonType;
             _In_opt_ ULONG LogonFlags;
         };
-        _In_ HANDLE ProcessIdWithToken; // use PH_CREATE_PROCESS_USE_PROCESS_TOKEN
-        _In_ ULONG SessionIdWithToken; // use PH_CREATE_PROCESS_USE_SESSION_TOKEN
+        _In_ HANDLE ProcessIdWithToken; // use PH_CREATE_PROCESS_AS_USER_USE_PROCESS_TOKEN
+        _In_ ULONG SessionIdWithToken; // use PH_CREATE_PROCESS_AS_USER_USE_SESSION_TOKEN
     };
 } PH_CREATE_PROCESS_AS_USER_INFO, *PPH_CREATE_PROCESS_AS_USER_INFO;
 
-#define PH_CREATE_PROCESS_USE_PROCESS_TOKEN 0x1
-#define PH_CREATE_PROCESS_USE_SESSION_TOKEN 0x2
-#define PH_CREATE_PROCESS_USE_LINKED_TOKEN 0x4
-#define PH_CREATE_PROCESS_WITH_PROFILE 0x8
-#define PH_CREATE_PROCESS_SET_SESSION_ID 0x10
-#define PH_CREATE_PROCESS_SET_LOGON_ID 0x20
-#define PH_CREATE_PROCESS_SET_UIACCESS 0x40
+// Flags for PhCreateProcessAsUser. Do not mix with the PH_CREATE_PROCESS_* flags
+// above; the two sets are independent (and deliberately named apart).
+#define PH_CREATE_PROCESS_AS_USER_USE_PROCESS_TOKEN 0x1
+#define PH_CREATE_PROCESS_AS_USER_USE_SESSION_TOKEN 0x2
+#define PH_CREATE_PROCESS_AS_USER_USE_LINKED_TOKEN 0x4
+#define PH_CREATE_PROCESS_AS_USER_WITH_PROFILE 0x8
+#define PH_CREATE_PROCESS_AS_USER_SET_SESSION_ID 0x10
+#define PH_CREATE_PROCESS_AS_USER_SET_LOGON_ID 0x20
+#define PH_CREATE_PROCESS_AS_USER_SET_UIACCESS 0x40
 
 PHLIBAPI
 NTSTATUS
@@ -1891,6 +2049,22 @@ PhQueryRegistryUlong64Z(
 
     return PhQueryRegistryUlong64(KeyHandle, &valueName);
 }
+
+typedef enum _PH_WINLOGON_SETTING_TYPE
+{
+    PhWinlogonShellCritical,
+    PhWinlogonSiHostCritical,
+    PhWinlogonAutoRestartShell,
+    PhWinlogonWinStationsDisabled
+} PH_WINLOGON_SETTING_TYPE;
+
+PHLIBAPI
+NTSTATUS
+NTAPI
+PhQueryWinlogonSetting(
+    _In_ PH_WINLOGON_SETTING_TYPE Type,
+    _Out_ PBOOLEAN Value
+    );
 
 typedef struct _PH_FLAG_MAPPING
 {
@@ -2130,7 +2304,15 @@ typedef enum _PH_HASH_ALGORITHM
 typedef struct _PH_HASH_CONTEXT
 {
     PH_HASH_ALGORITHM Algorithm;
+#ifndef PH_NATIVE_CRYPT
+    union
+    {
+        PH_SYMCRYPT_HASH_CONTEXT HashContext;
+        ULONG Context[64];
+    };
+#else
     ULONG Context[64];
+#endif
 } PH_HASH_CONTEXT, *PPH_HASH_CONTEXT;
 
 PHLIBAPI
@@ -2147,7 +2329,7 @@ NTAPI
 PhUpdateHash(
     _In_ PPH_HASH_CONTEXT Context,
     _In_reads_bytes_(Length) PVOID Buffer,
-    _In_ ULONG Length
+    _In_ SIZE_T Length
     );
 
 PHLIBAPI
@@ -2240,8 +2422,16 @@ PhParseCommandLine(
 PHLIBAPI
 PPH_STRING
 NTAPI
-PhEscapeCommandLinePart(
-    _In_ PCPH_STRINGREF String
+PhQuoteCommandLine(
+    _In_ PCPH_STRINGREF Argument,
+    _In_ BOOLEAN Force
+    );
+
+PHLIBAPI
+PPH_STRING
+NTAPI
+PhEscapeCommandLineConsole(
+    _In_ PCPH_STRINGREF CommandLine
     );
 
 PHLIBAPI
@@ -2252,6 +2442,14 @@ PhParseCommandLineFuzzy(
     _Out_ PPH_STRINGREF FileName,
     _Out_ PPH_STRINGREF Arguments,
     _Out_opt_ PPH_STRING *FullFileName
+    );
+
+PHLIBAPI
+BOOLEAN
+NTAPI
+PhIsCommandLineUnquotedPath(
+    _In_ PCPH_STRINGREF CommandLine,
+    _In_ BOOLEAN SearchFilePath
     );
 
 PHLIBAPI
@@ -2304,6 +2502,13 @@ PHLIBAPI
 HANDLE
 NTAPI
 PhGetNamespaceHandle(
+    VOID
+    );
+
+PHLIBAPI
+HANDLE
+NTAPI
+PhGetNamespaceHandle2(
     VOID
     );
 
@@ -2431,6 +2636,7 @@ PhInitializeStopwatch(
 {
     Stopwatch->StartCounter.QuadPart = 0;
     Stopwatch->EndCounter.QuadPart = 0;
+    Stopwatch->Frequency.QuadPart = 0;
 }
 
 /**
@@ -2445,8 +2651,17 @@ PhStartStopwatch(
     _Inout_ PPH_STOPWATCH Stopwatch
     )
 {
-    PhQueryPerformanceCounter(&Stopwatch->StartCounter);
-    PhQueryPerformanceFrequency(&Stopwatch->Frequency);
+    if (!PhQueryPerformanceCounter(&Stopwatch->StartCounter))
+    {
+        Stopwatch->StartCounter.QuadPart = 0;
+        Stopwatch->Frequency.QuadPart = 0;
+    }
+    else if (!PhQueryPerformanceFrequency(&Stopwatch->Frequency))
+    {
+        Stopwatch->Frequency.QuadPart = 0;
+    }
+
+    Stopwatch->EndCounter = Stopwatch->StartCounter;
 }
 
 /**
@@ -2460,7 +2675,8 @@ PhStopStopwatch(
     _Inout_ PPH_STOPWATCH Stopwatch
     )
 {
-    PhQueryPerformanceCounter(&Stopwatch->EndCounter);
+    if (!PhQueryPerformanceCounter(&Stopwatch->EndCounter))
+        Stopwatch->EndCounter = Stopwatch->StartCounter;
 }
 
 /**
@@ -2475,13 +2691,18 @@ PhGetMillisecondsStopwatch(
     _In_ PPH_STOPWATCH Stopwatch
     )
 {
-    LARGE_INTEGER elapsedMilliseconds;
+    ULONG64 elapsedTicks;
+    ULONG64 elapsedMilliseconds;
 
-    elapsedMilliseconds.QuadPart = Stopwatch->EndCounter.QuadPart - Stopwatch->StartCounter.QuadPart;
-    elapsedMilliseconds.QuadPart *= 1000;
-    elapsedMilliseconds.QuadPart /= Stopwatch->Frequency.QuadPart;
+    if (Stopwatch->Frequency.QuadPart <= 0 || Stopwatch->EndCounter.QuadPart < Stopwatch->StartCounter.QuadPart)
+        return 0;
 
-    return (ULONG)elapsedMilliseconds.QuadPart;
+    elapsedTicks = (ULONG64)Stopwatch->EndCounter.QuadPart - (ULONG64)Stopwatch->StartCounter.QuadPart;
+
+    if (!PhMultiplyDivide64(elapsedTicks, 1000, (ULONG64)Stopwatch->Frequency.QuadPart, &elapsedMilliseconds))
+        return ULONG_MAX;
+
+    return elapsedMilliseconds > ULONG_MAX ? ULONG_MAX : (ULONG)elapsedMilliseconds;
 }
 
 /**
@@ -2730,10 +2951,10 @@ PhDevCloseObjectQuery(
     _In_ HDEVQUERY QueryHandle
     );
 
-#define PH_DEVKEY_HARDWARE        (0x00000000)
-#define PH_DEVKEY_SOFTWARE        (0x00000001)
-#define PH_DEVKEY_USER            (0x00000100)
-#define PH_DEVKEY_CONFIG          (0x00000200)
+#define PH_DEVKEY_HARDWARE        (0x00000001)
+#define PH_DEVKEY_SOFTWARE        (0x00000002)
+#define PH_DEVKEY_USER            (0x00000004)
+#define PH_DEVKEY_CONFIG          (0x00000008)
 
 PHLIBAPI
 NTSTATUS
@@ -2871,7 +3092,7 @@ PhPtrReadBytes(
 {
     PVOID next = *Pointer;
 
-    if (!PhPtrAdvance(&next, EndPointer, Size))
+    if (!PhPtrAddOffset(&next, Size) || next > EndPointer)
         return FALSE;
 
     memcpy(Buffer, *Pointer, Size);
@@ -2897,7 +3118,7 @@ PhPtrSkipBytes(
 {
     PVOID next = *Pointer;
 
-    if (!PhPtrAdvance(&next, EndPointer, Size))
+    if (!PhPtrAddOffset(&next, Size) || next > EndPointer)
         return FALSE;
 
     *Pointer = next;
@@ -2955,6 +3176,22 @@ NTSTATUS PhRestoreFromDirectXRunningFullScreen(
 
 NTSTATUS PhQueryDirectXExclusiveOwnership(
     _Inout_ PD3DKMT_QUERYVIDPNEXCLUSIVEOWNERSHIP QueryExclusiveOwnership
+    );
+
+PHLIBAPI
+NTSTATUS
+NTAPI
+PhD3DKMTGetProcessSchedulingPriorityClass(
+    _In_ HANDLE ProcessHandle,
+    _Out_ D3DKMT_SCHEDULINGPRIORITYCLASS* SchedulingPriorityClass
+    );
+
+PHLIBAPI
+NTSTATUS
+NTAPI
+PhD3DKMTSetProcessSchedulingPriorityClass(
+    _In_ HANDLE ProcessHandle,
+    _In_ D3DKMT_SCHEDULINGPRIORITYCLASS SchedulingPriorityClass
     );
 
 PHLIBAPI

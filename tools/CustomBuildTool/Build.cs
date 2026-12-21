@@ -27,10 +27,11 @@ namespace CustomBuildTool
         public static bool BuildRedirectOutput;
         public static bool BuildToolsDebug;
         public static bool HaveArm64BuildTools = true;
+        private static bool Arm64BuildToolsSkipPrinted;
         public static string BuildOutputFolder = string.Empty;
         public static string BuildWorkingFolder = string.Empty;
-        public static string BuildCommitBranch = "orphan";
-        public static string BuildCommitHash = new('0', 40);
+        public static string BuildCommitBranch = string.Empty;
+        public static string BuildCommitHash = string.Empty;
         public static string BuildShortVersion = "0.0.0";
         public static string BuildLongVersion = "0.0.0.0";
         public static string BuildSourceLink = string.Empty;
@@ -39,7 +40,7 @@ namespace CustomBuildTool
         public static string BuildVersionMinor = "0";
 
         /// <summary>
-        /// Initializes the build environment, project solution and build arguments.
+        /// Initializes the build environment, project solution, and build arguments.
         /// </summary>
         /// <returns>True if the build environment is successfully initialized; otherwise, false.</returns>
         public static async Task<bool> InitializeBuildEnvironment()
@@ -53,7 +54,7 @@ namespace CustomBuildTool
 
             if (!Utils.SetCurrentDirectoryParent("SystemInformer.sln"))
             {
-                Console.WriteLine($"{VT.RED}Unable to find project solution.{VT.RESET}");
+                Program.PrintErrorMessage("Unable to find project solution.");
                 return false;
             }
 
@@ -62,7 +63,7 @@ namespace CustomBuildTool
 
             if (!await Build.InitializeBuildArguments())
             {
-                Console.WriteLine($"{VT.RED}Unable to initialize build arguments.{VT.RESET}");
+                Program.PrintErrorMessage("Unable to initialize build arguments.");
                 return false;
             }
 
@@ -168,6 +169,11 @@ namespace CustomBuildTool
                 }
             }
 
+            if (string.IsNullOrWhiteSpace(Build.BuildCommitHash))
+                Build.BuildCommitHash = new('0', 40);
+            if (string.IsNullOrWhiteSpace(Build.BuildCommitBranch))
+                Build.BuildCommitBranch = "orphan";
+
             if (!string.IsNullOrWhiteSpace(Build.BuildCommitHash) && !string.IsNullOrWhiteSpace(Build.BuildVersionMajor))
             {
                 Build.BuildShortVersion = $"{Build.BuildVersionMajor}.{Build.BuildVersionMinor}.{Build.BuildVersionBuild()}";
@@ -183,41 +189,56 @@ namespace CustomBuildTool
         /// <param name="ShowBuildInfo">If true, prints build and environment information to the console.</param>
         public static void SetupBuildEnvironment(bool ShowBuildInfo)
         {
+            var visualStudioInstance = BuildVisualStudio.GetVisualStudioInstance();
+            Build.HaveArm64BuildTools = visualStudioInstance?.HasARM64BuildToolsComponents == true;
+
             if (ShowBuildInfo)
             {
-                Program.PrintColorMessage("> Windows: ", ConsoleColor.DarkGray, false);
-                Program.PrintColorMessage(Win32.GetKernelVersion(), ConsoleColor.Green);
+                {
+                    string kernelVersion = Win32.GetKernelVersion();
+                    string kernelPrimary = kernelVersion;
+                    string kernelDetail = null;
 
-                var visualStudioInstance = BuildVisualStudio.GetVisualStudioInstance();
+                    if (!string.IsNullOrWhiteSpace(kernelVersion))
+                    {
+                        int parenIndex = kernelVersion.IndexOf(" (", StringComparison.Ordinal);
+
+                        if (parenIndex > 0 && kernelVersion.EndsWith(')'))
+                        {
+                            kernelPrimary = kernelVersion.Substring(0, parenIndex);
+                            kernelDetail = kernelVersion.Substring(parenIndex + 2, kernelVersion.Length - parenIndex - 3);
+                        }
+                    }
+
+                    Console.Write($"{VT.GRAY}> Windows: {VT.GREEN}{kernelPrimary}{VT.RESET}");
+
+                    if (!string.IsNullOrWhiteSpace(kernelDetail))
+                        Console.Write($"{VT.GRAY} ({VT.PURPLE}{kernelDetail}{VT.GRAY}){VT.RESET}");
+
+                    Console.WriteLine();
+                }
+
                 if (visualStudioInstance != null)
                 {
-                    Build.HaveArm64BuildTools = visualStudioInstance.HasARM64BuildToolsComponents;
+                    string sdkVersion = Utils.GetWindowsSdkVersion();
+                    string sdkFullVersion = visualStudioInstance.GetWindowsSdkFullVersion();
 
-                    Program.PrintColorMessage("> WindowsSDK: ", ConsoleColor.DarkGray, false);
-                    Program.PrintColorMessage(Utils.GetWindowsSdkVersion(), ConsoleColor.Green, false);
+                    Console.Write($"{VT.GRAY}> WindowsSDK: {VT.GREEN}{sdkVersion}{VT.RESET}");
 
-                    if (BuildVisualStudio.IsEnterpriseWdk())
-                    {
-                        string productVersion = visualStudioInstance.GetProductVersion();
+                    if (!string.IsNullOrWhiteSpace(sdkFullVersion))
+                        Console.Write($"{VT.GRAY} ({VT.PURPLE}{sdkFullVersion}{VT.GRAY}){VT.RESET}");
 
-                        if (!string.IsNullOrWhiteSpace(productVersion))
-                        {
-                            Console.Write($"{VT.GRAY} ({VT.RESET}", ConsoleColor.DarkGray, false);
-                            Console.Write($"{VT.PURPLE}{productVersion}{VT.RESET}");
-                            Console.WriteLine($"{VT.GRAY}){VT.RESET}");
-                        }
+                    Console.WriteLine();
 
-                        Console.Write($"{VT.GRAY}> VisualStudio: {VT.RESET}");
-                        Console.WriteLine($"{VT.ORANGE}{visualStudioInstance.Name}{VT.RESET}");
-                        //Program.PrintColorMessage(Utils.GetVisualStudioVersion(), ConsoleColor.DarkGreen, true);
-                    }
-                    else
-                    {
-                        Program.PrintColorMessage($" ({visualStudioInstance.GetWindowsSdkFullVersion()})", ConsoleColor.Green, true);
-                        Program.PrintColorMessage("> VisualStudio: ", ConsoleColor.DarkGray, false);
-                        Program.PrintColorMessage(visualStudioInstance.Name, ConsoleColor.Green);
-                        //Program.PrintColorMessage(Utils.GetVisualStudioVersion(), ConsoleColor.DarkGreen, true);
-                    }
+                    string vsNameColor = BuildVisualStudio.IsEnterpriseWdk() ? VT.ORANGE : VT.GREEN;
+                    string productVersion = visualStudioInstance.GetProductVersion();
+
+                    Console.Write($"{VT.GRAY}> VisualStudio: {vsNameColor}{visualStudioInstance.Name}{VT.RESET}");
+
+                    if (!string.IsNullOrWhiteSpace(productVersion))
+                        Console.Write($"{VT.GRAY}/{VT.PURPLE}{productVersion}{VT.RESET}");
+
+                    Console.WriteLine();
                 }
 
                 Program.PrintColorMessage("> SystemInformer: ", ConsoleColor.DarkGray, false);
@@ -248,8 +269,71 @@ namespace CustomBuildTool
                     Program.PrintColorMessage("]", ConsoleColor.DarkGray, false);
                 }
 
+                if (!string.IsNullOrWhiteSpace(Build.BuildSimdExtensions))
+                {
+                    Program.PrintColorMessage(" [", ConsoleColor.DarkGray, false);
+                    Program.PrintColorMessage(Build.GetSimdArchString(), ConsoleColor.Magenta, false);
+                    Program.PrintColorMessage("]", ConsoleColor.DarkGray, false);
+                }
+
                 Program.PrintColorMessage(Environment.NewLine, ConsoleColor.DarkGray);
             }
+        }
+
+        /// <summary>
+        /// Selects the best enhanced instruction set supported by the current machine.
+        /// An explicit BUILD_SIMD environment variable takes precedence.
+        /// </summary>
+        public static void SetupNativeSimdExtensions()
+        {
+            if (!string.IsNullOrWhiteSpace(Build.BuildSimdExtensions))
+                return;
+
+            if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported)
+                Build.BuildSimdExtensions = "AdvancedVectorExtensions512";
+            else if (System.Runtime.Intrinsics.X86.Avx2.IsSupported)
+                Build.BuildSimdExtensions = "AdvancedVectorExtensions2";
+            else if (System.Runtime.Intrinsics.X86.Avx.IsSupported)
+                Build.BuildSimdExtensions = "AdvancedVectorExtensions";
+        }
+
+        /// <summary>
+        /// Gets the compiler /arch switch for the selected enhanced instruction set.
+        /// </summary>
+        public static string GetSimdArchString()
+        {
+            return Build.BuildSimdExtensions switch
+            {
+                "AdvancedVectorExtensions512" => "/arch:AVX512",
+                "AdvancedVectorExtensions2" => "/arch:AVX2",
+                "AdvancedVectorExtensions" => "/arch:AVX",
+                "StreamingSIMDExtensions2" => "/arch:SSE2",
+                "StreamingSIMDExtensions" => "/arch:SSE",
+                "NoExtensions" => "/arch:IA32",
+                _ => Build.BuildSimdExtensions
+            };
+        }
+
+        public static bool TryNormalizeBuildFlags(ref BuildFlags Flags, bool FailIfNoTargetPlatforms = false)
+        {
+            if (Flags.HasFlag(BuildFlags.BuildArm64bit) && !Build.HaveArm64BuildTools)
+            {
+                if (!Arm64BuildToolsSkipPrinted)
+                    Arm64BuildToolsSkipPrinted = true;
+
+                Flags &= ~BuildFlags.BuildArm64bit;
+            }
+
+            if (FailIfNoTargetPlatforms &&
+                !Flags.HasFlag(BuildFlags.Build32bit) &&
+                !Flags.HasFlag(BuildFlags.Build64bit) &&
+                !Flags.HasFlag(BuildFlags.BuildArm64bit))
+            {
+                Program.PrintErrorMessage("No build platforms are available for the requested command.", true, Flags);
+                return false;
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -276,15 +360,17 @@ namespace CustomBuildTool
             // Extract the day of the year (1 to 365 or 366 in a leap year). Padding with leading zeros if necessary.
             // For example, if the day of the year is 5, it will be converted to "005".
             var dayOfYear = TimeStart.DayOfYear.ToString("D3");
-            // Format the strings: 23005
+            // Format the strings: 23,005
             return string.Concat([yearSuffix, dayOfYear]);
         }
 
         /// <summary>
-        /// Gets the build version revision number, formatted as HHMM, where HH is the hour (1-based) and MM is the minute.
+        /// Gets the build version revision number, formatted as a 1-based hour and minute concatenation.
+        /// The hour component is intentionally computed as <c>TimeStart.Hour + 1</c>, producing values in the range 1-24,
+        /// and the minute component is zero-padded to two digits (00-59).
         /// </summary>
         /// <returns>
-        /// A string representing the revision number in the format HHMM.
+        /// A string representing the revision number in the format <c>HMM</c> or <c>HHMM</c> (for example, 105 or 2405).
         /// </returns>
         public static string BuildVersionRevision()
         {
@@ -403,6 +489,9 @@ namespace CustomBuildTool
 
             string baseDirectory = GetBuildBaseDirectory(Flags);
 
+            if (Update && !CopySettingsSchemaFile(Flags))
+                return false;
+
             if (!Flags.HasFlag(BuildFlags.BuildRelease))
                 return true;
 
@@ -412,13 +501,47 @@ namespace CustomBuildTool
                 {
                     if (Flags.HasFlag(architectureEntry.Key))
                     {
-                        string targetFilePath = Path.Join([baseDirectory, architectureEntry.Value, fileName]);
+                        string targetFilePath = Path.Join([baseDirectory, architectureEntry.Value, Path.GetFileName(fileName)]);
 
                         if (Update)
                             Win32.CopyIfNewer(fileName, targetFilePath, Flags);
                         else
                             Win32.DeleteFile(targetFilePath, Flags);
                     }
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Copies the settings schema into the Resources folder for each selected build output.
+        /// </summary>
+        /// <param name="Flags">Build flags indicating which configurations to process.</param>
+        /// <returns>True if operation succeeds.</returns>
+        public static bool CopySettingsSchemaFile(BuildFlags Flags)
+        {
+            var configurationsMap = new Dictionary<(BuildFlags configuration, BuildFlags architecture), string>
+            {
+                { (BuildFlags.BuildDebug, BuildFlags.Build32bit), "Debug32\\Resources" },
+                { (BuildFlags.BuildDebug, BuildFlags.Build64bit), "Debug64\\Resources" },
+                { (BuildFlags.BuildDebug, BuildFlags.BuildArm64bit), "DebugARM64\\Resources" },
+                { (BuildFlags.BuildRelease, BuildFlags.Build32bit), "Release32\\Resources" },
+                { (BuildFlags.BuildRelease, BuildFlags.Build64bit), "Release64\\Resources" },
+                { (BuildFlags.BuildRelease, BuildFlags.BuildArm64bit), "ReleaseARM64\\Resources" }
+            };
+
+            string baseDirectory = GetBuildBaseDirectory(Flags);
+            string sourceFileName = Path.Join([BuildWorkingFolder, "SystemInformer\\resources\\settings.schema.json"]);
+
+            foreach (var configurationEntry in configurationsMap)
+            {
+                if (Flags.HasFlag(configurationEntry.Key.configuration) && Flags.HasFlag(configurationEntry.Key.architecture))
+                {
+                    Win32.CopyIfNewer(
+                        sourceFileName,
+                        Path.Join([baseDirectory, configurationEntry.Value, Path.GetFileName(sourceFileName)]),
+                        Flags);
                 }
             }
 
@@ -459,7 +582,11 @@ namespace CustomBuildTool
             {
                 foreach (var configurationEntry in configurationsMap)
                 {
-                    if (Flags.HasFlag(configurationEntry.Key.configuration) && Flags.HasFlag(configurationEntry.Key.architecture))
+                    // The 32-bit build owns this copy: it produces the x86 binaries and stages them into the
+                    // sibling native output's x86\ folder. Gating on Build32bit (rather than the target arch)
+                    // means the x64/ARM64 jobs never read the Debug32\ output while it is still being linked
+                    // by the parallel 32-bit build (avoids IO_SharingViolation_File).
+                    if (Flags.HasFlag(configurationEntry.Key.configuration) && Flags.HasFlag(BuildFlags.Build32bit))
                     {
                         string sourceFilePath = Path.Join([baseDirectory, configurationEntry.Value.source, fileName]);
                         string targetFilePath = Path.Join([baseDirectory, configurationEntry.Value.target, fileName]);
@@ -635,7 +762,7 @@ namespace CustomBuildTool
             {
                 if (Flags.HasFlag(configuration) && Flags.HasFlag(architecture))
                 {
-                    string exePath = Path.Join(baseDirectory, folder, "SystemInformer.exe");
+                    string exePath = Path.Join([baseDirectory, folder, "SystemInformer.exe"]);
 
                     if (!File.Exists(exePath))
                     {
@@ -643,7 +770,7 @@ namespace CustomBuildTool
                         continue;
                     }
 
-                    if (!PEImage.ValidateImageExports(exePath))
+                    if (!Win32Image.ValidateImageExports(exePath))
                         return false;
                 }
             }
@@ -666,7 +793,7 @@ namespace CustomBuildTool
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception);
                 return false;
             }
 
@@ -689,7 +816,7 @@ namespace CustomBuildTool
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception);
                 return false;
             }
 
@@ -714,7 +841,7 @@ namespace CustomBuildTool
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception);
                 return false;
             }
         }
@@ -759,7 +886,7 @@ namespace CustomBuildTool
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] (CopyKernelDriver) {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception, "CopyKernelDriver");
                 return false;
             }
 
@@ -838,30 +965,63 @@ namespace CustomBuildTool
             }
 
             //
-            // Copy headers
+            // Determine active build flavors (one per matching config x arch in Flags).
+            // Each flavor gets its own sdk\include\<flavor>\ and sdk\lib\<flavor>\ tree
+            // so concurrent post-builds across configs/platforms cannot race.
+            //
+            // N.B. The flavor token must match the MSBuild $(Configuration)$(PlatformArchitecture)
+            // value used by the SDK consumers (e.g. plugins\Plugins.props), which resolves to
+            // "Debug64" / "Release64" / "DebugARM64" / etc. - i.e. the sourceDirectory field.
+            // It is NOT the CustomBuildTool architecture token (amd64/i386/arm64).
+            //
+
+            var activeFlavors = new List<(string flavorToken, string sourceDirectory, string targetArchitecture)>();
+
+            foreach (var configurationEntry in configurationsMap)
+            {
+                if (Flags.HasFlag(configurationEntry.Key.configuration) && Flags.HasFlag(configurationEntry.Key.architecture))
+                {
+                    activeFlavors.Add((configurationEntry.Value.sourceDirectory, configurationEntry.Value.sourceDirectory, configurationEntry.Value.targetArchitecture));
+                }
+            }
+
+            foreach (var flavor in activeFlavors)
+            {
+                Win32.CreateDirectory(Path.Join(["sdk\\include", flavor.flavorToken]));
+                Win32.CreateDirectory(Path.Join(["sdk\\lib", flavor.flavorToken]));
+            }
+
+            //
+            // Copy headers (per-flavor, so concurrent post-builds don't share destinations).
             //
 
             //foreach (string headerFileName in BuildConfig.Build_Phnt_Headers)
             //{
-            //    Win32.CopyIfNewer(
-            //        Path.Join([Build.BuildWorkingFolder, "\\phnt\\include\\", headerFileName]),
-            //        Path.Join([Build.BuildWorkingFolder, "\\sdk\\include\\", headerFileName]),
-            //        Flags, true);
+            //    foreach (var flavor in activeFlavors)
+            //    {
+            //        Win32.CopyIfNewer(
+            //            Path.Join([Build.BuildWorkingFolder, "\\phnt\\include\\", headerFileName]),
+            //            Path.Join([Build.BuildWorkingFolder, "sdk\\include", flavor.flavorToken, headerFileName]),
+            //            Flags, true);
+            //    }
             //}
 
-            foreach (string headerFileName in BuildConfig.Build_Phlib_Headers)
+            foreach (var flavor in activeFlavors)
             {
-                Win32.CopyIfNewer(
-                    Path.Join([Build.BuildWorkingFolder, "phlib\\include", headerFileName]),
-                    Path.Join([Build.BuildWorkingFolder, "sdk\\include", headerFileName]),
-                    Flags, true);
-            }
-            foreach (string headerFileName in BuildConfig.Build_Kphlib_Headers)
-            {
-                Win32.CopyIfNewer(
-                    Path.Join([Build.BuildWorkingFolder, "kphlib\\include", headerFileName]),
-                    Path.Join([Build.BuildWorkingFolder, "sdk\\include", headerFileName]),
-                    Flags, true);
+                foreach (string headerFileName in BuildConfig.Build_Phlib_Headers)
+                {
+                    Win32.CopyIfNewer(
+                        Path.Join([Build.BuildWorkingFolder, "phlib\\include", headerFileName]),
+                        Path.Join([Build.BuildWorkingFolder, "sdk\\include", flavor.flavorToken, headerFileName]),
+                        Flags, true);
+                }
+                foreach (string headerFileName in BuildConfig.Build_Kphlib_Headers)
+                {
+                    Win32.CopyIfNewer(
+                        Path.Join([Build.BuildWorkingFolder, "kphlib\\include", headerFileName]),
+                        Path.Join([Build.BuildWorkingFolder, "sdk\\include", flavor.flavorToken, headerFileName]),
+                        Flags, true);
+                }
             }
 
             //
@@ -874,22 +1034,19 @@ namespace CustomBuildTool
                 Flags, true);
 
             //
-            // Copy files
+            // Copy libs (per-flavor)
             //
 
             foreach (string fileName in buildSdkFiles)
             {
-                foreach (var configurationEntry in configurationsMap)
+                foreach (var flavor in activeFlavors)
                 {
-                    if (Flags.HasFlag(configurationEntry.Key.configuration) && Flags.HasFlag(configurationEntry.Key.architecture))
-                    {
-                        Win32.CopyIfNewer(
-                            Path.Join([baseDirectory, configurationEntry.Value.sourceDirectory, fileName]),
-                            Path.Join([Build.BuildWorkingFolder, $"sdk\\lib\\{configurationEntry.Value.targetArchitecture}\\", fileName]),
-                            Flags,
-                            true
-                            );
-                    }
+                    Win32.CopyIfNewer(
+                        Path.Join([baseDirectory, flavor.sourceDirectory, fileName]),
+                        Path.Join([Build.BuildWorkingFolder, "sdk\\lib", flavor.flavorToken, fileName]),
+                        Flags,
+                        true
+                        );
                 }
             }
 
@@ -900,26 +1057,29 @@ namespace CustomBuildTool
             HeaderGen.Execute();
 
             //
-            // Copy the SDK headers
+            // Copy the SDK headers (per-flavor)
             //
 
-            Win32.CopyIfNewer(
-                Path.Join([Build.BuildWorkingFolder, "SystemInformer\\include\\phappres.h"]),
-                Path.Join([Build.BuildWorkingFolder, "sdk\\include\\phappres.h"]),
-                Flags, true);
+            foreach (var flavor in activeFlavors)
+            {
+                Win32.CopyIfNewer(
+                    Path.Join([Build.BuildWorkingFolder, "SystemInformer\\include\\phappres.h"]),
+                    Path.Join([Build.BuildWorkingFolder, "sdk\\include", flavor.flavorToken, "phappres.h"]),
+                    Flags, true);
 
-            Win32.CopyIfNewer(
-                Path.Join([Build.BuildWorkingFolder, "SystemInformer\\sdk\\phapppub.h"]),
-                Path.Join([Build.BuildWorkingFolder, "sdk\\include\\phapppub.h"]),
-                Flags, true);
+                Win32.CopyIfNewer(
+                    Path.Join([Build.BuildWorkingFolder, "SystemInformer\\sdk\\phapppub.h"]),
+                    Path.Join([Build.BuildWorkingFolder, "sdk\\include", flavor.flavorToken, "phapppub.h"]),
+                    Flags, true);
 
-            Win32.CopyIfNewer(
-                Path.Join([Build.BuildWorkingFolder, "SystemInformer\\sdk\\phdk.h"]),
-                Path.Join([Build.BuildWorkingFolder, "sdk\\include\\phdk.h"]),
-                Flags, true);
+                Win32.CopyIfNewer(
+                    Path.Join([Build.BuildWorkingFolder, "SystemInformer\\sdk\\phdk.h"]),
+                    Path.Join([Build.BuildWorkingFolder, "sdk\\include", flavor.flavorToken, "phdk.h"]),
+                    Flags, true);
+            }
 
             //
-            // Copy the resource header and prefix types with PHAPP for the SDK
+            // Copy the resource header and prefix types with PHAPP for the SDK (per-flavor)
             //
 
             Win32.GetFileBasicInfo(
@@ -929,27 +1089,33 @@ namespace CustomBuildTool
                 out _
                 );
 
-            Win32.GetFileBasicInfo(
-                Path.Join([Build.BuildWorkingFolder, "sdk\\include\\phappresource.h"]),
-                out var targetCreationTime,
-                out var targetWriteTime,
-                out var targetAttributes
-                );
-
-            if (sourceCreationTime != targetCreationTime || sourceWriteTime != targetWriteTime)
+            foreach (var flavor in activeFlavors)
             {
-                string resourceContent = Utils.ReadAllText(Path.Join([Build.BuildWorkingFolder, "\\SystemInformer\\resource.h"]));
-                string targetContent = resourceContent.Replace("#define ID", "#define PHAPP_ID", StringComparison.OrdinalIgnoreCase);
+                string phappresourcePath = Path.Join([Build.BuildWorkingFolder, "sdk\\include", flavor.flavorToken, "phappresource.h"]);
 
-                if (!resourceContent.Equals(targetContent, StringComparison.OrdinalIgnoreCase))
+                Win32.GetFileBasicInfo(
+                    phappresourcePath,
+                    out var targetCreationTime,
+                    out var targetWriteTime,
+                    out var targetAttributes
+                    );
+
+                if (sourceCreationTime != targetCreationTime || sourceWriteTime != targetWriteTime)
                 {
-                    if ((targetAttributes & FileAttributes.ReadOnly) != 0)
-                        File.SetAttributes(Path.Join([Build.BuildWorkingFolder, "sdk\\include\\phappresource.h"]), FileAttributes.Normal);
-                    Utils.WriteAllText(Path.Join([Build.BuildWorkingFolder, "sdk\\include\\phappresource.h"]), targetContent);
-                }
+                    string sourcePath = Path.Join([Build.BuildWorkingFolder, "\\SystemInformer\\resource.h"]);
+                    if (File.ReadLines(sourcePath).Any(line => line.Contains("#define ID", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if ((targetAttributes & FileAttributes.ReadOnly) != 0)
+                            File.SetAttributes(phappresourcePath, FileAttributes.Normal);
+                        Utils.WriteTextIfChanged(phappresourcePath, writer =>
+                        {
+                            foreach (string line in Utils.ReadLinesWithEndings(sourcePath))
+                                writer.Write(line.Replace("#define ID", "#define PHAPP_ID", StringComparison.OrdinalIgnoreCase));
+                        });
+                    }
 
-                Win32.SetFileBasicInfo(Path.Join([Build.BuildWorkingFolder, "sdk\\include\\phappresource.h"]), sourceCreationTime, sourceWriteTime, true);
-                //Win32.CopyIfNewer("SystemInformer\\resource.h", "sdk\\include\\phappresource.h", Flags);
+                    Win32.SetFileBasicInfo(phappresourcePath, sourceCreationTime, sourceWriteTime, true);
+                }
             }
 
             return true;
@@ -1001,7 +1167,7 @@ namespace CustomBuildTool
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception);
                 return false;
             }
 
@@ -1022,25 +1188,29 @@ namespace CustomBuildTool
             try
             {
                 string toolchainSuffix = GetToolchainSuffix(Flags);
-                string zipFilePath = Path.Join([Build.BuildOutputFolder, $"systeminformer-build{toolchainSuffix}-bin.zip"]);
+                string sevenZipFilePath = Path.Join([Build.BuildOutputFolder, $"systeminformer-build{toolchainSuffix}-bin.7z"]);
                 string base64FilePath = Path.Join([Build.BuildOutputFolder, "systeminformer-build-bin.b64"]);
 
-                if (!File.Exists(zipFilePath))
+                if (!File.Exists(sevenZipFilePath))
                 {
-                    Program.PrintColorMessage($"[ERROR] Missing setup payload source: {zipFilePath}", ConsoleColor.Red);
+                    Program.PrintErrorMessage($"Missing setup payload source: {sevenZipFilePath}");
                     return false;
                 }
 
-                string base64Text = Convert.ToBase64String(File.ReadAllBytes(zipFilePath));
-                Utils.WriteAllText(base64FilePath, base64Text);
+                using (var input = File.OpenRead(sevenZipFilePath))
+                using (var output = File.Create(base64FilePath))
+                using (var base64 = new CryptoStream(output, new ToBase64Transform(), CryptoStreamMode.Write))
+                {
+                    input.CopyTo(base64);
+                }
 
-                Program.PrintColorMessage(base64Text.Length.ToPrettySize(), ConsoleColor.Green);
+                Program.PrintColorMessage(new FileInfo(base64FilePath).Length.ToPrettySize(), ConsoleColor.Green);
 
                 return true;
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception);
                 return false;
             }
         }
@@ -1077,7 +1247,7 @@ namespace CustomBuildTool
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception);
                 return false;
             }
 
@@ -1095,51 +1265,97 @@ namespace CustomBuildTool
             string buildDirectory = GetBuildBaseDirectory(Flags);
             string toolchainSuffix = GetToolchainSuffix(Flags);
 
-            var buildZipFilesMap = new Dictionary<string, string>(4, StringComparer.OrdinalIgnoreCase)
-            {
-                [Path.Join([buildDirectory, $"{buildConfiguration}32"])] = $"systeminformer-build{toolchainSuffix}-win32-bin.zip",
-                [Path.Join([buildDirectory, $"{buildConfiguration}64"])] = $"systeminformer-build{toolchainSuffix}-win64-bin.zip",
-                [Path.Join([buildDirectory, $"{buildConfiguration}ARM64"])] = $"systeminformer-build{toolchainSuffix}-arm64-bin.zip",
-                [buildDirectory] = $"systeminformer-build{toolchainSuffix}-bin.zip",
-            };
+            var buildZipFilesMap = new Dictionary<string, string>(4, StringComparer.OrdinalIgnoreCase);
+
+            if (Flags.HasFlag(BuildFlags.Build32bit))
+                buildZipFilesMap.Add(Path.Join([buildDirectory, $"{buildConfiguration}32"]), $"systeminformer-build{toolchainSuffix}-win32-bin.zip");
+            if (Flags.HasFlag(BuildFlags.Build64bit))
+                buildZipFilesMap.Add(Path.Join([buildDirectory, $"{buildConfiguration}64"]), $"systeminformer-build{toolchainSuffix}-win64-bin.zip");
+            if (Flags.HasFlag(BuildFlags.BuildArm64bit))
+                buildZipFilesMap.Add(Path.Join([buildDirectory, $"{buildConfiguration}ARM64"]), $"systeminformer-build{toolchainSuffix}-arm64-bin.zip");
+            buildZipFilesMap.Add(buildDirectory, $"systeminformer-build{toolchainSuffix}-bin.zip");
+
+            Utils.CreateOutputDirectory();
 
             Program.PrintColorMessage(BuildTimeSpan(), ConsoleColor.DarkGray, false);
-            Program.PrintColorMessage($"Generating zip files... ", ConsoleColor.Cyan);
+            Program.PrintColorMessage("Generating zip files... ", ConsoleColor.Cyan);
 
             try
             {
                 foreach (var zipEntry in buildZipFilesMap)
                 {
-                    string zipFilePath = Path.Join([Build.BuildOutputFolder, zipEntry.Value]);
+                    string zipFilePath = Path.Join([BuildOutputFolder, zipEntry.Value]);
+                    string sevenZipFilePath = Path.ChangeExtension(zipFilePath, ".7z");
 
                     Win32.DeleteFile(zipFilePath, Flags);
+                    Win32.DeleteFile(sevenZipFilePath, Flags);
                 }
 
-                // Create zips
+                // Create zips and 7z archives
 
                 foreach (var zipEntry in buildZipFilesMap)
                 {
-                    string zipFilePath = Path.Join([Build.BuildOutputFolder, zipEntry.Value]);
+                    string zipFilePath = Path.Join([BuildOutputFolder, zipEntry.Value]);
+                    string sevenZipFilePath = Path.ChangeExtension(zipFilePath, ".7z");
+                    bool filterPlatforms = string.Equals(zipEntry.Key, buildDirectory, StringComparison.OrdinalIgnoreCase);
 
                     Program.PrintColorMessage($"Building {zipEntry.Value}... ", ConsoleColor.Cyan);
+                    Zip.CreateCompressedFolder(zipEntry.Key, zipFilePath, Flags, filterPlatforms);
 
-                    Zip.CreateCompressedFolder(zipEntry.Key, zipFilePath, Flags);
+                    Program.PrintColorMessage($"Building {Path.GetFileName(sevenZipFilePath)}... ", ConsoleColor.Cyan);
+                    Zip.CreateCompressed7zFolder(zipEntry.Key, sevenZipFilePath, Flags, filterPlatforms);
                 }
 
                 // Total stats
 
                 foreach (var zipEntry in buildZipFilesMap)
                 {
-                    string zipFilePath = Path.Join([Build.BuildOutputFolder, zipEntry.Value]);
+                    string zipFilePath = Path.Join([BuildOutputFolder, zipEntry.Value]);
+                    string sevenZipFilePath = Path.ChangeExtension(zipFilePath, ".7z");
 
                     Program.PrintColorMessage($"{zipEntry.Value}: ", ConsoleColor.Green, false);
                     Program.PrintColorMessage("...", ConsoleColor.Gray, false);
                     Program.PrintColorMessage($" {Win32.GetFileSize(zipFilePath).ToPrettySize()}", ConsoleColor.Yellow);
+
+                    Program.PrintColorMessage($"{Path.GetFileName(sevenZipFilePath)}: ", ConsoleColor.Green, false);
+                    Program.PrintColorMessage("...", ConsoleColor.Gray, false);
+                    Program.PrintColorMessage($" {Win32.GetFileSize(sevenZipFilePath).ToPrettySize()}", ConsoleColor.Yellow);
                 }
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception);
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Builds the security catalog file for the build directory.
+        /// </summary>
+        /// <param name="Flags">Build flags indicating which configurations to process.</param>
+        /// <returns>True if the catalog file is built successfully; otherwise, false.</returns>
+        public static bool BuildCatalogFile(BuildFlags Flags)
+        {
+            string buildDirectory = GetBuildBaseDirectory(Flags);
+
+            Program.PrintColorMessage(BuildTimeSpan(), ConsoleColor.DarkGray, false);
+            Program.PrintColorMessage("Building build.cat...", ConsoleColor.Cyan);
+
+            try
+            {
+                Utils.CreateOutputDirectory();
+
+                string buildCatalogPath = Path.Join([BuildOutputFolder, "build.cat"]);
+
+                Win32.DeleteFile(buildCatalogPath, Flags);
+
+                Zip.CreateBuildCatalog(buildDirectory, buildCatalogPath);
+            }
+            catch (Exception exception)
+            {
+                Program.PrintErrorMessage(exception);
                 return false;
             }
 
@@ -1205,7 +1421,7 @@ namespace CustomBuildTool
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception);
                 return false;
             }
 
@@ -1224,7 +1440,7 @@ namespace CustomBuildTool
 
             if (!Utils.SymStoreExists())
             {
-                Program.PrintColorMessage("[ERROR] SymStore.exe not found.", ConsoleColor.Red);
+                Program.PrintErrorMessage("SymStore.exe not found.");
                 if (Win32.HasEnvironmentVariable("GITHUB_ACTIONS"))
                     return true;
                 return false;
@@ -1239,7 +1455,7 @@ namespace CustomBuildTool
 
                 Utils.CreateOutputDirectory();
 
-                Utils.ExecuteSymStoreCommand(    
+                Utils.ExecuteSymStoreCommand(
                 [
                     "add",
                     "-:REL",
@@ -1305,7 +1521,7 @@ namespace CustomBuildTool
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception);
                 return false;
             }
 
@@ -1318,22 +1534,32 @@ namespace CustomBuildTool
         /// <returns>True if the checksums file is built successfully; otherwise, false.</returns>
         public static bool BuildChecksumsFile()
         {
-            var buildUploadFiles = new List<string>();
+            var buildUploadFiles = new HashSet<string>();
 
-            if (Build.BuildIntegration || Build.BuildRedirectOutput) // fallback: include all if not running in normal build
+            if (Build.BuildIntegration || Build.BuildRedirectOutput) // fallback: include platform zips when present
             {
-                buildUploadFiles.Add("systeminformer-build-win32-bin.zip");
-                buildUploadFiles.Add("systeminformer-build-win64-bin.zip");
-                buildUploadFiles.Add("systeminformer-build-arm64-bin.zip");
+                string[] fallbackZips =
+                [
+                    "systeminformer-build-win32-bin.zip",
+                    "systeminformer-build-win64-bin.zip",
+                    "systeminformer-build-arm64-bin.zip"
+                ];
+
+                foreach (var zip in fallbackZips)
+                {
+                    string filePath = Path.Join([Build.BuildOutputFolder, zip]);
+                    if (File.Exists(filePath))
+                        buildUploadFiles.Add(zip);
+                }
             }
 
             // Actually check which platforms were built by checking for the existence of the bin zips
-            string[] possibleZips = new[] 
-            {
+            string[] possibleZips =
+            [
                 "systeminformer-build-win32-bin.zip",
                 "systeminformer-build-win64-bin.zip",
                 "systeminformer-build-arm64-bin.zip"
-            };
+            ];
 
             foreach (var zip in possibleZips)
             {
@@ -1343,13 +1569,13 @@ namespace CustomBuildTool
             }
 
             // Always include combined bin, pdb, and setup files if present
-            string[] alwaysFiles = new[] 
-            {
+            string[] alwaysFiles =
+            [
                 "systeminformer-build-bin.zip",
                 "systeminformer-build-pdb.zip",
                 "systeminformer-build-release-setup.exe",
                 "systeminformer-build-canary-setup.exe"
-            };
+            ];
 
             foreach (var file in alwaysFiles)
             {
@@ -1363,9 +1589,10 @@ namespace CustomBuildTool
 
             try
             {
-                StringBuilder checksumsStringBuilder = new StringBuilder();
+                Utils.CreateOutputDirectory();
+                using var checksumWriter = new StreamWriter($"{BuildOutputFolder}\\systeminformer-build-checksums.txt", false, Utils.UTF8NoBOM);
 
-                foreach (var fileName in buildUploadFiles.Distinct())
+                foreach (var fileName in buildUploadFiles)
                 {
                     string filePath = Path.Join([Build.BuildOutputFolder, fileName]);
                     if (File.Exists(filePath))
@@ -1373,25 +1600,15 @@ namespace CustomBuildTool
                         FileInfo fileInformation = new FileInfo(filePath);
                         string fileHashValue = BuildVerify.HashFile(filePath);
 
-                        checksumsStringBuilder.AppendLine(fileInformation.Name);
-                        checksumsStringBuilder.AppendLine($"SHA256: {fileHashValue}{Environment.NewLine}");
+                        checksumWriter.WriteLine(fileInformation.Name);
+                        checksumWriter.WriteLine($"SHA256: {fileHashValue}{Environment.NewLine}");
                     }
                 }
 
-                Utils.CreateOutputDirectory();
-
-                Win32.DeleteFile(
-                    $"{BuildOutputFolder}\\systeminformer-build-checksums.txt"
-                    );
-
-                Utils.WriteAllText(
-                    $"{BuildOutputFolder}\\systeminformer-build-checksums.txt",
-                    checksumsStringBuilder.ToString()
-                    );
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception);
                 return false;
             }
 
@@ -1399,27 +1616,232 @@ namespace CustomBuildTool
         }
 
         /// <summary>
-        /// Constructs the MSBuild command line arguments for building a solution with the specified platform, flags, and channel.
+        /// Returns the directory that receives the SARIF logs emitted by /analyze, creating it if required.
+        /// </summary>
+        /// <returns>The full path of the code analysis log directory.</returns>
+        private static string BuildAnalyzeLogDirectory()
+        {
+            string directory = Path.GetFullPath(Path.Join([Build.BuildOutputFolder, "logs\\analyze"]));
+
+            Win32.CreateDirectory(directory);
+
+            return directory;
+        }
+
+        /// <summary>
+        /// Builds the compiler options appended to ExternalAdditionalOptions when code analysis is enabled.
+        /// The trailing separator makes the compiler treat the log path as a directory and emit one
+        /// SARIF file per translation unit. Forward slashes are used so the trailing separator does not
+        /// escape the closing quote.
+        /// </summary>
+        /// <returns>The /analyze compiler options.</returns>
+        private static string BuildAnalyzeCompilerOptions()
+        {
+            string directory = BuildAnalyzeLogDirectory().Replace('\\', '/');
+
+            return $"/analyze /analyze:log:format:sarif /analyze:log \"{directory}/\"";
+        }
+
+        /// <summary>
+        /// Collects any SARIF logs left in the intermediate directories into the code analysis
+        /// log directory (build\output\logs\analyze) so they can be published by the pipeline.
+        /// </summary>
+        /// <param name="Flags">Build flags controlling output verbosity.</param>
+        /// <returns>true if the logs were collected; otherwise, false.</returns>
+        public static bool BuildCollectAnalyzeLogs(BuildFlags Flags)
+        {
+            if (!Flags.HasFlag(BuildFlags.BuildAnalyze))
+                return true;
+
+            Program.PrintColorMessage(BuildTimeSpan(), ConsoleColor.DarkGray, false, Flags);
+            Program.PrintColorMessage("Collecting code analysis logs...", ConsoleColor.Cyan, true, Flags);
+
+            try
+            {
+                string outputDirectory = BuildAnalyzeLogDirectory();
+
+                foreach (string sourceFile in Directory.EnumerateFiles(Build.BuildWorkingFolder, "*.sarif", new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    IgnoreInaccessible = true,
+                    AttributesToSkip = FileAttributes.ReparsePoint
+                }))
+                {
+                    if (sourceFile.StartsWith(outputDirectory, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    // Include the parent directory (the intermediate flavor folder) to keep the names unique.
+                    string parentName = Path.GetFileName(Path.GetDirectoryName(sourceFile));
+                    string destinationFile = Path.Join([outputDirectory, $"{parentName}.{Path.GetFileName(sourceFile)}"]);
+
+                    Win32.CopyIfNewer(sourceFile, destinationFile, Flags);
+                }
+            }
+            catch (Exception exception)
+            {
+                Program.PrintErrorMessage(exception, null, Flags | BuildFlags.BuildVerbose);
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Constructs the MSBuild command line string for building a solution with the specified platform, flags, and channel.
         /// </summary>
         /// <param name="Solution">The solution file to build.</param>
         /// <param name="Platform">The target platform (e.g., Win32, x64, ARM64).</param>
         /// <param name="Flags">Build flags indicating which configurations to process.</param>
         /// <param name="Channel">Optional release channel.</param>
-        /// <returns>The constructed MSBuild command line arguments.</returns>
-        private static string[] MsbuildCommandArguments(string Solution, string Platform, BuildFlags Flags, string Channel = null)
+        /// <returns>The constructed MSBuild command line string.</returns>
+        private static string MsbuildCommandString(string Solution, string Platform, BuildFlags Flags, string Channel = null)
         {
             List<string> preprocessorOptionsList = new List<string>();
+            List<string> compilerOptionsList = new List<string>();
+            List<string> linkerOptionsList = new List<string>();
             StringBuilder preprocessorOptionsBuilder = new StringBuilder(0x100);
-            StringBuilder linkerOptionsBuilder = new StringBuilder(0x100);
-            List<string> arguments =
-            [
-                "/m",
-                "/nologo",
-                "/nodereuse:false",
-                $"/verbosity:{(Build.BuildToolsDebug ? "diagnostic" : "minimal")}",
-                $"/p:Platform={Platform}",
-                $"/p:Configuration={(Flags.HasFlag(BuildFlags.BuildDebug) ? "Debug" : "Release")}"
-            ];
+            StringBuilder compilerOptionsBuilder = new StringBuilder(0x200);
+            StringBuilder linkerOptionsBuilder = new StringBuilder(0x200);
+            StringBuilder commandLineBuilder = new StringBuilder(0x100);
+
+            if (Flags.HasFlag(BuildFlags.BuildApi))
+                preprocessorOptionsList.Add("PH_BUILD_API");
+            if (Flags.HasFlag(BuildFlags.BuildMsix))
+                preprocessorOptionsList.Add("PH_BUILD_MSIX");
+            if (!string.IsNullOrWhiteSpace(Channel))
+                preprocessorOptionsList.Add($"PH_RELEASE_CHANNEL_ID={BuildConfig.Build_Channels[Channel]}");
+            if (!string.IsNullOrWhiteSpace(Build.BuildCommitHash))
+                preprocessorOptionsList.Add($"PHAPP_VERSION_COMMITHASH={Build.BuildHash()}");
+            if (!string.IsNullOrWhiteSpace(Build.BuildVersionMajor))
+                preprocessorOptionsList.Add($"PHAPP_VERSION_MAJOR={Build.BuildVersionMajor}");
+            if (!string.IsNullOrWhiteSpace(Build.BuildVersionMinor))
+                preprocessorOptionsList.Add($"PHAPP_VERSION_MINOR={Build.BuildVersionMinor}");
+            if (!string.IsNullOrWhiteSpace(Build.BuildVersionBuild()))
+                preprocessorOptionsList.Add($"PHAPP_VERSION_BUILD={Build.BuildVersionBuild()}");
+            if (!string.IsNullOrWhiteSpace(Build.BuildVersionRevision()))
+                preprocessorOptionsList.Add($"PHAPP_VERSION_REVISION={Build.BuildVersionRevision()}");
+
+            if (!string.IsNullOrWhiteSpace(Build.BuildSourceLink)) linkerOptionsList.Add($"/SOURCELINK:\"{Build.BuildSourceLink}\"");
+            if (Build.BuildToolsDebug) linkerOptionsList.Add("/VERBOSE");
+
+            if (Flags.HasFlag(BuildFlags.BuildAnalyze))
+                compilerOptionsList.Add(BuildAnalyzeCompilerOptions());
+
+            preprocessorOptionsBuilder.AppendJoin(";", preprocessorOptionsList);
+            compilerOptionsBuilder.AppendJoin(" ", compilerOptionsList);
+            linkerOptionsBuilder.AppendJoin(" ", linkerOptionsList);
+
+            commandLineBuilder.Append($"/m {Utils.GetMsbuildMultiThreadedSwitch(Flags)}-p:UseClStructuredOutput=false /t:Rebuild /nologo /nodereuse:false /verbosity:{(Build.BuildToolsDebug ? "diagnostic" : "minimal")} ");
+            commandLineBuilder.Append($"/p:Platform={Platform} /p:Configuration={(Flags.HasFlag(BuildFlags.BuildDebug) ? "Debug" : "Release")} ");
+
+            if (preprocessorOptionsBuilder.Length > 0)
+                commandLineBuilder.Append($"/p:ExternalPreprocessorOptions=\"{preprocessorOptionsBuilder}\" ");
+            if (compilerOptionsBuilder.Length > 0)
+                commandLineBuilder.Append($"/p:ExternalAdditionalOptions=\"{compilerOptionsBuilder}\" ");
+            if (linkerOptionsBuilder.Length > 0)
+                commandLineBuilder.Append($"/p:ExternalLinkerOptions=\"{linkerOptionsBuilder}\" ");
+            if (!string.IsNullOrWhiteSpace(Build.BuildSimdExtensions))
+                commandLineBuilder.Append($"/p:ExternalSimdOptions=\"{Build.BuildSimdExtensions}\" ");
+
+            commandLineBuilder.Append($"/bl:build/output/logs/{Utils.GetBuildLogPath(Solution, Platform, Flags)}.binlog ");
+
+            if (!Build.BuildRedirectOutput && !Build.BuildIntegration)
+                commandLineBuilder.Append("-terminalLogger:on ");
+
+            commandLineBuilder.Append(Solution);
+
+            return commandLineBuilder.ToString();
+        }
+
+        /// <summary>
+        /// Executes an MSBuild command for the specified solution and platform with the given build flags and optional
+        /// channel.
+        /// </summary>
+        /// <param name="Solution">The path to the solution file to build.</param>
+        /// <param name="Platform">The target platform for the build (e.g., x86, x64, AnyCPU).</param>
+        /// <param name="Flags">Build flags that control build behavior and output.</param>
+        /// <param name="Channel">The build channel or configuration to use. Optional.</param>
+        /// <returns>true if the build succeeds; otherwise, false.</returns>
+        private static bool MsbuildCommand(string Solution, string Platform, BuildFlags Flags, string Channel = null)
+        {
+            Program.PrintColorMessage(BuildTimeSpan(), ConsoleColor.DarkGray, false, Flags);
+            Program.PrintColorMessage($"Building {Path.GetFileNameWithoutExtension(Solution)} (", ConsoleColor.Cyan, false, Flags);
+            Program.PrintColorMessage(Platform, ConsoleColor.Green, false, Flags);
+            Program.PrintColorMessage(")...", ConsoleColor.Cyan, true, Flags);
+
+            string buildCommandLineString = MsbuildCommandString(Solution, Platform, Flags, Channel);
+
+            //if (Flags.HasFlag(BuildFlags.BuildVerbose))
+            //{
+            //    Program.PrintColorMessage(buildCommandLineString, ConsoleColor.DarkGray);
+            //}
+
+            if (Build.BuildRedirectOutput && !Build.BuildIntegration)
+            {
+                int exitCodeValue = Utils.ExecuteMsbuildCommand(buildCommandLineString, Flags, out string errorOutputString);
+
+                if (exitCodeValue != 0)
+                {
+                    Program.PrintErrorMessage($"({exitCodeValue}) {errorOutputString}", true, Flags | BuildFlags.BuildVerbose);
+                    return false;
+                }
+            }
+            else
+            {
+                int exitCodeValue = Utils.ExecuteMsbuildCommand(buildCommandLineString, Flags, out _, false);
+
+                if (!Build.BuildRedirectOutput && !Build.BuildIntegration)
+                {
+                    Console.Write(Environment.NewLine);
+                }
+
+                if (exitCodeValue != 0)
+                    return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Constructs the MSBuild command line string for building a solution with the specified platform, flags, and channel.
+        /// </summary>
+        /// <param name="Solution"></param>
+        /// <param name="Flags"></param>
+        /// <param name="Channel"></param>
+        /// <param name="SkipArm64"></param>
+        /// <returns></returns>
+        /// <summary>
+        /// Gets the platforms and configurations built by a parallel matrix build.
+        /// </summary>
+        private static void GetParallelBuildMatrix(BuildFlags Flags, bool SkipArm64, out List<string> TargetPlatforms, out List<string> TargetConfigurations)
+        {
+            TargetPlatforms = new List<string>(3);
+            TargetConfigurations = new List<string>(2);
+
+            if (Flags.HasFlag(BuildFlags.Build32bit))
+                TargetPlatforms.Add("Win32");
+            if (Flags.HasFlag(BuildFlags.Build64bit))
+                TargetPlatforms.Add("x64");
+            if (Flags.HasFlag(BuildFlags.BuildArm64bit) && !SkipArm64)
+                TargetPlatforms.Add("ARM64");
+
+            if (Flags.HasFlag(BuildFlags.BuildDebug))
+                TargetConfigurations.Add("Debug");
+            if (Flags.HasFlag(BuildFlags.BuildRelease))
+                TargetConfigurations.Add("Release");
+        }
+
+        private static string MsbuildParallelCommandString(string Solution, BuildFlags Flags, string Channel = null, bool SkipArm64 = false, string LoggerSwitches = null)
+        {
+            List<string> preprocessorOptionsList = new List<string>();
+            List<string> compilerOptionsList = new List<string>();
+            List<string> linkerOptionsList = new List<string>();
+            StringBuilder preprocessorOptionsBuilder = new StringBuilder(0x100);
+            StringBuilder compilerOptionsBuilder = new StringBuilder(0x200);
+            StringBuilder linkerOptionsBuilder = new StringBuilder(0x200);
+            StringBuilder commandLineBuilder = new StringBuilder(0x100);
+
+            GetParallelBuildMatrix(Flags, SkipArm64, out List<string> targetPlatforms, out List<string> targetConfigurations);
 
             if (Flags.HasFlag(BuildFlags.BuildApi))
                 preprocessorOptionsList.Add("PH_BUILD_API");
@@ -1439,60 +1861,141 @@ namespace CustomBuildTool
                 preprocessorOptionsList.Add($"PHAPP_VERSION_REVISION={Build.BuildVersionRevision()}");
 
             if (!string.IsNullOrWhiteSpace(Build.BuildSourceLink))
-                linkerOptionsBuilder.Append($"/SOURCELINK:\"{Build.BuildSourceLink}\"");
+                linkerOptionsList.Add($"/SOURCELINK:\"{Build.BuildSourceLink}\"");
+
+            if (Flags.HasFlag(BuildFlags.BuildAnalyze))
+                compilerOptionsList.Add(BuildAnalyzeCompilerOptions());
 
             preprocessorOptionsBuilder.AppendJoin(";", preprocessorOptionsList);
+            compilerOptionsBuilder.AppendJoin(" ", compilerOptionsList);
+            linkerOptionsBuilder.AppendJoin(" ", linkerOptionsList);
+
+            commandLineBuilder.Append($"/m {Utils.GetMsbuildMultiThreadedSwitch(Flags)}-p:UseClStructuredOutput=false /graph /t:All /nologo /nodereuse:false /verbosity:{(Build.BuildToolsDebug ? "diagnostic" : "minimal")} ");
+            commandLineBuilder.Append("/p:RestoreUseStaticGraphEvaluation=true ");
+            commandLineBuilder.Append("/p:CopyRetryCount=10 /p:CopyRetryDelayMilliseconds=200 ");
+
+            if (targetPlatforms.Count > 0)
+                commandLineBuilder.Append($"/p:Platform={targetPlatforms[0]} ");
+            if (targetConfigurations.Count > 0)
+                commandLineBuilder.Append($"/p:Configuration={targetConfigurations[0]} ");
+            if (targetPlatforms.Count > 0)
+                commandLineBuilder.Append($"/p:TargetPlatforms=\"{string.Join(';', targetPlatforms)}\" ");
+            if (targetConfigurations.Count > 0)
+                commandLineBuilder.Append($"/p:TargetConfigurations=\"{string.Join(';', targetConfigurations)}\" ");
 
             if (preprocessorOptionsBuilder.Length > 0)
-                arguments.Add($"/p:ExternalPreprocessorOptions={preprocessorOptionsBuilder}");
+                commandLineBuilder.Append($"/p:ExternalPreprocessorOptions=\"{preprocessorOptionsBuilder}\" ");
+            if (compilerOptionsBuilder.Length > 0)
+                commandLineBuilder.Append($"/p:ExternalAdditionalOptions=\"{compilerOptionsBuilder}\" ");
             if (linkerOptionsBuilder.Length > 0)
-                arguments.Add($"/p:ExternalLinkerOptions={linkerOptionsBuilder}");
+                commandLineBuilder.Append($"/p:ExternalLinkerOptions=\"{linkerOptionsBuilder}\" ");
             if (!string.IsNullOrWhiteSpace(Build.BuildSimdExtensions))
-                arguments.Add($"/p:ExternalSimdOptions={Build.BuildSimdExtensions}");
+                commandLineBuilder.Append($"/p:ExternalSimdOptions=\"{Build.BuildSimdExtensions}\" ");
 
-            arguments.Add($"/bl:build/output/logs/{Utils.GetBuildLogPath(Solution, Platform, Flags)}.binlog");
+            commandLineBuilder.Append($"/bl:build/output/logs/{Path.GetFileNameWithoutExtension(Solution)}Matrix.binlog ");
 
-            if (!Build.BuildRedirectOutput && !Build.BuildIntegration)
-            {
-                arguments.Add("-terminalLogger:on");
-            }
+            if (!string.IsNullOrWhiteSpace(LoggerSwitches))
+                commandLineBuilder.Append(LoggerSwitches);
+            else if (!Build.BuildRedirectOutput && !Build.BuildIntegration)
+                commandLineBuilder.Append("-terminalLogger:on ");
 
-            arguments.Add(Solution);
+            commandLineBuilder.Append(Solution);
 
-            return arguments.ToArray();
+            return commandLineBuilder.ToString();
         }
 
         /// <summary>
-        /// Executes an MSBuild command for the specified solution and platform with the given build flags and optional
-        /// channel.
+        /// Compiles kphlib\sistatus.mc into per-configuration headers and resources using the
+        /// Windows SDK Message Compiler (mc.exe). The kernelmode build uses the WDK MessageCompile
+        /// task; this provides the equivalent output for the usermode build (which has no WDK) and
+        /// writes each flavor into kphlib\bin\&lt;Configuration&gt;&lt;Architecture&gt;\ so the
+        /// parallel matrix build does not race on a shared output file.
         /// </summary>
-        /// <param name="Solution">The path to the solution file to build.</param>
-        /// <param name="Platform">The target platform for the build (e.g., x86, x64, AnyCPU).</param>
-        /// <param name="Flags">Build flags that control build behavior and output.</param>
-        /// <param name="Channel">The build channel or configuration to use. Optional.</param>
-        /// <returns>true if the build succeeds; otherwise, false.</returns>
-        private static bool MsbuildCommand(string Solution, string Platform, BuildFlags Flags, string Channel = null)
+        public static bool BuildMessageHeaders(BuildFlags Flags)
         {
+            string messageCompiler = Utils.GetMessageCompilerPath();
+
+            if (string.IsNullOrWhiteSpace(messageCompiler))
+            {
+                Program.PrintErrorMessage("mc.exe (Windows SDK Message Compiler) was not found.", true, Flags | BuildFlags.BuildVerbose);
+                return false;
+            }
+
+            string sourceFile = Path.GetFullPath(Path.Join([Build.BuildWorkingFolder, "kphlib\\sistatus.mc"]));
+
+            List<(string Configuration, string Architecture)> flavors = new List<(string, string)>();
+
+            foreach (string configuration in new[] { "Debug", "Release" })
+            {
+                if (configuration == "Debug" && !Flags.HasFlag(BuildFlags.BuildDebug))
+                    continue;
+                if (configuration == "Release" && !Flags.HasFlag(BuildFlags.BuildRelease))
+                    continue;
+
+                if (Flags.HasFlag(BuildFlags.Build32bit))
+                    flavors.Add((configuration, "32"));
+                if (Flags.HasFlag(BuildFlags.Build64bit))
+                    flavors.Add((configuration, "64"));
+                if (Flags.HasFlag(BuildFlags.BuildArm64bit))
+                    flavors.Add((configuration, "ARM64"));
+            }
+
+            foreach ((string Configuration, string Architecture) flavor in flavors)
+            {
+                string outputDirectory = Path.GetFullPath(Path.Join([Build.BuildWorkingFolder, "kphlib\\bin", $"{flavor.Configuration}{flavor.Architecture}"]));
+
+                Win32.CreateDirectory(outputDirectory);
+
+                // Mirror the <MessageCompile> metadata in kphlib_km.vcxproj:
+                //   -c SetCustomerbit, -u UnicodeInputFile, -U UnicodeMessageInBinFile,
+                //   -n TerminateMessageWithNull, -b basename prefix (sistatus_MSG00001.bin).
+                int exitcode = Win32.CreateProcess(
+                    messageCompiler,
+                    $"-c -u -U -n -b -h \"{outputDirectory}\" -r \"{outputDirectory}\" \"{sourceFile}\"",
+                    out string outputString
+                    );
+
+                if (exitcode != 0)
+                {
+                    Program.PrintErrorMessage($"mc.exe ({exitcode}) {outputString}", true, Flags | BuildFlags.BuildVerbose);
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public static bool BuildSolutionParallel(string Solution, BuildFlags Flags, string Channel = null, bool SkipArm64 = false)
+        {
+            if (SkipArm64)
+            {
+                Flags &= ~BuildFlags.BuildArm64bit;
+            }
+            else if (!Build.TryNormalizeBuildFlags(ref Flags, true))
+            {
+                return false;
+            }
+
             Program.PrintColorMessage(BuildTimeSpan(), ConsoleColor.DarkGray, false, Flags);
             Program.PrintColorMessage($"Building {Path.GetFileNameWithoutExtension(Solution)} (", ConsoleColor.Cyan, false, Flags);
-            Program.PrintColorMessage(Platform, ConsoleColor.Green, false, Flags);
+            Program.PrintColorMessage(BuildTargetPlatformString(Flags), ConsoleColor.Green, false, Flags);
             Program.PrintColorMessage(")...", ConsoleColor.Cyan, true, Flags);
 
-            string[] buildCommandArguments = MsbuildCommandArguments(Solution, Platform, Flags, Channel);
+            string buildCommandLineString = MsbuildParallelCommandString(Solution, Flags, Channel, SkipArm64);
 
             if (Build.BuildRedirectOutput && !Build.BuildIntegration)
             {
-                int exitCodeValue = Utils.ExecuteMsbuildCommand(buildCommandArguments, Flags, out string errorOutputString);
+                int exitCodeValue = Utils.ExecuteMsbuildCommand(buildCommandLineString, Flags, out string errorOutputString);
 
                 if (exitCodeValue != 0)
                 {
-                    Program.PrintColorMessage($"[ERROR] ({exitCodeValue}) {errorOutputString}", ConsoleColor.Red, true, Flags | BuildFlags.BuildVerbose);
+                    Program.PrintErrorMessage($"({exitCodeValue}) {errorOutputString}", true, Flags | BuildFlags.BuildVerbose);
                     return false;
                 }
             }
             else
             {
-                int exitCodeValue = Utils.ExecuteMsbuildCommand(buildCommandArguments, Flags, out _, false);
+                int exitCodeValue = Utils.ExecuteMsbuildCommand(buildCommandLineString, Flags, out _, false);
 
                 if (!Build.BuildRedirectOutput && !Build.BuildIntegration)
                 {
@@ -1504,6 +2007,20 @@ namespace CustomBuildTool
             }
 
             return true;
+        }
+
+        public static string BuildTargetPlatformString(BuildFlags Flags)
+        {
+            List<string> targetPlatforms = new List<string>(3);
+
+            if (Flags.HasFlag(BuildFlags.Build32bit))
+                targetPlatforms.Add("Win32");
+            if (Flags.HasFlag(BuildFlags.Build64bit))
+                targetPlatforms.Add("x64");
+            if (Flags.HasFlag(BuildFlags.BuildArm64bit))
+                targetPlatforms.Add("ARM64");
+
+            return string.Join(';', targetPlatforms);
         }
 
         /// <summary>
@@ -1533,10 +2050,6 @@ namespace CustomBuildTool
                 {
                     if (!MsbuildCommand(Solution, "ARM64", Flags, Channel))
                         return false;
-                }
-                else
-                {
-                    Program.PrintColorMessage("[SKIPPED] ARM64 build tools not installed.", ConsoleColor.Yellow, true, Flags);
                 }
             }
 
@@ -1572,32 +2085,76 @@ namespace CustomBuildTool
                     return true;
 
                 if (!HaveArm64BuildTools)
-                {
-                    Program.PrintColorMessage("[SKIPPED] ARM64 build tools not installed.", ConsoleColor.Yellow, true, Flags);
                     return true;
-                }
             }
             else
             {
                 return true;
             }
 
-            //if (useBuildCmakeScript)
-            //{
-            //    if (buildDebug && !ExecuteBuildSolutionCMakeScript(Solution, Generator, Toolchain, Flags, "Debug"))
-            //        return false;
-            //    if (buildRelease && !ExecuteBuildSolutionCMakeScript(Solution, Generator, Toolchain, Flags, "Release"))
-            //        return false;
-            //}
-            //else
+            // Run requested configurations in parallel. Each ExecuteBuildSolutionCMake
+            // call uses an independent buildFolder (e.g. release-msvc-64 vs
+            // debug-msvc-64) so the parallel cmake invocations do not collide on
+            // CMakeCache.txt or generated build files. Subprocess output may
+            // interleave on the console — same trade-off MSBuild makes with /m.
+            var configs = new List<string>(2);
+            if (buildDebug) configs.Add("Debug");
+            if (buildRelease) configs.Add("Release");
+
+            if (configs.Count == 0)
+                return true;
+
+            bool allOk = true;
+            Parallel.ForEach(configs, new ParallelOptions { MaxDegreeOfParallelism = configs.Count }, config =>
             {
-                if (buildDebug && !ExecuteBuildSolutionCMake(Solution, Generator, Toolchain, Flags, "Debug"))
-                    return false;
-                if (buildRelease && !ExecuteBuildSolutionCMake(Solution, Generator, Toolchain, Flags, "Release"))
-                    return false;
+                if (!ExecuteBuildSolutionCMake(Solution, Generator, Toolchain, Flags, config))
+                    Volatile.Write(ref allOk, false);
+            });
+
+            return allOk;
+        }
+
+        /// <summary>
+        /// Runs <see cref="BuildSolutionCMake"/> for every requested toolchain in
+        /// parallel, providing (toolchain x configuration) fan-out equivalent to
+        /// what MSBuild's /m does over <c>SystemInformer.sln</c>. ARM64 toolchains
+        /// are skipped automatically when ARM64 build tools are not installed.
+        /// </summary>
+        /// <param name="Solution">The solution name (e.g. "SystemInformer").</param>
+        /// <param name="Generator">The CMake generator to use.</param>
+        /// <param name="Toolchains">Toolchains to build.</param>
+        /// <param name="Flags">Build flags (includes Debug/Release selection).</param>
+        /// <returns>True if every requested (toolchain, config) tuple succeeds.</returns>
+        public static bool BuildSolutionCMakeMatrix(string Solution, BuildGenerator Generator, IEnumerable<BuildToolchain> Toolchains, BuildFlags Flags)
+        {
+            var toolchainList = new List<BuildToolchain>();
+            foreach (var tc in Toolchains)
+            {
+                if (Utils.IsArm64Toolchain(tc) && !HaveArm64BuildTools)
+                    continue;
+                
+                toolchainList.Add(tc);
             }
 
-            return true;
+            if (toolchainList.Count == 0)
+                return true;
+
+            //
+            // Generate the per-configuration sistatus.* headers up front (sequentially)
+            // so the parallel CMake toolchain builds do not race to produce them. The
+            // CMake build has no WDK MessageCompile task, so this uses the SDK mc.exe.
+            //
+            if (!BuildMessageHeaders(Flags))
+                return false;
+
+            bool allOk = true;
+            Parallel.ForEach(toolchainList, new ParallelOptions { MaxDegreeOfParallelism = toolchainList.Count }, tc =>
+            {
+                if (!BuildSolutionCMake(Solution, Generator, tc, Flags))
+                    Volatile.Write(ref allOk, false);
+            });
+
+            return allOk;
         }
 
         /// <summary>
@@ -1665,7 +2222,7 @@ namespace CustomBuildTool
             int errorCode = Win32.CreateProcess("cmd.exe", ["/c", commandLine], out _, false, false);
             if (errorCode != 0)
             {
-                Program.PrintColorMessage($"[ERROR] build_cmake.cmd {Action} failed ({errorCode})", ConsoleColor.Red, true, Flags);
+                Program.PrintErrorMessage($"build_cmake.cmd {Action} failed ({errorCode})", true, Flags);
                 return false;
             }
 
@@ -1700,11 +2257,11 @@ namespace CustomBuildTool
             string buildFolder = Path.Join([Build.BuildWorkingFolder, configFolder + platformSuffix]);
             string toolchainFile = Path.Join([Build.BuildWorkingFolder, toolchainRelativeFile]);
 
-            static void TryDeleteDirectory(string directoryPath)
+            static void TryDeleteDirectory(string DirectoryPath)
             {
-                if (Directory.Exists(directoryPath))
+                if (Directory.Exists(DirectoryPath))
                 {
-                    try { Directory.Delete(directoryPath, true); }
+                    try { Directory.Delete(DirectoryPath, true); }
                     catch { }
                 }
             }
@@ -1730,9 +2287,14 @@ namespace CustomBuildTool
             // Generate
             //
 
-            string[] generateArgs = Generator == BuildGenerator.Ninja
-                ? [
-                    "-G",
+            string[] generateArgs;
+            string[] buildArgs;
+
+            if (Generator == BuildGenerator.Ninja)
+            {
+                generateArgs = 
+                [
+                   "-G",
                     Utils.GetGeneratorString(Generator),
                     "-S",
                     Build.BuildWorkingFolder,
@@ -1744,8 +2306,12 @@ namespace CustomBuildTool
                     "-DSI_WITH_CORE=ON",
                     "-DSI_WITH_PLUGINS=ON",
                     $"-DCMAKE_BUILD_TYPE={BuildConfig}"
-                ]
-                : [
+               ];
+            }
+            else
+            {
+                generateArgs = 
+                [
                     "-G",
                     Utils.GetGeneratorString(Generator),
                     "-S",
@@ -1758,11 +2324,12 @@ namespace CustomBuildTool
                     "-DSI_WITH_CORE=ON",
                     "-DSI_WITH_PLUGINS=ON"
                 ];
+            }
 
             int errorCode = Utils.ExecuteCMakeCommand(generateArgs);
             if (errorCode != 0)
             {
-                Program.PrintColorMessage($"[ERROR] CMake generate failed ({errorCode})", ConsoleColor.Red, true, verboseFlags);
+                Program.PrintErrorMessage($"CMake generate failed ({errorCode})", true, verboseFlags);
                 return false;
             }
 
@@ -1778,29 +2345,45 @@ namespace CustomBuildTool
             Program.PrintColorMessage("] (", ConsoleColor.Cyan, false, Flags);
             Program.PrintColorMessage(BuildConfig, ConsoleColor.Green, false, Flags);
             Program.PrintColorMessage(")", ConsoleColor.Cyan, true, Flags);
+            //Console.WriteLine($"{VT.CYAN}Building {VT.ORANGE}{solutionName}{VT.GRAY} [{VT.BRIGHT_GREEN}{toolchainName}{VT.GRAY}] ({VT.BG_BRIGHT_BLUE}{BuildConfig}{VT.GRAY}){VT.RESET}");
 
-            string[] buildArgs = Generator == BuildGenerator.VisualStudio
-                ? [
+            if (Generator == BuildGenerator.VisualStudio)
+            {
+                buildArgs =
+                [
                     "--build",
                     buildFolder,
                     "--config",
                     BuildConfig,
+                    "--parallel",
                     "--",
                     "/m",
+                    .. (Utils.GetMsbuildMultiThreadedSwitch(Flags).Length != 0 ? (string[])["-mt"] : []),
+                    "-p:UseClStructuredOutput=false",
                     $"/p:Platform={Utils.CMakeGetPlatform(Toolchain)}",
-                    "-terminalLogger:auto"
-                ]
-                : [
+                    "/p:BuildInParallel=true",
+                    "/p:UseMultiToolTask=true",
+                    "/p:EnforceProcessCountAcrossBuilds=true",
+                    $"/p:CL_MPCount={Environment.ProcessorCount}",
+                    "-terminalLogger:auto",
+                ];
+            }
+            else
+            {
+                buildArgs =
+                [
                     "--build",
                     buildFolder,
                     "--config",
-                    BuildConfig
+                    BuildConfig,
+                    "--parallel"
                 ];
+            }
 
             errorCode = Utils.ExecuteCMakeCommand(buildArgs);
             if (errorCode != 0)
             {
-                Program.PrintColorMessage($"[ERROR] CMake build failed ({errorCode})", ConsoleColor.Red, true, verboseFlags);
+                Program.PrintErrorMessage($"CMake build failed ({errorCode})", true, verboseFlags);
                 return false;
             }
 
@@ -1827,24 +2410,18 @@ namespace CustomBuildTool
 
             if (Flags.HasFlag(BuildFlags.Build32bit))
             {
-                string msixManifestString = Utils.ReadAllText("tools\\msix\\PackageTemplate.msix.xml");
-
-                msixManifestString = msixManifestString.Replace("SI_MSIX_ARCH", "x86", StringComparison.OrdinalIgnoreCase);
-                msixManifestString = msixManifestString.Replace("SI_MSIX_VERSION", Build.BuildLongVersion, StringComparison.OrdinalIgnoreCase);
-                msixManifestString = msixManifestString.Replace("SI_MSIX_PUBLISHER", "CN=Winsider Seminars &amp; Solutions Inc., O=Winsider Seminars &amp; Solutions Inc., L=Montr&#233;al, S=Quebec, C=CA", StringComparison.OrdinalIgnoreCase);
-
-                Utils.WriteAllText("tools\\msix\\MsixManifest32.xml", msixManifestString);
+                Utils.ReplaceTextFile("tools\\msix\\PackageTemplate.msix.xml", "tools\\msix\\MsixManifest32.xml",
+                    ("SI_MSIX_ARCH", "x86"),
+                    ("SI_MSIX_VERSION", Build.BuildLongVersion),
+                    ("SI_MSIX_PUBLISHER", "CN=Winsider Seminars &amp; Solutions Inc., O=Winsider Seminars &amp; Solutions Inc., L=Montr&#233;al, S=Quebec, C=CA"));
             }
 
             if (Flags.HasFlag(BuildFlags.Build64bit))
             {
-                string msixManifestString = Utils.ReadAllText("tools\\msix\\PackageTemplate.msix.xml");
-
-                msixManifestString = msixManifestString.Replace("SI_MSIX_ARCH", "x64", StringComparison.OrdinalIgnoreCase);
-                msixManifestString = msixManifestString.Replace("SI_MSIX_VERSION", Build.BuildLongVersion, StringComparison.OrdinalIgnoreCase);
-                msixManifestString = msixManifestString.Replace("SI_MSIX_PUBLISHER", "CN=Winsider Seminars &amp; Solutions Inc., O=Winsider Seminars &amp; Solutions Inc., L=Montr&#233;al, S=Quebec, C=CA", StringComparison.OrdinalIgnoreCase);
-
-                Utils.WriteAllText("tools\\msix\\MsixManifest64.xml", msixManifestString);
+                Utils.ReplaceTextFile("tools\\msix\\PackageTemplate.msix.xml", "tools\\msix\\MsixManifest64.xml",
+                    ("SI_MSIX_ARCH", "x64"),
+                    ("SI_MSIX_VERSION", Build.BuildLongVersion),
+                    ("SI_MSIX_PUBLISHER", "CN=Winsider Seminars &amp; Solutions Inc., O=Winsider Seminars &amp; Solutions Inc., L=Montr&#233;al, S=Quebec, C=CA"));
             }
         }
 
@@ -1861,12 +2438,12 @@ namespace CustomBuildTool
 
             if (Flags.HasFlag(BuildFlags.Build32bit) && Directory.Exists(release32Path))
             {
-                StringBuilder packageMap32 = new StringBuilder(0x100);
-                packageMap32.AppendLine("[Files]");
-                packageMap32.AppendLine("\"tools/msix/MsixManifest32.xml\" \"AppxManifest.xml\"");
-                packageMap32.AppendLine("\"tools/msix/Square44x44Logo.png\" \"Assets/Square44x44Logo.png\"");
-                packageMap32.AppendLine("\"tools/msix/Square50x50Logo.png\" \"Assets/Square50x50Logo.png\"");
-                packageMap32.AppendLine("\"tools/msix/Square150x150Logo.png\" \"Assets/Square150x150Logo.png\"");
+                using var packageMap32 = new StreamWriter("tools/msix/MsixPackage32.map", false, Utils.UTF8NoBOM);
+                packageMap32.WriteLine("[Files]");
+                packageMap32.WriteLine("\"tools/msix/MsixManifest32.xml\" \"AppxManifest.xml\"");
+                packageMap32.WriteLine("\"tools/msix/Square44x44Logo.png\" \"Assets/Square44x44Logo.png\"");
+                packageMap32.WriteLine("\"tools/msix/Square50x50Logo.png\" \"Assets/Square50x50Logo.png\"");
+                packageMap32.WriteLine("\"tools/msix/Square150x150Logo.png\" \"Assets/Square150x150Logo.png\"");
 
                 foreach (string filePath in Directory.EnumerateFiles(release32Path, "*", SearchOption.AllDirectories))
                 {
@@ -1884,22 +2461,21 @@ namespace CustomBuildTool
 
                     string relPath = filePath[(release32Path.Length + 1)..].Replace('\\', '/');
                     string srcPath = filePath.Replace('\\', '/');
-                    packageMap32.AppendLine($"\"{srcPath}\" \"{relPath}\"");
+                    packageMap32.WriteLine($"\"{srcPath}\" \"{relPath}\"");
                 }
 
-                Utils.WriteAllText("tools/msix/MsixPackage32.map", packageMap32.ToString());
             }
 
             // Create the package mapping file.
 
             if (Flags.HasFlag(BuildFlags.Build64bit) && Directory.Exists(release64Path))
             {
-                StringBuilder packageMap64 = new StringBuilder(0x100);
-                packageMap64.AppendLine("[Files]");
-                packageMap64.AppendLine("\"tools/msix/MsixManifest64.xml\" \"AppxManifest.xml\"");
-                packageMap64.AppendLine("\"tools/msix/Square44x44Logo.png\" \"Assets/Square44x44Logo.png\"");
-                packageMap64.AppendLine("\"tools/msix/Square50x50Logo.png\" \"Assets/Square50x50Logo.png\"");
-                packageMap64.AppendLine("\"tools/msix/Square150x150Logo.png\" \"Assets/Square150x150Logo.png\"");
+                using var packageMap64 = new StreamWriter("tools/msix/MsixPackage64.map", false, Utils.UTF8NoBOM);
+                packageMap64.WriteLine("[Files]");
+                packageMap64.WriteLine("\"tools/msix/MsixManifest64.xml\" \"AppxManifest.xml\"");
+                packageMap64.WriteLine("\"tools/msix/Square44x44Logo.png\" \"Assets/Square44x44Logo.png\"");
+                packageMap64.WriteLine("\"tools/msix/Square50x50Logo.png\" \"Assets/Square50x50Logo.png\"");
+                packageMap64.WriteLine("\"tools/msix/Square150x150Logo.png\" \"Assets/Square150x150Logo.png\"");
 
                 foreach (string filePath in Directory.EnumerateFiles(release64Path, "*", SearchOption.AllDirectories))
                 {
@@ -1918,10 +2494,9 @@ namespace CustomBuildTool
 
                     string relPath = filePath[(release64Path.Length + 1)..].Replace('\\', '/');
                     string srcPath = filePath.Replace('\\', '/');
-                    packageMap64.AppendLine($"\"{srcPath}\" \"{relPath}\"");
+                    packageMap64.WriteLine($"\"{srcPath}\" \"{relPath}\"");
                 }
 
-                Utils.WriteAllText("tools/msix/MsixPackage64.map", packageMap64.ToString());
             }
         }
 
@@ -2020,11 +2595,10 @@ namespace CustomBuildTool
                 Program.PrintColorMessage("Building systeminformer-build-package.msixbundle...", ConsoleColor.Cyan, false);
 
                 {
-                    StringBuilder bundleMap = new StringBuilder(0x100);
-                    bundleMap.AppendLine("[Files]");
-                    bundleMap.AppendLine($"\"{BuildOutputFolder}\\systeminformer-build-package-x32.msix\" \"systeminformer-build-package-x32.msix\"");
-                    bundleMap.AppendLine($"\"{BuildOutputFolder}\\systeminformer-build-package-x64.msix\" \"systeminformer-build-package-x64.msix\"");
-                    Utils.WriteAllText($"{BuildWorkingFolder}\\tools\\msix\\bundle.map", bundleMap.ToString());
+                    using var bundleMap = new StreamWriter($"{BuildWorkingFolder}\\tools\\msix\\bundle.map", false, Utils.UTF8NoBOM);
+                    bundleMap.WriteLine("[Files]");
+                    bundleMap.WriteLine($"\"{BuildOutputFolder}\\systeminformer-build-package-x32.msix\" \"systeminformer-build-package-x32.msix\"");
+                    bundleMap.WriteLine($"\"{BuildOutputFolder}\\systeminformer-build-package-x64.msix\" \"systeminformer-build-package-x64.msix\"");
                 }
 
                 string result = Utils.ExecuteMsixCommand(
@@ -2048,11 +2622,8 @@ namespace CustomBuildTool
 
             if (File.Exists("tools\\msix\\PackageTemplate.appinstaller"))
             {
-                string msixAppInstallerString = Utils.ReadAllText("tools\\msix\\PackageTemplate.appinstaller");
-
-                msixAppInstallerString = msixAppInstallerString.Replace("Version=\"3.0.0.0\"", $"Version=\"{Build.BuildLongVersion}\"", StringComparison.OrdinalIgnoreCase);
-
-                Utils.WriteAllText("build\\output\\SystemInformer.appinstaller", msixAppInstallerString);
+                Utils.ReplaceTextFile("tools\\msix\\PackageTemplate.appinstaller", "build\\output\\SystemInformer.appinstaller",
+                    ("Version=\"3.0.0.0\"", $"Version=\"{Build.BuildLongVersion}\""));
             }
 
             return true;
@@ -2079,7 +2650,10 @@ namespace CustomBuildTool
                         }
                     };
 
-                    Utils.WriteAllText(Build.BuildSourceLink, JsonSerializer.Serialize(sourceLink, GithubResponseContext.Default.SourceLink));
+                    using (var stream = File.Create(Build.BuildSourceLink))
+                    {
+                        JsonSerializer.Serialize(stream, sourceLink, GithubResponseContext.Default.SourceLink);
+                    }
                 }
             }
             else
@@ -2166,7 +2740,7 @@ namespace CustomBuildTool
                     }
                 }
 
-                // Delete files with abs
+                // Delete files with aps
 
                 var res_files = Directory.EnumerateFiles(".", "*.aps", new EnumerationOptions
                 {
@@ -2241,83 +2815,49 @@ namespace CustomBuildTool
         /// starting from 1001.</param>
         public static void ExportDefinitions(bool ReleaseBuild)
         {
-            List<int> ordinals = [];
-            StringBuilder output = new StringBuilder();
-            StringBuilder output_header = new StringBuilder();
+            string defPath = Path.Join(["SystemInformer", "SystemInformer.def"]);
+            string headerPath = Path.Join(["SystemInformer", "SystemInformer.def.h"]);
+            string backupPath = Path.Join(["SystemInformer", "SystemInformer.def.bak"]);
+            string temporaryHeader = headerPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
-            var content = Utils.ReadAllText(Path.Join("SystemInformer", "SystemInformer.def"));
-
-            int total = 0;
-            foreach (var _ in content.AsSpan().EnumerateLines())
-                total++;
-
-            //if (ReleaseBuild)
-            //{
-            //    while (ordinals.Count < total)
-            //    {
-            //        var value = Random.Shared.Next(1000, 1000 + total);
-            //
-            //        if (!ordinals.Contains(value))
-            //        {
-            //            ordinals.Add(value);
-            //        }
-            //    }
-            //}
-            //else
+            int ordinalIndex = 0;
+            try
             {
-                while (ordinals.Count < total)
+                bool changed = Utils.WriteTextIfChanged(defPath, fileWriter =>
                 {
-                    ordinals.Add(1000 + ordinals.Count + 1);
-                }
-            }
+                    using var headerFileWriter = new StreamWriter(temporaryHeader, false, Utils.UTF8NoBOM);
+                    var output = new Utils.TrimmingTextWriter(fileWriter);
+                    var outputHeader = new Utils.TrimmingTextWriter(headerFileWriter);
+                    outputHeader.WriteLine(ExportHeader);
 
-            output_header.AppendLine(ExportHeader);
-
-            foreach (var line in content.AsSpan().EnumerateLines())
-            {
-                var span = line;
-
-                if (span.IsWhiteSpace())
-                {
-                    output.Append(span);
-                    output.AppendLine();
-                }
-                else
-                {
-                    if (span.StartsWith("    ", StringComparison.OrdinalIgnoreCase))
+                    foreach (string line in File.ReadLines(defPath))
                     {
-                        var ordinal = ordinals[0]; ordinals.RemoveAt(0);
-                        var name_end = span[4..].IndexOf(' ');
-                        if (name_end == -1)
-                            name_end = span[4..].Length;
-                        var name = span.Slice(4, name_end).ToString();
-
-                        if (span.IndexOf(" DATA", StringComparison.OrdinalIgnoreCase) != -1)
-                            output.AppendLine($"    {name,-55} @{ordinal,-5} NONAME DATA");
+                        ReadOnlySpan<char> span = line.AsSpan();
+                        if (span.StartsWith("    ", StringComparison.OrdinalIgnoreCase) && !span.IsWhiteSpace())
+                        {
+                            int ordinal = 1001 + ordinalIndex++;
+                            int nameEnd = span[4..].IndexOf(' ');
+                            if (nameEnd < 0)
+                                nameEnd = span[4..].Length;
+                            string name = span.Slice(4, nameEnd).ToString();
+                            output.WriteLine(span.IndexOf(" DATA", StringComparison.OrdinalIgnoreCase) >= 0
+                                ? $"    {name,-55} @{ordinal,-5} NONAME DATA"
+                                : $"    {name,-55} @{ordinal,-5} NONAME");
+                            outputHeader.WriteLine($"#define EXPORT_{name.ToUpper(),-55} {ordinal}");
+                        }
                         else
-                            output.AppendLine($"    {name,-55} @{ordinal,-5} NONAME");
+                            output.WriteLine(line);
+                    }
+                    outputHeader.WriteLine(ExportFooter);
+                }, () => File.Copy(defPath, backupPath, true));
 
-                        output_header.AppendLine($"#define EXPORT_{name.ToUpper(),-55} {ordinal}");
-                    }
-                    else
-                    {
-                        output.Append(span);
-                        output.AppendLine();
-                    }
-                }
+                if (changed)
+                    File.Move(temporaryHeader, headerPath, true);
             }
-
-            output_header.AppendLine(ExportFooter);
-
-            string export_content = output.ToString().TrimEnd();
-            string export_header = output_header.ToString().TrimEnd();
-
-            // Only write to the file if it has changed.
-            if (!string.Equals(content, export_content, StringComparison.OrdinalIgnoreCase))
+            finally
             {
-                Utils.WriteAllText(Path.Join("SystemInformer", "SystemInformer.def"), export_content);
-                Utils.WriteAllText(Path.Join("SystemInformer", "SystemInformer.def.h"), export_header);
-                Utils.WriteAllText(Path.Join("SystemInformer", "SystemInformer.def.bak"), content);
+                if (File.Exists(temporaryHeader))
+                    File.Delete(temporaryHeader);
             }
         }
 
@@ -2328,8 +2868,8 @@ namespace CustomBuildTool
         {
             try
             {
-                string bakPath = Path.Join("SystemInformer", "SystemInformer.def.bak");
-                string defPath = Path.Join("SystemInformer", "SystemInformer.def");
+                string bakPath = Path.Join(["SystemInformer", "SystemInformer.def.bak"]);
+                string defPath = Path.Join(["SystemInformer", "SystemInformer.def"]);
                 if (File.Exists(bakPath))
                 {
                     File.Move(bakPath, defPath, true);

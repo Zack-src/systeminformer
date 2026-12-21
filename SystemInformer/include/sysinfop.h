@@ -6,12 +6,14 @@
  * Authors:
  *
  *     wj32    2011-2016
- *     dmex    2016-2024
+ *     dmex    2016-2026
  *
  */
 
 #ifndef PH_SYSINFOP_H
 #define PH_SYSINFOP_H
+
+EXTERN_C_START
 
 // Constants
 
@@ -257,6 +259,10 @@ VOID PhSipUpdateProcessorPerformanceDistribution(
     VOID
     );
 
+VOID PhSipUpdateProcessorPerformanceDistributionEx(
+    VOID
+    );
+
 VOID PhSipUpdateThemeData(
     VOID
     );
@@ -460,11 +466,10 @@ VOID PhSipGetPoolLimits(
     _Out_ PSIZE_T NonPaged
     );
 
-_Success_(return)
-BOOLEAN PhSipGetMemoryCompressionLimits(
-    _Out_ FLOAT *CurrentCompressedMemory,
-    _Out_ FLOAT *TotalCompressedMemory,
-    _Out_ FLOAT *TotalSavedMemory
+NTSTATUS PhSipGetMemoryCompressionLimits(
+    _Out_ PDOUBLE CurrentCompressedMemory,
+    _Out_ PDOUBLE TotalCompressedMemory,
+    _Out_ PDOUBLE TotalSavedMemory
     );
 
 //
@@ -573,5 +578,7 @@ VOID PhSipHandleSummaryVScroll(
 BOOLEAN PhSipSummaryScrollEnabled(
     VOID
     );
+
+EXTERN_C_END
 
 #endif

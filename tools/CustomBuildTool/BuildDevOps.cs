@@ -23,7 +23,7 @@ namespace CustomBuildTool
         /// Provides a shared HTTP client instance for communicating with DevOps services.
         /// </summary>
         /// <remarks>This static instance is intended for reuse across multiple requests to optimize
-        /// connection management and resource usage. Avoid disposing this client directly; dispose of it only when the
+        /// connection management and resource usage. Avoid disposing of this client directly; dispose of it only when the
         /// application is shutting down.</remarks>
         private static readonly HttpClient DevOpsHttpClient;
 
@@ -82,34 +82,70 @@ namespace CustomBuildTool
 
             try
             {
-                using (HttpRequestMessage requestMessage = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/{BaseName}/_apis/build/builds/{BaseBuild}?api-version=7.1"))
+                using HttpRequestMessage requestMessage = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/{BaseName}/_apis/build/builds/{BaseBuild}?api-version=7.1");
+                requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", BaseToken);
+                requestMessage.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+                var content = await BuildHttpClient.SendMessage(DevOpsHttpClient, requestMessage, BuildInfoResponseContext.Default.BuildInfo);
+                if (content == null)
                 {
-                    requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", BaseToken);
-                    requestMessage.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-
-                    var content = await BuildHttpClient.SendMessage(DevOpsHttpClient, requestMessage, BuildInfoResponseContext.Default.BuildInfo);
-                    if (content == null)
-                    {
-                        Console.WriteLine($"{VT.RED}[ERROR] Failed to deserialize the response.{VT.RESET}");
-                        ArgumentNullException.ThrowIfNull(content);
-                    }
-
-                    var offset = new DateTimeOffset(DateTime.SpecifyKind(content.QueueTime, DateTimeKind.Utc));
-
-                    Console.WriteLine($"Build QueueTime: {VT.GREEN}{content.QueueTime}{VT.RESET}");
-                    Console.WriteLine($"Build StartTime: {VT.GREEN}{content.StartTime}{VT.RESET}");
-                    Console.WriteLine($"Build Elapsed: {VT.GREEN}{(DateTimeOffset.UtcNow - offset)}{VT.RESET}");
-
-                    queueTime = offset.DateTime;
-                    return (true, queueTime);
+                    Program.PrintErrorMessage("Failed to deserialize the response.");
+                    ArgumentNullException.ThrowIfNull((BuildInfo)null);
                 }
+
+                var offset = new DateTimeOffset(DateTime.SpecifyKind(content.QueueTime, DateTimeKind.Utc));
+
+                Console.WriteLine($"Build QueueTime: {VT.GREEN}{content.QueueTime}{VT.RESET}");
+                Console.WriteLine($"Build StartTime: {VT.GREEN}{content.StartTime}{VT.RESET}");
+                Console.WriteLine($"Build Elapsed: {VT.GREEN}{(DateTimeOffset.UtcNow - offset)}{VT.RESET}");
+
+                queueTime = offset.DateTime;
+                return (true, queueTime);
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"{VT.RED}[ERROR] {ex}{VT.RESET} (TickCount)");
+                Program.PrintErrorMessage(ex, "TickCount");
                 queueTime = DateTime.UtcNow.Subtract(TimeSpan.FromMilliseconds(Environment.TickCount64));
                 return (false, queueTime);
             }
+        }
+
+        /// <summary>
+        /// Requests an OIDC token for the running pipeline from Azure DevOps.
+        /// </summary>
+        /// <returns>The token, or null if the pipeline variables are missing or the request fails.</returns>
+        public static async Task<string> GetPipelineOidcToken()
+        {
+            string projectId = Win32.GetEnvironmentVariable("SYSTEM_TEAMPROJECTID");
+            string planId = Win32.GetEnvironmentVariable("SYSTEM_PLANID");
+            string jobId = Win32.GetEnvironmentVariable("SYSTEM_JOBID");
+
+            if (string.IsNullOrWhiteSpace(BaseToken) ||
+                string.IsNullOrWhiteSpace(BaseUrl) ||
+                string.IsNullOrWhiteSpace(projectId) ||
+                string.IsNullOrWhiteSpace(planId) ||
+                string.IsNullOrWhiteSpace(jobId))
+            {
+                Program.PrintColorMessage("[DevOps-OidcToken] missing SYSTEM_ACCESSTOKEN, SYSTEM_COLLECTIONURI, SYSTEM_TEAMPROJECTID, SYSTEM_PLANID or SYSTEM_JOBID.", ConsoleColor.Red);
+                return null;
+            }
+
+            string requestUrl = $"{BaseUrl.TrimEnd('/')}/{projectId}/_apis/distributedtask/hubs/build/plans/{planId}/jobs/{jobId}/oidctoken?api-version=7.2-preview.1";
+
+            using HttpRequestMessage requestMessage = new HttpRequestMessage(HttpMethod.Post, requestUrl);
+            requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", BaseToken);
+            requestMessage.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            requestMessage.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+
+            var response = await BuildHttpClient.SendMessage(DevOpsHttpClient, requestMessage, BuildInfoResponseContext.Default.OidcTokenResponse);
+
+            if (string.IsNullOrWhiteSpace(response?.OidcToken))
+            {
+                Program.PrintColorMessage("[DevOps-OidcToken] no oidcToken in the response.", ConsoleColor.Red);
+                return null;
+            }
+
+            return response.OidcToken;
         }
 
         /// <summary>
@@ -123,32 +159,48 @@ namespace CustomBuildTool
             using var requestMessage = new HttpRequestMessage(HttpMethod.Get, downloadPageUrl);
             requestMessage.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/html"));
 
-            using var response = await BuildHttpClient.SendMessageResponse(DevOpsHttpClient, requestMessage);
+            using var response = await BuildHttpClient.SendRequestMessage(DevOpsHttpClient, requestMessage, CancellationToken);
             if (response == null || !response.IsSuccessStatusCode)
             {
                 Program.PrintColorMessage("[DownloadAzureServiceTags] download page failed", ConsoleColor.Red);
                 yield break;
             }
 
-            var pageContent = await response.Content.ReadAsStringAsync(CancellationToken);
-            var match = AzureServiceTagsRegex().Match(pageContent);
-            if (!match.Success)
+            await using var pageStream = await response.Content.ReadAsStreamAsync(CancellationToken);
+            using var pageReader = new StreamReader(pageStream);
+            char[] pageBuffer = new char[8192];
+            string window = string.Empty;
+            string downloadUrl = null;
+            int pageCount;
+            while ((pageCount = await pageReader.ReadAsync(pageBuffer.AsMemory(), CancellationToken)) != 0)
+            {
+                window += new string(pageBuffer, 0, pageCount);
+                var match = AzureServiceTagsRegex().Match(window);
+                if (match.Success)
+                {
+                    downloadUrl = match.Value;
+                    break;
+                }
+                if (window.Length > 16384)
+                    window = window[^16384..];
+            }
+            if (string.IsNullOrWhiteSpace(downloadUrl))
             {
                 Program.PrintColorMessage("[DownloadAzureServiceTags] download url not found", ConsoleColor.Red);
                 yield break;
             }
 
-            using var jsonRequest = new HttpRequestMessage(HttpMethod.Get, match.Value);
+            using var jsonRequest = new HttpRequestMessage(HttpMethod.Get, downloadUrl);
             jsonRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
-            using var jsonResponse = await BuildHttpClient.SendMessageResponse(DevOpsHttpClient, jsonRequest);
+            using var jsonResponse = await BuildHttpClient.SendRequestMessage(DevOpsHttpClient, jsonRequest, CancellationToken);
             if (jsonResponse == null || !jsonResponse.IsSuccessStatusCode)
             {
                 Program.PrintColorMessage("[DownloadAzureServiceTags] json download failed", ConsoleColor.Red);
                 yield break;
             }
 
-            using var stream = await jsonResponse.Content.ReadAsStreamAsync(CancellationToken);
+            await using var stream = await jsonResponse.Content.ReadAsStreamAsync(CancellationToken);
             var tags = await JsonSerializer.DeserializeAsync(stream, BuildInfoResponseContext.Default.AzureServiceTagsResponse, CancellationToken);
             if (tags?.Values == null)
             {
@@ -179,9 +231,16 @@ namespace CustomBuildTool
     [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, GenerationMode = JsonSourceGenerationMode.Default)]
     [JsonSerializable(typeof(BuildInfo))]
     [JsonSerializable(typeof(AzureServiceTagsResponse))]
-    public partial class BuildInfoResponseContext : JsonSerializerContext
-    {
+    [JsonSerializable(typeof(OidcTokenResponse))]
+    public partial class BuildInfoResponseContext : JsonSerializerContext;
 
+    /// <summary>
+    /// Represents the response from the Azure DevOps pipeline OIDC token API.
+    /// </summary>
+    public class OidcTokenResponse
+    {
+        [JsonPropertyName("oidcToken")]
+        public string OidcToken { get; set; }
     }
 
     public class AzureServiceTagsResponse
@@ -358,7 +417,7 @@ namespace CustomBuildTool
     public class RepoLinks
     {
         /// <summary>
-        /// Gets or sets the self link.
+        /// Gets or sets the self-link.
         /// </summary>
         [JsonPropertyName("self")]
         public Link Self { get; set; }

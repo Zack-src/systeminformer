@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -24,6 +24,7 @@
 
 typedef struct _PH_PROCESS_PROPSHEETCONTEXT
 {
+    PPH_PROCESS_PROPCONTEXT PropContext;
     WNDPROC PropSheetWindowHookProc;
     PH_LAYOUT_MANAGER LayoutManager;
     PPH_LAYOUT_ITEM TabPageItem;
@@ -35,6 +36,12 @@ typedef struct _PH_PROCESS_PROPSHEETCONTEXT
     //HWND PermissionsButtonWindowHandle;
     HWND ButtonsLabelWindowHandle;
 } PH_PROCESS_PROPSHEETCONTEXT, *PPH_PROCESS_PROPSHEETCONTEXT;
+
+VOID PhpUpdateProcessPropButtonsDpi(
+    _In_ PPH_PROCESS_PROPSHEETCONTEXT PropSheetContext,
+    _In_ HWND PropSheetWindow,
+    _In_ LONG WindowDpi
+    );
 
 _Function_class_(PH_TYPE_DELETE_PROCEDURE)
 VOID NTAPI PhpProcessPropContextDeleteProcedure(
@@ -316,7 +323,7 @@ typedef struct _PH_HANDLES_CONTEXT
 // end_phapppub
     HWND TreeNewHandle;
     HWND SearchWindowHandle;
-    HFONT TreeNewFont;
+    PPH_FONT TreeNewFont;
 
     union
     {
@@ -360,6 +367,7 @@ typedef struct _PH_MEMORY_CONTEXT
     };
     PH_MEMORY_ITEM_LIST MemoryItemList;
     BOOLEAN MemoryItemListValid;
+    BOOLEAN RefreshInProgress; // UI thread only; set when a worker starts, cleared on WM_PH_INVOKE
     NTSTATUS LastRunStatus;
     PPH_STRING ErrorMessage;
 
@@ -379,7 +387,7 @@ typedef struct _PH_STATISTICS_CONTEXT
     PH_CALLBACK_REGISTRATION ProcessesUpdatedRegistration;
     HWND WindowHandle;
     HWND ListViewHandle;
-    HFONT TreeNewFont;
+    PPH_FONT TreeNewFont;
 
     PPH_LISTVIEW_CONTEXT ListViewContext;
 

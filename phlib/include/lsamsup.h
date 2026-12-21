@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2023
+ *     dmex    2023-2026
  *
  */
 #ifndef _PH_LSAMSUP_H
@@ -89,6 +89,15 @@ NTAPI
 PhGetSamUserDescription(
     _In_ PSID Sid,
     _Out_ PPH_STRING *Description
+    );
+
+PHLIBAPI
+NTSTATUS
+NTAPI
+PhGetSamUserAccountControl(
+    _In_opt_ PCPH_STRINGREF DomainName,
+    _In_ PCPH_STRINGREF UserName,
+    _Out_ PULONG UserAccountControl
     );
 
 PHLIBAPI

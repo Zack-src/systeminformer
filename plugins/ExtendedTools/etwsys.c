@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2011
- *     dmex    2015-2023
+ *     dmex    2015-2026
  *
  */
 
@@ -18,6 +18,7 @@ static PPH_SYSINFO_SECTION DiskSection;
 static HWND DiskDialog;
 static PH_LAYOUT_MANAGER DiskLayoutManager;
 static RECT DiskGraphMargin;
+static RECT DiskGraphMarginScaled;
 static HWND DiskReadGraphHandle;
 static HWND DiskWriteGraphHandle;
 static PH_GRAPH_STATE DiskReadGraphState;
@@ -32,6 +33,7 @@ static PPH_SYSINFO_SECTION NetworkSection;
 static HWND NetworkDialog;
 static PH_LAYOUT_MANAGER NetworkLayoutManager;
 static RECT NetworkGraphMargin;
+static RECT NetworkGraphMarginScaled;
 static HWND NetworkReceiveGraphHandle;
 static HWND NetworkSendGraphHandle;
 static PH_GRAPH_STATE NetworkReceiveGraphState;
@@ -42,6 +44,29 @@ static HWND NetworkPanelReceiveBytesDeltaLabel;
 static HWND NetworkPanelSendsDeltaLabel;
 static HWND NetworkPanelSendBytesDeltaLabel;
 
+_Function_class_(PH_GRAPH_MESSAGE_CALLBACK)
+BOOLEAN EtpDiskGraphMessageCallback(
+    _In_ HWND WindowHandle,
+    _In_ ULONG Message,
+    _In_ PVOID Parameter1,
+    _In_ PVOID Parameter2,
+    _In_ PVOID Context
+    );
+
+_Function_class_(PH_GRAPH_MESSAGE_CALLBACK)
+BOOLEAN EtpNetworkGraphMessageCallback(
+    _In_ HWND WindowHandle,
+    _In_ ULONG Message,
+    _In_ PVOID Parameter1,
+    _In_ PVOID Parameter2,
+    _In_ PVOID Context
+    );
+
+/**
+ * Initializes the ETW system information sections.
+ *
+ * \param Pointers Plugin system information pointers.
+ */
 VOID EtEtwSystemInformationInitializing(
     _In_ PPH_PLUGIN_SYSINFO_POINTERS Pointers
     )
@@ -63,6 +88,15 @@ VOID EtEtwSystemInformationInitializing(
     NetworkSection = Pointers->CreateSection(&section);
 }
 
+/**
+ * Callback for the Disk system information section.
+ *
+ * \param Section The system information section.
+ * \param Message The message code.
+ * \param Parameter1 Message-specific parameter.
+ * \param Parameter2 Message-specific parameter.
+ * \return TRUE if the message was handled, FALSE otherwise.
+ */
 _Function_class_(PH_SYSINFO_SECTION_CALLBACK)
 BOOLEAN EtpDiskSysInfoSectionCallback(
     _In_ PPH_SYSINFO_SECTION Section,
@@ -231,6 +265,9 @@ BOOLEAN EtpDiskSysInfoSectionCallback(
     return FALSE;
 }
 
+/**
+ * Initializes the disk dialog state.
+ */
 VOID EtpInitializeDiskDialog(
     VOID
     )
@@ -239,6 +276,9 @@ VOID EtpInitializeDiskDialog(
     PhInitializeGraphState(&DiskWriteGraphState);
 }
 
+/**
+ * Uninitializes the disk dialog state.
+ */
 VOID EtpUninitializeDiskDialog(
     VOID
     )
@@ -251,6 +291,9 @@ VOID EtpUninitializeDiskDialog(
     DiskWriteGraphHandle = NULL;
 }
 
+/**
+ * Processes a tick for the disk dialog.
+ */
 VOID EtpTickDiskDialog(
     VOID
     )
@@ -259,6 +302,15 @@ VOID EtpTickDiskDialog(
     EtpUpdateDiskPanel();
 }
 
+/**
+ * Dialog procedure for the Disk system information tab.
+ *
+ * \param WindowHandle The window handle.
+ * \param WindowMessage The window message.
+ * \param wParam Message-specific parameter.
+ * \param lParam Message-specific parameter.
+ * \return INT_PTR.
+ */
 INT_PTR CALLBACK EtpDiskDialogProc(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
@@ -274,13 +326,16 @@ INT_PTR CALLBACK EtpDiskDialogProc(
             PPH_LAYOUT_ITEM panelItem;
             RECT margin;
 
+            DiskDialog = WindowHandle;
+
             EtpInitializeDiskDialog();
 
-            DiskDialog = WindowHandle;
             PhInitializeLayoutManager(&DiskLayoutManager, WindowHandle);
             graphItem = PhAddLayoutItem(&DiskLayoutManager, GetDlgItem(WindowHandle, IDC_GRAPH_LAYOUT), NULL, PH_ANCHOR_ALL);
             panelItem = PhAddLayoutItem(&DiskLayoutManager, GetDlgItem(WindowHandle, IDC_PANEL_LAYOUT), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_RIGHT | PH_ANCHOR_BOTTOM);
             DiskGraphMargin = graphItem->Margin;
+            DiskGraphMarginScaled = DiskGraphMargin;
+            PhGetMarginDpiValue(&DiskGraphMarginScaled, DiskSection->Parameters->WindowDpi, TRUE);
 
             SetWindowFont(GetDlgItem(WindowHandle, IDC_TITLE), DiskSection->Parameters->LargeFont, FALSE);
 
@@ -294,6 +349,8 @@ INT_PTR CALLBACK EtpDiskDialogProc(
             EtpCreateDiskGraph();
             EtpUpdateDiskGraph();
             EtpUpdateDiskPanel();
+
+            PhInitializeWindowTheme(WindowHandle, !!PhGetIntegerSetting(L"EnableThemeSupport"));
         }
         break;
     case WM_DESTROY:
@@ -303,6 +360,9 @@ INT_PTR CALLBACK EtpDiskDialogProc(
         break;
     case WM_DPICHANGED_AFTERPARENT:
         {
+            DiskGraphMarginScaled = DiskGraphMargin;
+            PhGetMarginDpiValue(&DiskGraphMarginScaled, DiskSection->Parameters->WindowDpi, TRUE);
+
             if (DiskSection->Parameters->LargeFont)
             {
                 SetWindowFont(GetDlgItem(WindowHandle, IDC_TITLE), DiskSection->Parameters->LargeFont, FALSE);
@@ -331,20 +391,6 @@ INT_PTR CALLBACK EtpDiskDialogProc(
             EtpLayoutDiskGraphs(WindowHandle);
         }
         break;
-    case WM_NOTIFY:
-        {
-            NMHDR *header = (NMHDR *)lParam;
-
-            if (header->hwndFrom == DiskReadGraphHandle)
-            {
-                EtpNotifyDiskReadGraph(header);
-            }
-            else if (header->hwndFrom == DiskWriteGraphHandle)
-            {
-                EtpNotifyDiskWriteGraph(header);
-            }
-        }
-        break;
     case WM_CTLCOLORBTN:
         return HANDLE_WM_CTLCOLORBTN(WindowHandle, wParam, lParam, PhWindowThemeControlColor);
     case WM_CTLCOLORDLG:
@@ -356,6 +402,15 @@ INT_PTR CALLBACK EtpDiskDialogProc(
     return FALSE;
 }
 
+/**
+ * Dialog procedure for the Disk system information panel.
+ *
+ * \param WindowHandle The window handle.
+ * \param WindowMessage The window message.
+ * \param wParam Message-specific parameter.
+ * \param lParam Message-specific parameter.
+ * \return INT_PTR.
+ */
 INT_PTR CALLBACK EtpDiskPanelDialogProc(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
@@ -367,6 +422,13 @@ INT_PTR CALLBACK EtpDiskPanelDialogProc(
     {
     case WM_INITDIALOG:
         {
+            HWND groupBoxHandle;
+
+            groupBoxHandle = GetDlgItem(WindowHandle, IDC_ZGROUPBOX_V);
+            PhSetWindowStyle(groupBoxHandle, WS_CLIPSIBLINGS, WS_CLIPSIBLINGS);
+            SetWindowPos(groupBoxHandle, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+            PhInitializeThemeWindowGroupBoxes(WindowHandle);
+
             DiskPanelReadsDeltaLabel = GetDlgItem(WindowHandle, IDC_ZREADSDELTA_V);
             DiskPanelReadBytesDeltaLabel = GetDlgItem(WindowHandle, IDC_ZREADBYTESDELTA_V);
             DiskPanelWritesDeltaLabel = GetDlgItem(WindowHandle, IDC_ZWRITESDELTA_V);
@@ -384,43 +446,40 @@ INT_PTR CALLBACK EtpDiskPanelDialogProc(
     return FALSE;
 }
 
-VOID EtpCreateDiskGraph(
-    VOID
+_Function_class_(PH_GRAPH_MESSAGE_CALLBACK)
+BOOLEAN EtpDiskGraphMessageCallback(
+    _In_ HWND WindowHandle,
+    _In_ ULONG Message,
+    _In_ PVOID Parameter1,
+    _In_ PVOID Parameter2,
+    _In_ PVOID Context
     )
 {
-    DiskReadGraphHandle = PhCreateWindow(
-        PH_GRAPH_CLASSNAME,
-        NULL,
-        WS_VISIBLE | WS_CHILD | WS_BORDER,
-        0,
-        0,
-        0,
-        0,
-        DiskDialog,
-        NULL,
-        NULL,
-        NULL
-        );
-    Graph_SetTooltip(DiskReadGraphHandle, TRUE);
+    NMHDR *header = (NMHDR *)Parameter1;
 
-    DiskWriteGraphHandle = PhCreateWindow(
-        PH_GRAPH_CLASSNAME,
-        NULL,
-        WS_VISIBLE | WS_CHILD | WS_BORDER,
-        0,
-        0,
-        0,
-        0,
-        DiskDialog,
-        NULL,
-        NULL,
-        NULL
-        );
-    Graph_SetTooltip(DiskWriteGraphHandle, TRUE);
+    if (header->hwndFrom == DiskReadGraphHandle)
+    {
+        EtpNotifyDiskReadGraph(header);
+    }
+    else if (header->hwndFrom == DiskWriteGraphHandle)
+    {
+        EtpNotifyDiskWriteGraph(header);
+    }
+
+    return TRUE;
 }
 
-VOID EtpLayoutDiskGraphs(
-    _In_ HWND WindowHandle
+/**
+ * Calculates the label and graph rectangles for the disk dialog.
+ *
+ * \param WindowHandle The disk dialog window handle.
+ * \param LabelRects The label rectangles.
+ * \param GraphRects The graph rectangles.
+ */
+VOID EtpGetDiskGraphRects(
+    _In_ HWND WindowHandle,
+    _Out_writes_(2) RECT LabelRects[2],
+    _Out_writes_(2) RECT GraphRects[2]
     )
 {
     RECT clientRect;
@@ -428,72 +487,151 @@ VOID EtpLayoutDiskGraphs(
     RECT marginRect;
     LONG graphWidth;
     LONG graphHeight;
-    HDWP deferHandle;
-    LONG y;
     LONG graphPadding;
+    LONG y;
 
-    marginRect = DiskGraphMargin;
-    PhGetMarginDpiValue(&marginRect, DiskSection->Parameters->WindowDpi, TRUE);
+    marginRect = DiskGraphMarginScaled;
     graphPadding = PhScaleToDisplay(GRAPH_PADDING, DiskSection->Parameters->WindowDpi);
 
     PhGetClientRect(WindowHandle, &clientRect);
     PhGetClientRect(GetDlgItem(WindowHandle, IDC_DISKREAD_L), &labelRect);
     graphWidth = clientRect.right - marginRect.left - marginRect.right;
     graphHeight = (clientRect.bottom - marginRect.top - marginRect.bottom - labelRect.bottom * 2 - graphPadding * 3) / 2;
+    y = marginRect.top;
+
+    for (ULONG i = 0; i < 2; i++)
+    {
+        LabelRects[i].left = marginRect.left;
+        LabelRects[i].top = y;
+        LabelRects[i].right = marginRect.left + labelRect.right;
+        LabelRects[i].bottom = y + labelRect.bottom;
+        y += labelRect.bottom + graphPadding;
+
+        GraphRects[i].left = marginRect.left;
+        GraphRects[i].top = y;
+        GraphRects[i].right = marginRect.left + graphWidth;
+        GraphRects[i].bottom = y + graphHeight;
+        y += graphHeight + graphPadding;
+    }
+
+    GraphRects[1].bottom = clientRect.bottom - marginRect.bottom;
+}
+
+/**
+ * Creates the graphs for the disk dialog.
+ */
+VOID EtpCreateDiskGraph(
+    VOID
+    )
+{
+    PH_GRAPH_CREATEPARAMS graphCreateParams;
+    RECT labelRects[2];
+    RECT graphRects[2];
+
+    EtpGetDiskGraphRects(DiskDialog, labelRects, graphRects);
+
+    memset(&graphCreateParams, 0, sizeof(PH_GRAPH_CREATEPARAMS));
+    graphCreateParams.Size = sizeof(PH_GRAPH_CREATEPARAMS);
+    graphCreateParams.Callback = EtpDiskGraphMessageCallback;
+
+    DiskReadGraphHandle = PhCreateWindow(
+        PH_GRAPH_CLASSNAME,
+        NULL,
+        WS_VISIBLE | WS_CHILD | WS_BORDER | WS_CLIPSIBLINGS,
+        graphRects[0].left,
+        graphRects[0].top,
+        graphRects[0].right - graphRects[0].left,
+        graphRects[0].bottom - graphRects[0].top,
+        DiskDialog,
+        NULL,
+        NULL,
+        &graphCreateParams
+        );
+    Graph_SetTooltip(DiskReadGraphHandle, TRUE);
+
+    DiskWriteGraphHandle = PhCreateWindow(
+        PH_GRAPH_CLASSNAME,
+        NULL,
+        WS_VISIBLE | WS_CHILD | WS_BORDER | WS_CLIPSIBLINGS,
+        graphRects[1].left,
+        graphRects[1].top,
+        graphRects[1].right - graphRects[1].left,
+        graphRects[1].bottom - graphRects[1].top,
+        DiskDialog,
+        NULL,
+        NULL,
+        &graphCreateParams
+        );
+    Graph_SetTooltip(DiskWriteGraphHandle, TRUE);
+}
+
+/**
+ * Lays out the graphs within the disk dialog.
+ *
+ * \param WindowHandle The disk dialog window handle.
+ */
+VOID EtpLayoutDiskGraphs(
+    _In_ HWND WindowHandle
+    )
+{
+    RECT labelRects[2];
+    RECT graphRects[2];
+    HDWP deferHandle;
+
+    EtpGetDiskGraphRects(WindowHandle, labelRects, graphRects);
 
     deferHandle = BeginDeferWindowPos(4);
-    y = marginRect.top;
 
     deferHandle = DeferWindowPos(
         deferHandle,
         GetDlgItem(WindowHandle, IDC_DISKREAD_L),
         NULL,
-        marginRect.left,
-        y,
+        labelRects[0].left,
+        labelRects[0].top,
         0,
         0,
         SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
         );
-    y += labelRect.bottom + graphPadding;
-
     deferHandle = DeferWindowPos(
         deferHandle,
         DiskReadGraphHandle,
         NULL,
-        marginRect.left,
-        y,
-        graphWidth,
-        graphHeight,
+        graphRects[0].left,
+        graphRects[0].top,
+        graphRects[0].right - graphRects[0].left,
+        graphRects[0].bottom - graphRects[0].top,
         SWP_NOACTIVATE | SWP_NOZORDER
         );
-    y += graphHeight + graphPadding;
 
     deferHandle = DeferWindowPos(
         deferHandle,
         GetDlgItem(WindowHandle, IDC_DISKWRITE_L),
         NULL,
-        marginRect.left,
-        y,
+        labelRects[1].left,
+        labelRects[1].top,
         0,
         0,
         SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
         );
-    y += labelRect.bottom + graphPadding;
-
     deferHandle = DeferWindowPos(
         deferHandle,
         DiskWriteGraphHandle,
         NULL,
-        marginRect.left,
-        y,
-        graphWidth,
-        clientRect.bottom - marginRect.bottom - y,
+        graphRects[1].left,
+        graphRects[1].top,
+        graphRects[1].right - graphRects[1].left,
+        graphRects[1].bottom - graphRects[1].top,
         SWP_NOACTIVATE | SWP_NOZORDER
         );
 
     EndDeferWindowPos(deferHandle);
 }
 
+/**
+ * Handles notifications for the disk read graph.
+ *
+ * \param Header The notification header.
+ */
 VOID EtpNotifyDiskReadGraph(
     _In_ NMHDR *Header
     )
@@ -614,6 +752,11 @@ VOID EtpNotifyDiskReadGraph(
     }
 }
 
+/**
+ * Handles notifications for the disk write graph.
+ *
+ * \param Header The notification header.
+ */
 VOID EtpNotifyDiskWriteGraph(
     _In_ NMHDR *Header
     )
@@ -734,6 +877,9 @@ VOID EtpNotifyDiskWriteGraph(
     }
 }
 
+/**
+ * Updates the disk graphs.
+ */
 VOID EtpUpdateDiskGraph(
     VOID
     )
@@ -747,6 +893,9 @@ VOID EtpUpdateDiskGraph(
     Graph_Update(DiskWriteGraphHandle);
 }
 
+/**
+ * Updates the disk panel with current statistics.
+ */
 VOID EtpUpdateDiskPanel(
     VOID
     )
@@ -783,6 +932,12 @@ VOID EtpUpdateDiskPanel(
         PhSetWindowText(DiskPanelWriteBytesDeltaLabel, PhaFormatSize(EtDiskWriteDelta.Delta, ULONG_MAX)->Buffer);
 }
 
+/**
+ * References the process record with the maximum disk usage at a given index.
+ *
+ * \param Index The history index.
+ * \return A pointer to the process record, or NULL if not found.
+ */
 PPH_PROCESS_RECORD EtpReferenceMaxDiskRecord(
     _In_ LONG Index
     )
@@ -801,6 +956,12 @@ PPH_PROCESS_RECORD EtpReferenceMaxDiskRecord(
     return PhFindProcessRecord(UlongToHandle(maxProcessId), &time);
 }
 
+/**
+ * Retrieves a string describing the process with maximum disk usage at a given index.
+ *
+ * \param Index The history index.
+ * \return A pointer to the usage string.
+ */
 PPH_STRING EtpGetMaxDiskString(
     _In_ LONG Index
     )
@@ -846,6 +1007,15 @@ PPH_STRING EtpGetMaxDiskString(
     return PhReferenceEmptyString();
 }
 
+/**
+ * Callback for the Network system information section.
+ *
+ * \param Section The system information section.
+ * \param Message The message code.
+ * \param Parameter1 Message-specific parameter.
+ * \param Parameter2 Message-specific parameter.
+ * \return TRUE if the message was handled, FALSE otherwise.
+ */
 _Function_class_(PH_SYSINFO_SECTION_CALLBACK)
 BOOLEAN EtpNetworkSysInfoSectionCallback(
     _In_ PPH_SYSINFO_SECTION Section,
@@ -991,6 +1161,9 @@ BOOLEAN EtpNetworkSysInfoSectionCallback(
     return FALSE;
 }
 
+/**
+ * Initializes the network dialog state.
+ */
 VOID EtpInitializeNetworkDialog(
     VOID
     )
@@ -999,6 +1172,9 @@ VOID EtpInitializeNetworkDialog(
     PhInitializeGraphState(&NetworkSendGraphState);
 }
 
+/**
+ * Uninitializes the network dialog state.
+ */
 VOID EtpUninitializeNetworkDialog(
     VOID
     )
@@ -1007,10 +1183,13 @@ VOID EtpUninitializeNetworkDialog(
     PhDeleteGraphState(&NetworkSendGraphState);
 
     // Note: Required for SysInfoViewChanging (dmex)
-    DiskReadGraphHandle = NULL;
-    DiskWriteGraphHandle = NULL;
+    NetworkReceiveGraphHandle = NULL;
+    NetworkSendGraphHandle = NULL;
 }
 
+/**
+ * Processes a tick for the network dialog.
+ */
 VOID EtpTickNetworkDialog(
     VOID
     )
@@ -1019,6 +1198,15 @@ VOID EtpTickNetworkDialog(
     EtpUpdateNetworkPanel();
 }
 
+/**
+ * Dialog procedure for the Network system information tab.
+ *
+ * \param WindowHandle The window handle.
+ * \param WindowMessage The window message.
+ * \param wParam Message-specific parameter.
+ * \param lParam Message-specific parameter.
+ * \return INT_PTR.
+ */
 INT_PTR CALLBACK EtpNetworkDialogProc(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
@@ -1034,13 +1222,16 @@ INT_PTR CALLBACK EtpNetworkDialogProc(
             PPH_LAYOUT_ITEM panelItem;
             RECT margin;
 
+            NetworkDialog = WindowHandle;
+
             EtpInitializeNetworkDialog();
 
-            NetworkDialog = WindowHandle;
             PhInitializeLayoutManager(&NetworkLayoutManager, WindowHandle);
             graphItem = PhAddLayoutItem(&NetworkLayoutManager, GetDlgItem(WindowHandle, IDC_GRAPH_LAYOUT), NULL, PH_ANCHOR_ALL);
             panelItem = PhAddLayoutItem(&NetworkLayoutManager, GetDlgItem(WindowHandle, IDC_PANEL_LAYOUT), NULL, PH_ANCHOR_LEFT | PH_ANCHOR_RIGHT | PH_ANCHOR_BOTTOM);
             NetworkGraphMargin = graphItem->Margin;
+            NetworkGraphMarginScaled = NetworkGraphMargin;
+            PhGetMarginDpiValue(&NetworkGraphMarginScaled, NetworkSection->Parameters->WindowDpi, TRUE);
 
             SetWindowFont(GetDlgItem(WindowHandle, IDC_TITLE), NetworkSection->Parameters->LargeFont, FALSE);
 
@@ -1054,6 +1245,8 @@ INT_PTR CALLBACK EtpNetworkDialogProc(
             EtpCreateNetworkGraph();
             EtpUpdateNetworkGraph();
             EtpUpdateNetworkPanel();
+
+            PhInitializeWindowTheme(WindowHandle, !!PhGetIntegerSetting(L"EnableThemeSupport"));
         }
         break;
     case WM_DESTROY:
@@ -1063,9 +1256,12 @@ INT_PTR CALLBACK EtpNetworkDialogProc(
         break;
     case WM_DPICHANGED_AFTERPARENT:
         {
-            if (DiskSection->Parameters->LargeFont)
+            NetworkGraphMarginScaled = NetworkGraphMargin;
+            PhGetMarginDpiValue(&NetworkGraphMarginScaled, NetworkSection->Parameters->WindowDpi, TRUE);
+
+            if (NetworkSection->Parameters->LargeFont)
             {
-                SetWindowFont(GetDlgItem(WindowHandle, IDC_TITLE), DiskSection->Parameters->LargeFont, FALSE);
+                SetWindowFont(GetDlgItem(WindowHandle, IDC_TITLE), NetworkSection->Parameters->LargeFont, FALSE);
             }
 
             NetworkReceiveGraphState.Valid = FALSE;
@@ -1074,7 +1270,7 @@ INT_PTR CALLBACK EtpNetworkDialogProc(
             NetworkSendGraphState.Valid = FALSE;
             NetworkSendGraphState.TooltipIndex = ULONG_MAX;
 
-            PhLayoutManagerUpdate(&DiskLayoutManager, DiskSection->Parameters->WindowDpi);
+            PhLayoutManagerUpdate(&NetworkLayoutManager, NetworkSection->Parameters->WindowDpi);
             PhLayoutManagerLayout(&NetworkLayoutManager);
             EtpLayoutNetworkGraphs(WindowHandle);
         }
@@ -1091,20 +1287,6 @@ INT_PTR CALLBACK EtpNetworkDialogProc(
             EtpLayoutNetworkGraphs(WindowHandle);
         }
         break;
-    case WM_NOTIFY:
-        {
-            NMHDR* header = (NMHDR*)lParam;
-
-            if (header->hwndFrom == NetworkReceiveGraphHandle)
-            {
-                EtpNotifyNetworkReceiveGraph(header);
-            }
-            else if (header->hwndFrom == NetworkSendGraphHandle)
-            {
-                EtpNotifyNetworkSendGraph(header);
-            }
-        }
-        break;
     case WM_CTLCOLORBTN:
         return HANDLE_WM_CTLCOLORBTN(WindowHandle, wParam, lParam, PhWindowThemeControlColor);
     case WM_CTLCOLORDLG:
@@ -1116,6 +1298,15 @@ INT_PTR CALLBACK EtpNetworkDialogProc(
     return FALSE;
 }
 
+/**
+ * Dialog procedure for the Network system information panel.
+ *
+ * \param WindowHandle The window handle.
+ * \param WindowMessage The window message.
+ * \param wParam Message-specific parameter.
+ * \param lParam Message-specific parameter.
+ * \return INT_PTR.
+ */
 INT_PTR CALLBACK EtpNetworkPanelDialogProc(
     _In_ HWND WindowHandle,
     _In_ UINT WindowMessage,
@@ -1127,6 +1318,7 @@ INT_PTR CALLBACK EtpNetworkPanelDialogProc(
     {
     case WM_INITDIALOG:
         {
+            PhInitializeThemeWindowGroupBoxes(WindowHandle);
             NetworkPanelReceiveDeltaLabel = GetDlgItem(WindowHandle, IDC_ZRECEIVESDELTA_V);
             NetworkPanelReceiveBytesDeltaLabel = GetDlgItem(WindowHandle, IDC_ZRECEIVEBYTESDELTA_V);
             NetworkPanelSendsDeltaLabel = GetDlgItem(WindowHandle, IDC_ZSENDSDELTA_V);
@@ -1144,43 +1336,40 @@ INT_PTR CALLBACK EtpNetworkPanelDialogProc(
     return FALSE;
 }
 
-VOID EtpCreateNetworkGraph(
-    VOID
+_Function_class_(PH_GRAPH_MESSAGE_CALLBACK)
+BOOLEAN EtpNetworkGraphMessageCallback(
+    _In_ HWND WindowHandle,
+    _In_ ULONG Message,
+    _In_ PVOID Parameter1,
+    _In_ PVOID Parameter2,
+    _In_ PVOID Context
     )
 {
-    NetworkReceiveGraphHandle = CreateWindow(
-        PH_GRAPH_CLASSNAME,
-        NULL,
-        WS_VISIBLE | WS_CHILD | WS_BORDER,
-        0,
-        0,
-        0,
-        0,
-        NetworkDialog,
-        NULL,
-        NULL,
-        NULL
-        );
-    Graph_SetTooltip(NetworkReceiveGraphHandle, TRUE);
+    NMHDR *header = (NMHDR *)Parameter1;
 
-    NetworkSendGraphHandle = CreateWindow(
-        PH_GRAPH_CLASSNAME,
-        NULL,
-        WS_VISIBLE | WS_CHILD | WS_BORDER,
-        0,
-        0,
-        0,
-        0,
-        NetworkDialog,
-        NULL,
-        NULL,
-        NULL
-        );
-    Graph_SetTooltip(NetworkSendGraphHandle, TRUE);
+    if (header->hwndFrom == NetworkReceiveGraphHandle)
+    {
+        EtpNotifyNetworkReceiveGraph(header);
+    }
+    else if (header->hwndFrom == NetworkSendGraphHandle)
+    {
+        EtpNotifyNetworkSendGraph(header);
+    }
+
+    return TRUE;
 }
 
-VOID EtpLayoutNetworkGraphs(
-    _In_ HWND WindowHandle
+/**
+ * Calculates the label and graph rectangles for the network dialog.
+ *
+ * \param WindowHandle The network dialog window handle.
+ * \param LabelRects The label rectangles.
+ * \param GraphRects The graph rectangles.
+ */
+VOID EtpGetNetworkGraphRects(
+    _In_ HWND WindowHandle,
+    _Out_writes_(2) RECT LabelRects[2],
+    _Out_writes_(2) RECT GraphRects[2]
     )
 {
     RECT clientRect;
@@ -1188,72 +1377,151 @@ VOID EtpLayoutNetworkGraphs(
     RECT marginRect;
     LONG graphWidth;
     LONG graphHeight;
-    HDWP deferHandle;
-    LONG y;
     LONG graphPadding;
+    LONG y;
 
-    marginRect = NetworkGraphMargin;
-    PhGetMarginDpiValue(&marginRect, NetworkSection->Parameters->WindowDpi, TRUE);
+    marginRect = NetworkGraphMarginScaled;
     graphPadding = PhScaleToDisplay(GRAPH_PADDING, NetworkSection->Parameters->WindowDpi);
 
     PhGetClientRect(WindowHandle, &clientRect);
     PhGetClientRect(GetDlgItem(WindowHandle, IDC_NETRECEIVE_L), &labelRect);
     graphWidth = clientRect.right - marginRect.left - marginRect.right;
     graphHeight = (clientRect.bottom - marginRect.top - marginRect.bottom - labelRect.bottom * 2 - graphPadding * 3) / 2;
+    y = marginRect.top;
+
+    for (ULONG i = 0; i < 2; i++)
+    {
+        LabelRects[i].left = marginRect.left;
+        LabelRects[i].top = y;
+        LabelRects[i].right = marginRect.left + labelRect.right;
+        LabelRects[i].bottom = y + labelRect.bottom;
+        y += labelRect.bottom + graphPadding;
+
+        GraphRects[i].left = marginRect.left;
+        GraphRects[i].top = y;
+        GraphRects[i].right = marginRect.left + graphWidth;
+        GraphRects[i].bottom = y + graphHeight;
+        y += graphHeight + graphPadding;
+    }
+
+    GraphRects[1].bottom = clientRect.bottom - marginRect.bottom;
+}
+
+/**
+ * Creates the graphs for the network dialog.
+ */
+VOID EtpCreateNetworkGraph(
+    VOID
+    )
+{
+    PH_GRAPH_CREATEPARAMS graphCreateParams;
+    RECT labelRects[2];
+    RECT graphRects[2];
+
+    EtpGetNetworkGraphRects(NetworkDialog, labelRects, graphRects);
+
+    memset(&graphCreateParams, 0, sizeof(PH_GRAPH_CREATEPARAMS));
+    graphCreateParams.Size = sizeof(PH_GRAPH_CREATEPARAMS);
+    graphCreateParams.Callback = EtpNetworkGraphMessageCallback;
+
+    NetworkReceiveGraphHandle = PhCreateWindow(
+        PH_GRAPH_CLASSNAME,
+        NULL,
+        WS_VISIBLE | WS_CHILD | WS_BORDER | WS_CLIPSIBLINGS,
+        graphRects[0].left,
+        graphRects[0].top,
+        graphRects[0].right - graphRects[0].left,
+        graphRects[0].bottom - graphRects[0].top,
+        NetworkDialog,
+        NULL,
+        NULL,
+        &graphCreateParams
+        );
+    Graph_SetTooltip(NetworkReceiveGraphHandle, TRUE);
+
+    NetworkSendGraphHandle = PhCreateWindow(
+        PH_GRAPH_CLASSNAME,
+        NULL,
+        WS_VISIBLE | WS_CHILD | WS_BORDER | WS_CLIPSIBLINGS,
+        graphRects[1].left,
+        graphRects[1].top,
+        graphRects[1].right - graphRects[1].left,
+        graphRects[1].bottom - graphRects[1].top,
+        NetworkDialog,
+        NULL,
+        NULL,
+        &graphCreateParams
+        );
+    Graph_SetTooltip(NetworkSendGraphHandle, TRUE);
+}
+
+/**
+ * Lays out the graphs within the network dialog.
+ *
+ * \param WindowHandle The network dialog window handle.
+ */
+VOID EtpLayoutNetworkGraphs(
+    _In_ HWND WindowHandle
+    )
+{
+    RECT labelRects[2];
+    RECT graphRects[2];
+    HDWP deferHandle;
+
+    EtpGetNetworkGraphRects(WindowHandle, labelRects, graphRects);
 
     deferHandle = BeginDeferWindowPos(4);
-    y = marginRect.top;
 
     deferHandle = DeferWindowPos(
         deferHandle,
         GetDlgItem(WindowHandle, IDC_NETRECEIVE_L),
         NULL,
-        marginRect.left,
-        y,
+        labelRects[0].left,
+        labelRects[0].top,
         0,
         0,
         SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
         );
-    y += labelRect.bottom + graphPadding;
-
     deferHandle = DeferWindowPos(
         deferHandle,
         NetworkReceiveGraphHandle,
         NULL,
-        marginRect.left,
-        y,
-        graphWidth,
-        graphHeight,
+        graphRects[0].left,
+        graphRects[0].top,
+        graphRects[0].right - graphRects[0].left,
+        graphRects[0].bottom - graphRects[0].top,
         SWP_NOACTIVATE | SWP_NOZORDER
         );
-    y += graphHeight + graphPadding;
 
     deferHandle = DeferWindowPos(
         deferHandle,
         GetDlgItem(WindowHandle, IDC_NETSEND_L),
         NULL,
-        marginRect.left,
-        y,
+        labelRects[1].left,
+        labelRects[1].top,
         0,
         0,
         SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
         );
-    y += labelRect.bottom + graphPadding;
-
     deferHandle = DeferWindowPos(
         deferHandle,
         NetworkSendGraphHandle,
         NULL,
-        marginRect.left,
-        y,
-        graphWidth,
-        clientRect.bottom - marginRect.bottom - y,
+        graphRects[1].left,
+        graphRects[1].top,
+        graphRects[1].right - graphRects[1].left,
+        graphRects[1].bottom - graphRects[1].top,
         SWP_NOACTIVATE | SWP_NOZORDER
         );
 
     EndDeferWindowPos(deferHandle);
 }
 
+/**
+ * Handles notifications for the network receive graph.
+ *
+ * \param Header The notification header.
+ */
 VOID EtpNotifyNetworkReceiveGraph(
     _In_ NMHDR *Header
     )
@@ -1377,6 +1645,11 @@ VOID EtpNotifyNetworkReceiveGraph(
     }
 }
 
+/**
+ * Handles notifications for the network send graph.
+ *
+ * \param Header The notification header.
+ */
 VOID EtpNotifyNetworkSendGraph(
     _In_ NMHDR *Header
     )
@@ -1499,6 +1772,9 @@ VOID EtpNotifyNetworkSendGraph(
     }
 }
 
+/**
+ * Updates the network graphs.
+ */
 VOID EtpUpdateNetworkGraph(
     VOID
     )
@@ -1512,6 +1788,9 @@ VOID EtpUpdateNetworkGraph(
     Graph_Update(NetworkSendGraphHandle);
 }
 
+/**
+ * Updates the network panel with current statistics.
+ */
 VOID EtpUpdateNetworkPanel(
     VOID
     )
@@ -1548,6 +1827,12 @@ VOID EtpUpdateNetworkPanel(
         PhSetWindowText(NetworkPanelSendBytesDeltaLabel, PhaFormatSize(EtNetworkSendDelta.Delta, ULONG_MAX)->Buffer);
 }
 
+/**
+ * References the process record with the maximum network usage at a given index.
+ *
+ * \param Index The history index.
+ * \return A pointer to the process record, or NULL if not found.
+ */
 PPH_PROCESS_RECORD EtpReferenceMaxNetworkRecord(
     _In_ LONG Index
     )
@@ -1566,6 +1851,12 @@ PPH_PROCESS_RECORD EtpReferenceMaxNetworkRecord(
     return PhFindProcessRecord(UlongToHandle(maxProcessId), &time);
 }
 
+/**
+ * Retrieves a string describing the process with maximum network usage at a given index.
+ *
+ * \param Index The history index.
+ * \return A pointer to the usage string.
+ */
 PPH_STRING EtpGetMaxNetworkString(
     _In_ LONG Index
     )
@@ -1611,3 +1902,4 @@ PPH_STRING EtpGetMaxNetworkString(
 
     return PhReferenceEmptyString();
 }
+

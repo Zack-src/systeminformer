@@ -30,6 +30,7 @@ set(HEADERS
     "include/modprv.h"
     "include/netlist.h"
     "include/netprv.h"
+    "include/netsup.h"
     "include/notifico.h"
     "include/notificop.h"
     "include/notiftoast.h"
@@ -50,6 +51,7 @@ set(HEADERS
     "include/proctree.h"
     "include/srvlist.h"
     "include/srvprv.h"
+    "include/graphstyles.h"
     "include/sysinfo.h"
     "include/sysinfop.h"
     "include/thrdlist.h"
@@ -121,6 +123,7 @@ set(SOURCES
     "main.c"
     "mainwnd.c"
     "mdump.c"
+    "memcfg.c"
     "memedit.c"
     "memlist.c"
     "memlists.c"
@@ -154,6 +157,7 @@ set(SOURCES
     "procprv.c"
     "procrec.c"
     "proctree.c"
+    "envdlg.c"
     "prpgenv.c"
     "prpggen.c"
     "prpghndl.c"
@@ -179,12 +183,16 @@ set(SOURCES
     "srvlist.c"
     "srvprp.c"
     "srvprv.c"
+    "graphstyledlg.c"
+    "graphstyles.c"
     "sysinfo.c"
     "syssccpu.c"
     "sysscio.c"
     "sysscmem.c"
     "thrdlist.c"
     "thrdprv.c"
+    "thrdctx.c"
+    "thrdshstk.c"
     "thrdstk.c"
     "thrdstks.c"
     "tokprp.c"
@@ -213,7 +221,7 @@ target_include_directories(SystemInformer PRIVATE
 
 target_include_directories(SystemInformer INTERFACE
     "${SI_ROOT}/phnt/include"
-    "${SI_ROOT}/sdk/include"
+    "${SI_ROOT}/sdk/include/$<CONFIG>${SI_PLATFORM_SHORT}"
 )
 
 target_compile_definitions(SystemInformer PRIVATE

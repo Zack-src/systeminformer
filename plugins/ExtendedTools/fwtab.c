@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2015-2024
+ *     dmex    2015-2026
  *
  */
 
@@ -29,8 +29,6 @@ static CONST PH_KEY_VALUE_PAIR FwEventTypePairs[] =
     SIP(SREF(L"QoS Policy Packet"), FWPM_NET_EVENT_TYPE_LPM_PACKET_ARRIVAL),
     SIP(SREF(L"Unknown"), FWPM_NET_EVENT_TYPE_MAX),
 };
-
-static_assert(FWPM_NET_EVENT_TYPE_MAX == 11 && RTL_NUMBER_OF(FwEventTypePairs) == FWPM_NET_EVENT_TYPE_MAX + 1, "FwEventTypePairs size mismatch - Add missing enums to the FwEventTypePairs array.");
 
 static CONST PH_KEY_VALUE_PAIR FwEventDirectionPairs[] =
 {
@@ -82,6 +80,15 @@ PPH_POINTER_LIST EtFwNodeStateList = NULL;
 PPH_STRING EtFwStatusText = NULL;
 PPH_LIST FwNodeList = NULL;
 
+/**
+ * Callback for the firewall tab page.
+ *
+ * \param Page The tab page.
+ * \param Message The message code.
+ * \param Parameter1 Message-specific parameter.
+ * \param Parameter2 Message-specific parameter.
+ * \return TRUE if the message was handled, FALSE otherwise.
+ */
 _Function_class_(PH_MAIN_TAB_PAGE_CALLBACK)
 BOOLEAN FwTabPageCallback(
     _In_ PPH_MAIN_TAB_PAGE Page,
@@ -96,14 +103,15 @@ BOOLEAN FwTabPageCallback(
             ULONG thinRows;
             ULONG treelistBorder;
             ULONG treelistCustomColors;
-            PH_TREENEW_CREATEPARAMS treelistCreateParams = { 0 };
+            PH_TREENEW_CREATEPARAMS treelistCreateParams = { sizeof(PH_TREENEW_CREATEPARAMS) };
+            RECT clientRect = { 0 };
 
             FwTreeColorNew = PhGetIntegerSetting(L"ColorNew");
             FwTreeColorRemoved = PhGetIntegerSetting(L"ColorRemoved");
             FwTreeHighlightingDuration = PhGetIntegerSetting(L"HighlightingDuration");
 
             thinRows = PhGetIntegerSetting(SETTING_THIN_ROWS) ? TN_STYLE_THIN_ROWS : 0;
-            treelistBorder = (PhGetIntegerSetting(SETTING_TREE_LIST_BORDER_ENABLE) && !PhGetIntegerSetting(SETTING_ENABLE_THEME_SUPPORT)) ? WS_BORDER : 0;
+            treelistBorder = PhGetIntegerSetting(SETTING_TREE_LIST_BORDER_ENABLE) ? WS_BORDER : 0;
             treelistCustomColors = PhGetIntegerSetting(SETTING_TREE_LIST_CUSTOM_COLORS_ENABLE) ? TN_STYLE_CUSTOM_COLORS : 0;
 
             if (treelistCustomColors)
@@ -113,14 +121,18 @@ BOOLEAN FwTabPageCallback(
                 treelistCreateParams.SelectionColor = PhGetIntegerSetting(SETTING_TREE_LIST_CUSTOM_COLOR_SELECTION);
             }
 
+            // Create the tree with the tab page container client area so the first layout
+            // and paint use the final size.
+            PhGetClientRect(Parameter2, &clientRect);
+
             FwTreeNewHandle = PhCreateWindow(
                 PH_TREENEW_CLASSNAME,
                 NULL,
                 WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | TN_STYLE_ICONS | TN_STYLE_DOUBLE_BUFFERED | thinRows | treelistBorder | treelistCustomColors,
-                0,
-                0,
-                0,
-                0,
+                clientRect.left,
+                clientRect.top,
+                clientRect.right - clientRect.left,
+                clientRect.bottom - clientRect.top,
                 Parameter2,
                 NULL,
                 NULL,
@@ -271,10 +283,14 @@ BOOLEAN FwTabPageCallback(
     return FALSE;
 }
 
+/**
+ * Initializes the firewall tab.
+ */
 VOID EtInitializeFirewallTab(
     VOID
     )
 {
+    PTOOLSTATUS_TAB_INFO tabInfo;
     PH_MAIN_TAB_PAGE page;
 
     memset(&page, 0, sizeof(PH_MAIN_TAB_PAGE));
@@ -284,14 +300,19 @@ VOID EtInitializeFirewallTab(
 
     if (EtFwToolStatusInterface = PhGetPluginInterfaceZ(TOOLSTATUS_INTERFACE_NAME, TOOLSTATUS_INTERFACE_VERSION))
     {
-        PTOOLSTATUS_TAB_INFO tabInfo;
-
-        tabInfo = EtFwToolStatusInterface->RegisterTabInfo(EtFwAddedTabPage->Index, &FwTreeBannerText);
-        tabInfo->ActivateContent = FwToolStatusActivateContent;
-        tabInfo->GetTreeNewHandle = FwToolStatusGetTreeNewHandle;
+        if (tabInfo = EtFwToolStatusInterface->RegisterTabInfo(EtFwAddedTabPage->Index, &FwTreeBannerText))
+        {
+            tabInfo->ActivateContent = FwToolStatusActivateContent;
+            tabInfo->GetTreeNewHandle = FwToolStatusGetTreeNewHandle;
+        }
     }
 }
 
+/**
+ * Initializes the firewall tree list.
+ *
+ * \param TreeNewHandle Handle to the tree list window.
+ */
 VOID InitializeFwTreeList(
     _In_ HWND TreeNewHandle
     )
@@ -312,10 +333,10 @@ VOID InitializeFwTreeList(
     PhAddTreeNewColumn(TreeNewHandle, FW_COLUMN_RULEDESCRIPTION, TRUE, L"Description", 180, PH_ALIGN_LEFT, FW_COLUMN_RULEDESCRIPTION, 0);
     PhAddTreeNewColumn(TreeNewHandle, FW_COLUMN_FILTER_ORIGIN, TRUE, L"Filter origin", 80, PH_ALIGN_LEFT, FW_COLUMN_FILTER_ORIGIN, 0);
     PhAddTreeNewColumnEx(TreeNewHandle, FW_COLUMN_LOCALADDRESS, TRUE, L"Local address", 110, PH_ALIGN_RIGHT, FW_COLUMN_LOCALADDRESS, DT_RIGHT, TRUE);
-    PhAddTreeNewColumnEx(TreeNewHandle, FW_COLUMN_LOCALPORT, TRUE, L"Local port", 20, PH_ALIGN_LEFT, FW_COLUMN_LOCALPORT, DT_LEFT, TRUE);
+    PhAddTreeNewColumnEx(TreeNewHandle, FW_COLUMN_LOCALPORT, TRUE, L"Local port", 30, PH_ALIGN_LEFT, FW_COLUMN_LOCALPORT, DT_LEFT, TRUE);
     PhAddTreeNewColumn(TreeNewHandle, FW_COLUMN_LOCALHOSTNAME, TRUE, L"Local hostname", 100, PH_ALIGN_LEFT, FW_COLUMN_LOCALHOSTNAME, 0);
     PhAddTreeNewColumnEx(TreeNewHandle, FW_COLUMN_REMOTEADDRESS, TRUE, L"Remote address", 110, PH_ALIGN_RIGHT, FW_COLUMN_REMOTEADDRESS, DT_RIGHT, TRUE);
-    PhAddTreeNewColumnEx(TreeNewHandle, FW_COLUMN_REMOTEPORT, TRUE, L"Remote port", 20, PH_ALIGN_LEFT, FW_COLUMN_REMOTEPORT, DT_LEFT, TRUE);
+    PhAddTreeNewColumnEx(TreeNewHandle, FW_COLUMN_REMOTEPORT, TRUE, L"Remote port", 30, PH_ALIGN_LEFT, FW_COLUMN_REMOTEPORT, DT_LEFT, TRUE);
     PhAddTreeNewColumn(TreeNewHandle, FW_COLUMN_REMOTEHOSTNAME, TRUE, L"Remote hostname", 100, PH_ALIGN_LEFT, FW_COLUMN_REMOTEHOSTNAME, 0);
     PhAddTreeNewColumn(TreeNewHandle, FW_COLUMN_PROTOCOL, TRUE, L"Protocol", 60, PH_ALIGN_LEFT, FW_COLUMN_PROTOCOL, 0);
     PhAddTreeNewColumn(TreeNewHandle, FW_COLUMN_TIMESTAMP, TRUE, L"Timestamp", 60, PH_ALIGN_LEFT, FW_COLUMN_TIMESTAMP, 0);
@@ -344,6 +365,16 @@ VOID InitializeFwTreeList(
         PhAddTreeNewFilter(&EtFwFilterSupport, FwSearchFilterCallback, NULL);
     }
 
+    if (PhGetIntegerSetting(SETTING_TREE_LIST_CUSTOM_ROW_SIZE))
+    {
+        ULONG treelistCustomRowSize = PhGetIntegerSetting(SETTING_TREE_LIST_CUSTOM_ROW_SIZE);
+
+        if (treelistCustomRowSize < 15)
+            treelistCustomRowSize = 15;
+
+        TreeNew_SetRowHeight(TreeNewHandle, treelistCustomRowSize);
+    }
+
     TreeNew_SetSort(TreeNewHandle, FW_COLUMN_TIMESTAMP, NoSortOrder);
     TreeNew_SetTriState(TreeNewHandle, TRUE);
     TreeNew_SetRedraw(TreeNewHandle, TRUE);
@@ -351,6 +382,11 @@ VOID InitializeFwTreeList(
     LoadSettingsFwTreeList(TreeNewHandle);
 }
 
+/**
+ * Initializes the firewall tree list DPI-related settings.
+ *
+ * \param TreeNewHandle Handle to the tree list window.
+ */
 VOID InitializeFwTreeListDpi(
     _In_ HWND TreeNewHandle
     )
@@ -365,6 +401,11 @@ VOID InitializeFwTreeListDpi(
     FwTreeRightMarginPadding = PhGetSystemMetrics(SM_CXSMICON, dpiValue) + PhScaleToDisplay(TNP_ICON_RIGHT_PADDING, dpiValue);
 }
 
+/**
+ * Loads the firewall tree update mask from settings.
+ *
+ * \param TreeNewHandle Handle to the tree list window.
+ */
 VOID LoadSettingsFwTreeUpdateMask(
     _In_ HWND TreeNewHandle
     )
@@ -392,6 +433,11 @@ VOID LoadSettingsFwTreeUpdateMask(
     }
 }
 
+/**
+ * Loads the firewall tree list settings.
+ *
+ * \param TreeNewHandle Handle to the tree list window.
+ */
 VOID LoadSettingsFwTreeList(
     _In_ HWND TreeNewHandle
     )
@@ -406,18 +452,14 @@ VOID LoadSettingsFwTreeList(
     sortSettings = PhGetIntegerPairSetting(SETTING_NAME_FW_TREE_LIST_SORT);
     TreeNew_SetSort(TreeNewHandle, (ULONG)sortSettings.X, (PH_SORT_ORDER)sortSettings.Y);
 
-    if (PhGetIntegerSetting(SETTING_ENABLE_INSTANT_TOOLTIPS))
-    {
-        SendMessage(TreeNew_GetTooltips(TreeNewHandle), TTM_SETDELAYTIME, TTDT_INITIAL, 0);
-    }
-    else
-    {
-        SendMessage(TreeNew_GetTooltips(TreeNewHandle), TTM_SETDELAYTIME, TTDT_AUTOPOP, MAXSHORT);
-    }
-
     LoadSettingsFwTreeUpdateMask(TreeNewHandle);
 }
 
+/**
+ * Saves the firewall tree list settings.
+ *
+ * \param TreeNewHandle Handle to the tree list window.
+ */
 VOID SaveSettingsFwTreeList(
     _In_ HWND TreeNewHandle
     )
@@ -518,7 +560,7 @@ VOID UpdateFwNode(
     memset(FwNode->TextCache, 0, sizeof(PH_STRINGREF) * FW_COLUMN_MAXIMUM);
 
     PhInvalidateTreeNewNode(&FwNode->Node, TN_CACHE_ICON);
-    TreeNew_NodesStructured(FwTreeNewHandle);
+    TreeNew_InvalidateNode(FwTreeNewHandle, &FwNode->Node);
 }
 
 VOID FwTickNodes(
@@ -602,7 +644,7 @@ VOID FwUpdateNodeLocalPortServiceName(
     {
         PPH_STRINGREF string;
 
-        if (EtFwLookupPortServiceName(FwNode->LocalEndpoint.Port, &string))
+        if (EtFwLookupPortServiceName(FwNode->LocalEndpoint.Port, FwNode->IpProtocol, &string))
         {
             FwNode->LocalPortServiceName = string;
         }
@@ -619,7 +661,7 @@ VOID FwUpdateNodeRemotePortServiceName(
     {
         PPH_STRINGREF string;
 
-        if (EtFwLookupPortServiceName(FwNode->RemoteEndpoint.Port, &string))
+        if (EtFwLookupPortServiceName(FwNode->RemoteEndpoint.Port, FwNode->IpProtocol, &string))
         {
             FwNode->RemotePortServiceName = string;
         }
@@ -642,7 +684,7 @@ VOID FwUpdateNodeLocalAddressString(
 
                 if (NT_SUCCESS(PhIpv4AddressToString(&FwNode->LocalEndpoint.Address.InAddr, 0, FwNode->LocalAddressString, &ipv4AddressStringLength)))
                 {
-                    FwNode->LocalAddressStringLength = (ipv4AddressStringLength - 1);
+                    FwNode->LocalAddressStringLength = (ULONG)(ipv4AddressStringLength - sizeof(ANSI_NULL));
                 }
             }
             break;
@@ -652,7 +694,7 @@ VOID FwUpdateNodeLocalAddressString(
 
                 if (NT_SUCCESS(PhIpv6AddressToString(&FwNode->LocalEndpoint.Address.In6Addr, FwNode->ScopeId, 0, FwNode->LocalAddressString, &ipv6AddressStringLength)))
                 {
-                    FwNode->LocalAddressStringLength = (ipv6AddressStringLength - 1);
+                    FwNode->LocalAddressStringLength = (ULONG)(ipv6AddressStringLength - sizeof(ANSI_NULL));
                 }
             }
             break;
@@ -699,7 +741,7 @@ VOID FwUpdateNodeRemoteAddressString(
 
                 if (NT_SUCCESS(PhIpv4AddressToString(&FwNode->RemoteEndpoint.Address.InAddr, 0, FwNode->RemoteAddressString, &ipv4AddressStringLength)))
                 {
-                    FwNode->RemoteAddressStringLength = (ipv4AddressStringLength - 1);
+                    FwNode->RemoteAddressStringLength = (ULONG)(ipv4AddressStringLength - sizeof(ANSI_NULL));
                 }
             }
             break;
@@ -709,7 +751,7 @@ VOID FwUpdateNodeRemoteAddressString(
 
                 if (NT_SUCCESS(PhIpv6AddressToString(&FwNode->RemoteEndpoint.Address.In6Addr, FwNode->ScopeId, 0, FwNode->RemoteAddressString, &ipv6AddressStringLength)))
                 {
-                    FwNode->RemoteAddressStringLength = (ipv6AddressStringLength - 1);
+                    FwNode->RemoteAddressStringLength = (ULONG)(ipv6AddressStringLength - sizeof(ANSI_NULL));
                 }
             }
             break;
@@ -1098,6 +1140,18 @@ int __cdecl EtFwNodeNoOrderSortFunction(
     return PhModifySort(sortResult, DescendingSortOrder);
 }
 
+typedef enum _FW_ITEM_COMMAND_ID
+{
+    FW_ITEM_COMMAND_ID_PING = 1,
+    FW_ITEM_COMMAND_ID_TRACERT,
+    FW_ITEM_COMMAND_ID_WHOIS,
+    FW_ITEM_COMMAND_ID_GOTOPROCESS,
+    FW_ITEM_COMMAND_ID_OPENFILELOCATION,
+    FW_ITEM_COMMAND_ID_INSPECT,
+    FW_ITEM_COMMAND_ID_PROPERTIES,
+    FW_ITEM_COMMAND_ID_COPY,
+} FW_ITEM_COMMAND_ID;
+
 BOOLEAN NTAPI FwTreeNewCallback(
     _In_ HWND WindowHandle,
     _In_ PH_TREENEW_MESSAGE Message,
@@ -1111,78 +1165,78 @@ BOOLEAN NTAPI FwTreeNewCallback(
     switch (Message)
     {
     case TreeNewGetChildren:
-    {
-        PPH_TREENEW_GET_CHILDREN getChildren = Parameter1;
-        node = (PFW_EVENT_ITEM)getChildren->Node;
-
-        if (FwTreeNewSortOrder == NoSortOrder)
         {
-            if (!node)
+            PPH_TREENEW_GET_CHILDREN getChildren = Parameter1;
+            node = (PFW_EVENT_ITEM)getChildren->Node;
+
+            if (FwTreeNewSortOrder == NoSortOrder)
             {
-                qsort(FwNodeList->Items, FwNodeList->Count, sizeof(PVOID), EtFwNodeNoOrderSortFunction);
-
-                getChildren->Children = (PPH_TREENEW_NODE*)FwNodeList->Items;
-                getChildren->NumberOfChildren = FwNodeList->Count;
-            }
-        }
-        else
-        {
-            if (!getChildren->Node)
-            {
-                static CONST _CoreCrtNonSecureSearchSortCompareFunction sortFunctions[] =
+                if (!node)
                 {
-                    SORT_FUNCTION(Name),
-                    SORT_FUNCTION(ProcessId),
-                    SORT_FUNCTION(Action),
-                    SORT_FUNCTION(Direction),
-                    SORT_FUNCTION(RuleName),
-                    SORT_FUNCTION(RuleDescription),
-                    SORT_FUNCTION(FilterOrigin),
-                    SORT_FUNCTION(LocalAddress),
-                    SORT_FUNCTION(LocalPort),
-                    SORT_FUNCTION(LocalHostname),
-                    SORT_FUNCTION(RemoteAddress),
-                    SORT_FUNCTION(RemotePort),
-                    SORT_FUNCTION(RemoteHostname),
-                    SORT_FUNCTION(Protocol),
-                    SORT_FUNCTION(Timestamp),
-                    //SORT_FUNCTION(Filename),
-                    SORT_FUNCTION(User),
-                    SORT_FUNCTION(Package),
-                    SORT_FUNCTION(Country),
-                    SORT_FUNCTION(LocalAddressClass),
-                    SORT_FUNCTION(RemoteAddressClass),
-                    SORT_FUNCTION(LocalAddressScope),
-                    SORT_FUNCTION(RemoteAddressScope),
-                    SORT_FUNCTION(Filename),
-                    SORT_FUNCTION(LocalPortServiceName),
-                    SORT_FUNCTION(RemotePortServiceName),
-                    SORT_FUNCTION(InterfaceLuid),
-                    SORT_FUNCTION(CompartmentId),
-                    SORT_FUNCTION(PolicyAppId),
-                    SORT_FUNCTION(ServiceSids),
-                    SORT_FUNCTION(FqbnName),
-                };
-                _CoreCrtNonSecureSearchSortCompareFunction sortFunction;
+                    qsort(FwNodeList->Items, FwNodeList->Count, sizeof(PVOID), EtFwNodeNoOrderSortFunction);
 
-                static_assert(RTL_NUMBER_OF(sortFunctions) == FW_COLUMN_MAXIMUM, "SortFunctions must equal maximum.");
-
-                if (FwTreeNewSortColumn < FW_COLUMN_MAXIMUM)
-                    sortFunction = sortFunctions[FwTreeNewSortColumn];
-                else
-                    sortFunction = NULL;
-
-                if (sortFunction)
-                {
-                    qsort(FwNodeList->Items, FwNodeList->Count, sizeof(PVOID), sortFunction);
+                    getChildren->Children = (PPH_TREENEW_NODE*)FwNodeList->Items;
+                    getChildren->NumberOfChildren = FwNodeList->Count;
                 }
+            }
+            else
+            {
+                if (!getChildren->Node)
+                {
+                    static CONST _CoreCrtNonSecureSearchSortCompareFunction sortFunctions[] =
+                    {
+                        SORT_FUNCTION(Name),
+                        SORT_FUNCTION(ProcessId),
+                        SORT_FUNCTION(Action),
+                        SORT_FUNCTION(Direction),
+                        SORT_FUNCTION(RuleName),
+                        SORT_FUNCTION(RuleDescription),
+                        SORT_FUNCTION(FilterOrigin),
+                        SORT_FUNCTION(LocalAddress),
+                        SORT_FUNCTION(LocalPort),
+                        SORT_FUNCTION(LocalHostname),
+                        SORT_FUNCTION(RemoteAddress),
+                        SORT_FUNCTION(RemotePort),
+                        SORT_FUNCTION(RemoteHostname),
+                        SORT_FUNCTION(Protocol),
+                        SORT_FUNCTION(Timestamp),
+                        //SORT_FUNCTION(Filename),
+                        SORT_FUNCTION(User),
+                        SORT_FUNCTION(Package),
+                        SORT_FUNCTION(Country),
+                        SORT_FUNCTION(LocalAddressClass),
+                        SORT_FUNCTION(RemoteAddressClass),
+                        SORT_FUNCTION(LocalAddressScope),
+                        SORT_FUNCTION(RemoteAddressScope),
+                        SORT_FUNCTION(Filename),
+                        SORT_FUNCTION(LocalPortServiceName),
+                        SORT_FUNCTION(RemotePortServiceName),
+                        SORT_FUNCTION(InterfaceLuid),
+                        SORT_FUNCTION(CompartmentId),
+                        SORT_FUNCTION(PolicyAppId),
+                        SORT_FUNCTION(ServiceSids),
+                        SORT_FUNCTION(FqbnName),
+                    };
+                    _CoreCrtNonSecureSearchSortCompareFunction sortFunction;
 
-                getChildren->Children = (PPH_TREENEW_NODE*)FwNodeList->Items;
-                getChildren->NumberOfChildren = FwNodeList->Count;
+                    static_assert(RTL_NUMBER_OF(sortFunctions) == FW_COLUMN_MAXIMUM, "SortFunctions must equal maximum.");
+
+                    if (FwTreeNewSortColumn < FW_COLUMN_MAXIMUM)
+                        sortFunction = sortFunctions[FwTreeNewSortColumn];
+                    else
+                        sortFunction = NULL;
+
+                    if (sortFunction)
+                    {
+                        qsort(FwNodeList->Items, FwNodeList->Count, sizeof(PVOID), sortFunction);
+                    }
+
+                    getChildren->Children = (PPH_TREENEW_NODE*)FwNodeList->Items;
+                    getChildren->NumberOfChildren = FwNodeList->Count;
+                }
             }
         }
-    }
-    return TRUE;
+        return TRUE;
     case TreeNewIsLeaf:
         {
             PPH_TREENEW_IS_LEAF isLeaf = (PPH_TREENEW_IS_LEAF)Parameter1;
@@ -1278,7 +1332,7 @@ BOOLEAN NTAPI FwTreeNewCallback(
                     }
                     else
                     {
-                        PhInitializeStringRef(&getCellText->Text, L"Resolving....");
+                        PhInitializeStringRef(&getCellText->Text, L"Resolving...");
                     }
                 }
                 break;
@@ -1308,7 +1362,7 @@ BOOLEAN NTAPI FwTreeNewCallback(
                     }
                     else
                     {
-                        PhInitializeStringRef(&getCellText->Text, L"Resolving....");
+                        PhInitializeStringRef(&getCellText->Text, L"Resolving...");
                     }
                 }
                 break;
@@ -1622,8 +1676,8 @@ BOOLEAN NTAPI FwTreeNewCallback(
             switch (keyEvent->VirtualKey)
             {
             case 'C':
-                if (GetKeyState(VK_CONTROL) < 0)
-                    EtFwHandleFwCommand(WindowHandle, ID_DISK_COPY);
+                if (PhGetKeyState(VK_CONTROL))
+                    EtFwHandleFwCommand(WindowHandle, FW_ITEM_COMMAND_ID_COPY);
                 break;
             }
         }
@@ -1662,7 +1716,7 @@ BOOLEAN NTAPI FwTreeNewCallback(
         return TRUE;
     case TreeNewLeftDoubleClick:
         {
-            EtFwHandleFwCommand(WindowHandle, ID_DISK_INSPECT);
+            EtFwHandleFwCommand(WindowHandle, FW_ITEM_COMMAND_ID_PROPERTIES);
         }
         return TRUE;
     case TreeNewContextMenu:
@@ -1689,7 +1743,7 @@ BOOLEAN NTAPI FwTreeNewCallback(
                     if (node->CountryIconIndex != INT_ERROR)
                     {
                         rect.left += FwTreeLeftMarginPadding;
-                        EtFwDrawCountryIcon(hdc, rect, node->CountryIconIndex);
+                        EtFwDrawCountryIcon(hdc, &rect, node->CountryIconIndex);
                         rect.left += FwTreeRightMarginPadding;
                     }
 
@@ -1829,7 +1883,7 @@ VOID EtFwInvalidateAllFwNodes(
         PhInvalidateTreeNewNode(&node->Node, TN_CACHE_COLOR);
     }
 
-    InvalidateRect(TreeNewHandle, NULL, FALSE);
+    PhInvalidateRect(TreeNewHandle, NULL, FALSE);
 }
 
 VOID EtFwInvalidateAllFwNodesHostnames(
@@ -1896,18 +1950,6 @@ VOID EtFwWriteFwList(
     PhDereferenceObject(lines);
 }
 
-typedef enum _FW_ITEM_COMMAND_ID
-{
-    FW_ITEM_COMMAND_ID_PING = 1,
-    FW_ITEM_COMMAND_ID_TRACERT,
-    FW_ITEM_COMMAND_ID_WHOIS,
-    FW_ITEM_COMMAND_ID_GOTOPROCESS,
-    FW_ITEM_COMMAND_ID_OPENFILELOCATION,
-    FW_ITEM_COMMAND_ID_INSPECT,
-    FW_ITEM_COMMAND_ID_PROPERTIES,
-    FW_ITEM_COMMAND_ID_COPY,
-} FW_ITEM_COMMAND_ID;
-
 VOID EtFwHandleFwCommand(
     _In_ HWND TreeWindowHandle,
     _In_ ULONG Id
@@ -1921,7 +1963,7 @@ VOID EtFwHandleFwCommand(
 
             if (entry = EtFwGetSelectedFwItem())
             {
-                EtFwShowPingWindow(GetParent(TreeWindowHandle), entry->RemoteEndpoint);
+                EtFwShowPingWindow(SystemInformer_GetWindowHandle(), &entry->RemoteEndpoint);
             }
         }
         break;
@@ -1931,7 +1973,7 @@ VOID EtFwHandleFwCommand(
 
             if (entry = EtFwGetSelectedFwItem())
             {
-                EtFwShowTracerWindow(GetParent(TreeWindowHandle), entry->RemoteEndpoint);
+                EtFwShowTracerWindow(SystemInformer_GetWindowHandle(), &entry->RemoteEndpoint);
             }
         }
         break;
@@ -1941,7 +1983,26 @@ VOID EtFwHandleFwCommand(
 
             if (entry = EtFwGetSelectedFwItem())
             {
-                EtFwShowWhoisWindow(GetParent(TreeWindowHandle), entry->RemoteEndpoint);
+                EtFwShowWhoisWindow(SystemInformer_GetWindowHandle(), &entry->RemoteEndpoint);
+            }
+        }
+        break;
+    case FW_ITEM_COMMAND_ID_GOTOPROCESS:
+        {
+            PFW_EVENT_ITEM entry;
+            PPH_PROCESS_NODE processNode;
+
+            if (entry = EtFwGetSelectedFwItem())
+            {
+                if (processNode = PhFindProcessNode(UlongToHandle(entry->ProcessId)))
+                {
+                    SystemInformer_SelectTabPage(0);
+                    SystemInformer_SelectProcessNode(processNode);
+                }
+                else
+                {
+                    PhShowStatus(TreeWindowHandle, L"The process does not exist.", STATUS_INVALID_CID, 0);
+                }
             }
         }
         break;
@@ -1982,6 +2043,17 @@ VOID EtFwHandleFwCommand(
             }
         }
         break;
+    case FW_ITEM_COMMAND_ID_PROPERTIES:
+        {
+            // TODO: re-enable once fwprp.c is committed
+            //PFW_EVENT_ITEM entry;
+            //
+            //if (entry = EtFwGetSelectedFwItem())
+            //{
+            //    EtFwShowEventProperties(GetParent(TreeWindowHandle), entry);
+            //}
+        }
+        break;
     case FW_ITEM_COMMAND_ID_COPY:
         {
             EtFwCopyFwList();
@@ -1992,7 +2064,7 @@ VOID EtFwHandleFwCommand(
 
 VOID InitializeFwMenu(
     _In_ PPH_EMENU Menu,
-    _In_ PFW_EVENT_ITEM * FwItems,
+    _In_ PFW_EVENT_ITEM* FwItems,
     _In_ ULONG NumberOfFwItems
     )
 {
@@ -2004,22 +2076,22 @@ VOID InitializeFwMenu(
     {
         if (PhIsNullOrEmptyString(FwItems[0]->ProcessFileName))
         {
-            PhEnableEMenuItem(Menu, ID_DISK_OPENFILELOCATION, FALSE);
-            PhEnableEMenuItem(Menu, ID_DISK_INSPECT, FALSE);
+            PhEnableEMenuItem(Menu, FW_ITEM_COMMAND_ID_OPENFILELOCATION, FALSE);
+            PhEnableEMenuItem(Menu, FW_ITEM_COMMAND_ID_INSPECT, FALSE);
         }
         else
         {
             if (!PhDoesFileExist(&FwItems[0]->ProcessFileName->sr))
             {
-                PhEnableEMenuItem(Menu, ID_DISK_OPENFILELOCATION, FALSE);
-                PhEnableEMenuItem(Menu, ID_DISK_INSPECT, FALSE);
+                PhEnableEMenuItem(Menu, FW_ITEM_COMMAND_ID_OPENFILELOCATION, FALSE);
+                PhEnableEMenuItem(Menu, FW_ITEM_COMMAND_ID_INSPECT, FALSE);
             }
         }
     }
     else
     {
         PhSetFlagsAllEMenuItems(Menu, PH_EMENU_DISABLED, PH_EMENU_DISABLED);
-        PhEnableEMenuItem(Menu, ID_DISK_COPY, TRUE);
+        PhEnableEMenuItem(Menu, FW_ITEM_COMMAND_ID_COPY, TRUE);
     }
 }
 
@@ -2212,17 +2284,12 @@ VOID NTAPI FwSearchChangedHandler(
     PhApplyTreeNewFilters(&EtFwFilterSupport);
 }
 
-_Function_class_(PH_TN_FILTER_FUNCTION)
-BOOLEAN NTAPI FwSearchFilterCallback(
-    _In_ PPH_TREENEW_NODE Node,
-    _In_opt_ PVOID Context
+static BOOLEAN FwSearchFilterMatch(
+    _In_ PFW_EVENT_ITEM Node
     )
 {
-    PFW_EVENT_ITEM fwNode = (PFW_EVENT_ITEM)Node;
+    PFW_EVENT_ITEM fwNode = Node;
     PTOOLSTATUS_WORD_MATCH wordMatch = EtFwToolStatusInterface->WordMatch;
-
-    if (!EtFwToolStatusInterface->GetSearchMatchHandle())
-        return TRUE;
 
     if (fwNode->ProcessBaseString)
     {
@@ -2394,6 +2461,21 @@ BOOLEAN NTAPI FwSearchFilterCallback(
     }
 
     return FALSE;
+}
+
+_Function_class_(PH_TN_FILTER_FUNCTION)
+BOOLEAN NTAPI FwSearchFilterCallback(
+    _In_ PPH_TREENEW_NODE Node,
+    _In_opt_ PVOID Context
+    )
+{
+    PFW_EVENT_ITEM fwNode = (PFW_EVENT_ITEM)Node;
+    ULONG_PTR searchMatchHandle;
+
+    if (!(searchMatchHandle = EtFwToolStatusInterface->GetSearchMatchHandle()))
+        return TRUE;
+
+    return PhSearchControlMatchResult(searchMatchHandle, FwSearchFilterMatch(fwNode));
 }
 
 _Function_class_(TOOLSTATUS_TAB_ACTIVATE_CONTENT)

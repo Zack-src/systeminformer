@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2015-2016
- *     dmex    2017-2024
+ *     dmex    2017-2026
  *
  */
 
@@ -22,7 +22,11 @@
 
 EXTERN_C_START
 
+#ifdef __cplusplus
+#define PH_DECLARE_IMPORT(Name) decltype(&(Name)) Name##_Import(VOID)
+#else
 #define PH_DECLARE_IMPORT(Name) typeof(&(Name)) Name##_Import(VOID)
+#endif
 
 // Ntdll
 
@@ -41,6 +45,7 @@ PH_DECLARE_IMPORT(NtCompareObjects);
 PH_DECLARE_IMPORT(NtCreateTimer2);
 PH_DECLARE_IMPORT(NtMapViewOfSectionEx);
 PH_DECLARE_IMPORT(NtSetTimer2);
+PH_DECLARE_IMPORT(NtAlpcConnectPortEx);
 
 PH_DECLARE_IMPORT(NtSetInformationVirtualMemory);
 PH_DECLARE_IMPORT(LdrSystemDllInitBlock);
@@ -55,6 +60,13 @@ PH_DECLARE_IMPORT(RtlGetTokenNamedObjectPath);
 PH_DECLARE_IMPORT(RtlGetAppContainerNamedObjectPath);
 PH_DECLARE_IMPORT(RtlGetAppContainerSidType);
 PH_DECLARE_IMPORT(RtlGetAppContainerParent);
+PH_DECLARE_IMPORT(RtlLoadString);
+PH_DECLARE_IMPORT(RtlStringFromGUIDEx);
+PH_DECLARE_IMPORT(RtlInitializeCorrelationVector);
+PH_DECLARE_IMPORT(RtlIncrementCorrelationVector);
+PH_DECLARE_IMPORT(RtlExtendCorrelationVector);
+PH_DECLARE_IMPORT(RtlValidateCorrelationVector);
+
 
 PH_DECLARE_IMPORT(PssNtCaptureSnapshot);
 PH_DECLARE_IMPORT(PssNtQuerySnapshot);
@@ -96,6 +108,10 @@ PH_DECLARE_IMPORT(ConsoleControl);
 PH_DECLARE_IMPORT(GetCurrentInputMessageSource);
 PH_DECLARE_IMPORT(GetCIMSSM);
 PH_DECLARE_IMPORT(SetCoalescableTimer);
+
+// Win32u
+
+PH_DECLARE_IMPORT(NtGdiGetEntry);
 PH_DECLARE_IMPORT(NtUserBuildHwndList);
 
 // Xmllite

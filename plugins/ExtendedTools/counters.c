@@ -5,7 +5,7 @@
  *
  * Authors:
  *
- *     dmex    2019-2023
+ *     dmex    2019-2026
  *
  */
 
@@ -55,6 +55,8 @@ typedef struct _ET_GPU_PROCESS_COUNTER
     ULONGLONG SharedUsage;
     ULONGLONG DedicatedUsage;
     ULONGLONG CommitUsage;
+    ULONGLONG DedicatedCommitted;
+    ULONGLONG SharedCommitted;
 } ET_GPU_PROCESS_COUNTER, *PET_GPU_PROCESS_COUNTER;
 
 //{978C167D-4764-4D9C-9824-14747351DC81} - "GPU Engine"
@@ -80,8 +82,10 @@ DEFINE_GUID(GUID_GPU_ADAPTERMEMORY, 0xBE2139C7, 0xAB81, 0x424D, 0xB1, 0x07, 0xD8
 // [5] Shared Usage
 DEFINE_GUID(GUID_GPU_PROCESSMEMORY, 0xF802502B, 0x77B4, 0x4713, 0x81, 0xB3, 0x3B, 0xE0, 0x57, 0x59, 0xDA, 0x5D);
 #define ET_GPU_PROCESSMEMORY_TOTALCOMMITTED_INDEX 1
-#define ET_GPU_PROCESSMEMORY_DEDICATEDUSAGE_INDEX 4
-#define ET_GPU_PROCESSMEMORY_SHAREDUSAGE_INDEX 5
+#define ET_GPU_PROCESSMEMORY_DEDICATEDUSAGE_INDEX 2
+#define ET_GPU_PROCESSMEMORY_SHAREDUSAGE_INDEX 3
+#define ET_GPU_PROCESSMEMORY_DEDICATEDCOMMITTED_INDEX 4
+#define ET_GPU_PROCESSMEMORY_SHAREDCOMMITTED_INDEX 5
 
 //{F9ED01F5-8F3E-4956-973F-9F05BC96F489} - "GPU Non Local Adapter Memory"
 //{227419D5-F6D8-4FB7-85D6-2CAC1725E4A9} - "GPU Local Adapter Memory"
@@ -117,6 +121,8 @@ typedef struct _ET_GPU_PROCESS_PERFCOUNTER
     ULONGLONG SharedUsage;
     ULONGLONG DedicatedUsage;
     ULONGLONG CommitUsage;
+    ULONGLONG DedicatedCommitted;
+    ULONGLONG SharedCommitted;
 } ET_GPU_PROCESS_PERFCOUNTER, *PET_GPU_PROCESS_PERFCOUNTER;
 
 typedef struct _ET_GPU_ADAPTER_PERFCOUNTER
@@ -143,6 +149,8 @@ typedef struct _ET_GPU_PROCESSMEMORY_PERF_COUNTER
     ULONGLONG SharedUsage;
     ULONGLONG DedicatedUsage;
     ULONGLONG CommitUsage;
+    ULONGLONG DedicatedCommitted;
+    ULONGLONG SharedCommitted;
 } ET_GPU_PROCESSMEMORY_PERF_COUNTER, *PET_GPU_PROCESSMEMORY_PERF_COUNTER;
 
 typedef struct _ET_GPU_ADAPTER_PERF_COUNTER
@@ -655,6 +663,8 @@ PET_GPU_PROCESS_PERFCOUNTER EtPerfCounterAddOrUpdateGpuProcessCounters(
         entry->SharedUsage = CounterInstance.SharedUsage;
         entry->DedicatedUsage = CounterInstance.DedicatedUsage;
         entry->CommitUsage = CounterInstance.CommitUsage;
+        entry->DedicatedCommitted = CounterInstance.DedicatedCommitted;
+        entry->SharedCommitted = CounterInstance.SharedCommitted;
         return entry;
     }
     else
@@ -677,6 +687,8 @@ PET_GPU_PROCESS_PERFCOUNTER EtPerfCounterAddOrUpdateGpuProcessCounters(
             lookupEntry.SharedUsage = CounterInstance.SharedUsage;
             lookupEntry.DedicatedUsage = CounterInstance.DedicatedUsage;
             lookupEntry.CommitUsage = CounterInstance.CommitUsage;
+            lookupEntry.DedicatedCommitted = CounterInstance.DedicatedCommitted;
+            lookupEntry.SharedCommitted = CounterInstance.SharedCommitted;
 
             PhAddEntryHashtable(EtPerfCounterProcessInstanceHashTable, &lookupEntry);
         }
@@ -1039,6 +1051,8 @@ VOID EtPerfCounterGpuProcessUtilizationCounter(
         entry->SharedUsage = CounterInstance->SharedUsage;
         entry->DedicatedUsage = CounterInstance->DedicatedUsage;
         entry->CommitUsage = CounterInstance->CommitUsage;
+        entry->DedicatedCommitted = CounterInstance->DedicatedCommitted;
+        entry->SharedCommitted = CounterInstance->SharedCommitted;
     }
     else
     {
@@ -1050,6 +1064,8 @@ VOID EtPerfCounterGpuProcessUtilizationCounter(
         lookupEntry.SharedUsage = CounterInstance->SharedUsage;
         lookupEntry.DedicatedUsage = CounterInstance->DedicatedUsage;
         lookupEntry.CommitUsage = CounterInstance->CommitUsage;
+        lookupEntry.DedicatedCommitted = CounterInstance->DedicatedCommitted;
+        lookupEntry.SharedCommitted = CounterInstance->SharedCommitted;
 
         PhAddEntryHashtable(EtGpuProcessCounterHashTable, &lookupEntry);
     }
@@ -1659,6 +1675,12 @@ NTSTATUS EtpUpdatePerfCounterData(
                                     case ET_GPU_PROCESSMEMORY_SHAREDUSAGE_INDEX:
                                         gpuProcessCounters[j].SharedUsage = currentCounterData->Value;
                                         break;
+                                    case ET_GPU_PROCESSMEMORY_DEDICATEDCOMMITTED_INDEX:
+                                        gpuProcessCounters[j].DedicatedCommitted = currentCounterData->Value;
+                                        break;
+                                    case ET_GPU_PROCESSMEMORY_SHAREDCOMMITTED_INDEX:
+                                        gpuProcessCounters[j].SharedCommitted = currentCounterData->Value;
+                                        break;
                                     }
                                 }
                             }
@@ -1793,12 +1815,16 @@ BOOLEAN EtpLookupProcessGpuMemoryCounters(
     _In_opt_ HANDLE ProcessId,
     _Out_ PULONG64 SharedUsage,
     _Out_ PULONG64 DedicatedUsage,
-    _Out_ PULONG64 CommitUsage
+    _Out_ PULONG64 CommitUsage,
+    _Out_ PULONG64 DedicatedCommitted,
+    _Out_ PULONG64 SharedCommitted
     )
 {
     ULONG64 sharedUsage = 0;
     ULONG64 dedicatedUsage = 0;
     ULONG64 commitUsage = 0;
+    ULONG64 dedicatedCommitted = 0;
+    ULONG64 sharedCommitted = 0;
     ULONG enumerationKey;
     PET_GPU_PROCESS_COUNTER entry;
 
@@ -1821,15 +1847,19 @@ BOOLEAN EtpLookupProcessGpuMemoryCounters(
                 sharedUsage += entry->SharedUsage;
                 dedicatedUsage += entry->DedicatedUsage;
                 commitUsage += entry->CommitUsage;
+                dedicatedCommitted += entry->DedicatedCommitted;
+                sharedCommitted += entry->SharedCommitted;
             }
         }
     }
 
-    if (sharedUsage || dedicatedUsage || commitUsage)
+    if (sharedUsage || dedicatedUsage || commitUsage || dedicatedCommitted || sharedCommitted)
     {
         *SharedUsage = sharedUsage;
         *DedicatedUsage = dedicatedUsage;
         *CommitUsage = commitUsage;
+        *DedicatedCommitted = dedicatedCommitted;
+        *SharedCommitted = sharedCommitted;
         return TRUE;
     }
 
@@ -1984,12 +2014,96 @@ FLOAT EtLookupProcessGpuUtilization(
     return EtpLookupProcessGpuUtilization(EtpGpuAdapterList, ProcessId);
 }
 
+// EXTENDEDTOOLS_INTERFACE
+BOOLEAN EtLookupProcessGpuStatistics(
+    _In_ HANDLE ProcessId,
+    _Out_ PEXTENDEDTOOLS_PROCESS_GPU Statistics
+    )
+{
+    ULONG64 sharedUsage;
+    ULONG64 dedicatedUsage;
+    ULONG64 commitUsage;
+    ULONG64 dedicatedCommitted;
+    ULONG64 sharedCommitted;
+
+    if (!EtGpuEnabled)
+        return FALSE;
+
+    memset(Statistics, 0, sizeof(EXTENDEDTOOLS_PROCESS_GPU));
+
+    // Constant by the time we get here: the guard above returned already if it were not set, and
+    // reading the global again made it look as though this could still come back false.
+    Statistics->GpuEnabled = TRUE;
+    Statistics->PerformanceCountersEnabled = EtGpuD3DEnabled;
+    Statistics->Utilization = EtLookupProcessGpuUtilization(ProcessId);
+
+    if (EtLookupProcessGpuMemoryCounters(
+        ProcessId,
+        &sharedUsage,
+        &dedicatedUsage,
+        &commitUsage,
+        &dedicatedCommitted,
+        &sharedCommitted
+        ))
+    {
+        Statistics->SharedBytes = sharedUsage;
+        Statistics->DedicatedBytes = dedicatedUsage;
+        Statistics->CommitBytes = commitUsage;
+        Statistics->DedicatedCommittedBytes = dedicatedCommitted;
+        Statistics->SharedCommittedBytes = sharedCommitted;
+    }
+
+    return TRUE;
+}
+
+// EXTENDEDTOOLS_INTERFACE
+FLOAT EtLookupProcessGpuEngineUtilization(
+    _In_ HANDLE ProcessId,
+    _In_ LUID AdapterLuid,
+    _In_ ULONG EngineId
+    )
+{
+    FLOAT value = 0;
+    ULONG enumerationKey;
+    PET_GPU_ENGINE_COUNTER entry;
+
+    if (!EtGpuRunningTimeHashTable)
+        return 0;
+
+    PhAcquireQueuedLockShared(&EtGpuRunningTimeHashTableLock);
+
+    enumerationKey = 0;
+
+    while (PhEnumHashtable(EtGpuRunningTimeHashTable, (PVOID*)&entry, &enumerationKey))
+    {
+        if (
+            entry->ProcessId == HandleToUlong(ProcessId) &&
+            entry->AdapterLuid == AdapterLuid.LowPart &&
+            entry->EngineId == EngineId
+            )
+        {
+            value += entry->ValueF;
+        }
+    }
+
+    PhReleaseQueuedLockShared(&EtGpuRunningTimeHashTableLock);
+
+    value /= 100;
+
+    if (value > 1)
+        value = 1;
+
+    return value;
+}
+
 _Success_(return)
 BOOLEAN EtLookupProcessGpuMemoryCounters(
     _In_opt_ HANDLE ProcessId,
     _Out_ PULONG64 SharedUsage,
     _Out_ PULONG64 DedicatedUsage,
-    _Out_ PULONG64 CommitUsage
+    _Out_ PULONG64 CommitUsage,
+    _Out_ PULONG64 DedicatedCommitted,
+    _Out_ PULONG64 SharedCommitted
     )
 {
     return EtpLookupProcessGpuMemoryCounters(
@@ -1997,7 +2111,9 @@ BOOLEAN EtLookupProcessGpuMemoryCounters(
         ProcessId,
         SharedUsage,
         DedicatedUsage,
-        CommitUsage
+        CommitUsage,
+        DedicatedCommitted,
+        SharedCommitted
         );
 }
 
@@ -2041,7 +2157,9 @@ BOOLEAN EtLookupProcessNpuMemoryCounters(
     _In_opt_ HANDLE ProcessId,
     _Out_ PULONG64 SharedUsage,
     _Out_ PULONG64 DedicatedUsage,
-    _Out_ PULONG64 CommitUsage
+    _Out_ PULONG64 CommitUsage,
+    _Out_ PULONG64 DedicatedCommitted,
+    _Out_ PULONG64 SharedCommitted
     )
 {
     return EtpLookupProcessGpuMemoryCounters(
@@ -2049,7 +2167,9 @@ BOOLEAN EtLookupProcessNpuMemoryCounters(
         ProcessId,
         SharedUsage,
         DedicatedUsage,
-        CommitUsage
+        CommitUsage,
+        DedicatedCommitted,
+        SharedCommitted
         );
 }
 

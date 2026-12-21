@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) 2022 Winsider Seminars & Solutions, Inc.  All rights reserved.
  *
  * This file is part of System Informer.
@@ -17,6 +17,11 @@ namespace CustomBuildTool
     /// </summary>
     internal static class AzureClient
     {
+        /// <summary>
+        /// The Azure Key Vault REST API version used for all vault requests.
+        /// </summary>
+        internal const string ApiVersion = "2025-07-01";
+
         /// <summary>
         /// Provides a thread-safe cache for storing Azure client certificates indexed by their identifier.
         /// </summary>
@@ -49,11 +54,10 @@ namespace CustomBuildTool
         {
             try
             {
-                HttpRequestMessage requestMessage = new HttpRequestMessage(HttpMethod.Get, 
-                    $"https://{VaultName}.vault.azure.net/certificates/{CertName}?api-version=2025-07-01");
+                using HttpRequestMessage requestMessage = new HttpRequestMessage(HttpMethod.Get, $"https://{VaultName}.vault.azure.net/certificates/{CertName}?api-version={ApiVersion}");
                 requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AccessToken);
 
-                using var responseMessage = await HttpClient.SendAsync(requestMessage, CancellationToken);
+                using var responseMessage = await BuildHttpClient.SendWithRetry(HttpClient, requestMessage, CancellationToken);
                 if (!responseMessage.IsSuccessStatusCode)
                 {
                     Program.PrintColorMessage($"Failed to fetch certificate from Key Vault: {(int)responseMessage.StatusCode} {responseMessage.ReasonPhrase}", ConsoleColor.Red);
@@ -61,16 +65,10 @@ namespace CustomBuildTool
                 }
 
                 var jsonResponseStream = await responseMessage.Content.ReadAsStreamAsync(CancellationToken);
-                if (jsonResponseStream == null)
-                {
-                    Program.PrintColorMessage($"Failed to fetch json response from Key Vault", ConsoleColor.Red);
-                    return null;            
-                }
-
                 var keyVaultCertificateResponse = await JsonSerializer.DeserializeAsync(jsonResponseStream, AzureJsonContext.Default.KeyVaultCertificateResponse, CancellationToken);
                 var keyVaultCertificate = new KeyVaultCertificate();
 
-                if (!string.IsNullOrEmpty(keyVaultCertificateResponse?.CertificateString))
+                if (!string.IsNullOrWhiteSpace(keyVaultCertificateResponse?.CertificateString))
                 {
                     keyVaultCertificate.CertificateBuffer = Convert.FromBase64String(keyVaultCertificateResponse.CertificateString);
                 }
@@ -107,21 +105,17 @@ namespace CustomBuildTool
         /// - AZURE_TENANT_ID: Azure tenant ID
         /// - AZURE_CLIENT_ID: Application client ID
         /// - AZURE_CLIENT_SECRET: Client secret (for secret-based auth)
-        /// - AZURE_CLIENT_CERTIFICATE_PATH: Path to certificate file (for cert-based auth)
+        /// - AZURE_CLIENT_CERTIFICATE_PATH: Path to a certificate file (for cert-based auth)
         /// - KEYVAULT_NAME: Name of the Key Vault
-        /// - CERT_NAME: Name of the certificate in the vault
-        /// 
-        /// Certificates are cached to avoid repeated Key Vault requests.
+        /// - CERT_NAME: Name of the certificate in the vault. Certificates are cached to avoid repeated Key Vault requests.
         /// </remarks>
         public static async Task<bool> StartAzureClient(CancellationToken CancellationToken = default)
         {
             string tenantId = Environment.GetEnvironmentVariable("AZURE_TENANT_ID");
             string clientId = Environment.GetEnvironmentVariable("AZURE_CLIENT_ID");
-            string clientSecret = Environment.GetEnvironmentVariable("AZURE_CLIENT_SECRET");
             string clientCertPath = Environment.GetEnvironmentVariable("AZURE_CLIENT_CERTIFICATE_PATH");
             string vaultName = Environment.GetEnvironmentVariable("KEYVAULT_NAME");
             string certName = Environment.GetEnvironmentVariable("CERT_NAME");
-
             string cacheKey = MakeCacheKey(vaultName, certName, tenantId, clientId);
 
             if (AzureClientCertificateCache.TryGetValue(cacheKey, out var cachedCertificate) && cachedCertificate != null)
@@ -130,96 +124,102 @@ namespace CustomBuildTool
                 return true;
             }
 
-            using var httpClient = BuildHttpClient.CreateHttpClient();
+            bool hasClientSecret = Win32.GetEnvironmentVariableSecure("AZURE_CLIENT_SECRET", out SecureBuffer clientSecret);
 
-            var accessToken = await GetAccessTokenWithRetry(
-                httpClient,
-                tenantId,
-                clientId,
-                clientSecret,
-                clientCertPath,
-                MaxRetries: 5,
-                InitialDelayMs: 500,
-                CancellationToken: CancellationToken
-                );
-
-            if (string.IsNullOrEmpty(accessToken))
+            if (!hasClientSecret && string.IsNullOrWhiteSpace(clientCertPath))
             {
-                Program.PrintColorMessage("Failed to acquire access token.", ConsoleColor.Red);
+                Program.PrintColorMessage("Neither AZURE_CLIENT_SECRET nor AZURE_CLIENT_CERTIFICATE_PATH is set.", ConsoleColor.Red);
                 return false;
             }
-
-            using HttpRequestMessage requestMessage = new HttpRequestMessage(
-                HttpMethod.Get, 
-                $"https://{vaultName}.vault.azure.net/secrets/{certName}?api-version=2025-07-01"
-                );
-            requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-
-            using HttpResponseMessage responseMessage = await httpClient.SendAsync(requestMessage, CancellationToken);
             
-            if (!responseMessage.IsSuccessStatusCode)
+            using (clientSecret)
             {
-                Program.PrintColorMessage($"Key Vault error: {(int)responseMessage.StatusCode} {responseMessage.ReasonPhrase}", ConsoleColor.Red);
-                return false;
-            }
+                using var httpClient = BuildHttpClient.CreateHttpClient();
+                ReadOnlySpan<char> clientSecretSpan = hasClientSecret ? clientSecret.Span : ReadOnlySpan<char>.Empty;
 
-            var jsonResponseStream = await responseMessage.Content.ReadAsStreamAsync(CancellationToken);
-            var secretResponse = await JsonSerializer.DeserializeAsync(jsonResponseStream, AzureJsonContext.Default.SecretResponse, CancellationToken);
-            
-            if (string.IsNullOrWhiteSpace(secretResponse.Value))
-            {
-                Console.WriteLine("Secret response is null or missing 'value'.");
-                return false;
-            }
+                var accessToken = GetAccessTokenWithRetry(
+                    httpClient,
+                    tenantId,
+                    clientId,
+                    clientSecretSpan,
+                    clientCertPath,
+                    CancellationToken
+                    );
 
-            var secretValue = secretResponse.Value;
-
-            if (string.IsNullOrWhiteSpace(secretValue))
-            {
-                Console.WriteLine("Secret response missing 'value'.");
-                return false;
-            }
-
-            X509Certificate2 inMemoryCertificate = null;
-
-            if (secretValue.TrimStart().StartsWith("-----BEGIN", StringComparison.OrdinalIgnoreCase))
-            {
-                try
+                if (string.IsNullOrWhiteSpace(accessToken))
                 {
-                    inMemoryCertificate = CreateCertificateFromPem(secretValue);
-                }
-                catch (Exception exception)
-                {
-                    Program.PrintColorMessage($"Failed to parse PEM secret: {exception.Message}", ConsoleColor.Red);
+                    Program.PrintColorMessage("Failed to acquire access token.", ConsoleColor.Red);
                     return false;
                 }
-            }
-            else
-            {
-                try
-                {
-                    byte[] certificateBytes = Convert.FromBase64String(secretValue);
 
-                    inMemoryCertificate = X509CertificateLoader.LoadCertificate(certificateBytes);
-                }
-                catch (Exception exception)
+                using HttpRequestMessage requestMessage = new HttpRequestMessage(HttpMethod.Get, $"https://{vaultName}.vault.azure.net/secrets/{certName}?api-version={ApiVersion}");
+                requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+                using HttpResponseMessage responseMessage = await BuildHttpClient.SendWithRetry(httpClient, requestMessage, CancellationToken);
+
+                if (!responseMessage.IsSuccessStatusCode)
                 {
-                    Program.PrintColorMessage($"Failed to parse PFX secret: {exception.Message}", ConsoleColor.Red);
+                    Program.PrintErrorMessage($"Key Vault request failed: {(int)responseMessage.StatusCode} {responseMessage.ReasonPhrase}");
                     return false;
                 }
+
+                var jsonResponseStream = await responseMessage.Content.ReadAsStreamAsync(CancellationToken);
+                var secretResponse = await JsonSerializer.DeserializeAsync(jsonResponseStream, AzureJsonContext.Default.SecretResponse, CancellationToken);
+
+                if (string.IsNullOrWhiteSpace(secretResponse.Value))
+                {
+                    Console.WriteLine("Secret response is null or missing 'value'.");
+                    return false;
+                }
+
+                var secretValue = secretResponse.Value;
+
+                if (string.IsNullOrWhiteSpace(secretValue))
+                {
+                    Console.WriteLine("Secret response missing 'value'.");
+                    return false;
+                }
+
+                X509Certificate2 inMemoryCertificate;
+
+                if (secretValue.TrimStart().StartsWith("-----BEGIN", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        inMemoryCertificate = CreateCertificateFromPem(secretValue);
+                    }
+                    catch (Exception exception)
+                    {
+                        Program.PrintColorMessage($"Failed to parse PEM secret: {exception.Message}", ConsoleColor.Red);
+                        return false;
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        byte[] certificateBytes = Convert.FromBase64String(secretValue);
+
+                        inMemoryCertificate = X509CertificateLoader.LoadCertificate(certificateBytes);
+                    }
+                    catch (Exception exception)
+                    {
+                        Program.PrintColorMessage($"Failed to parse PFX secret: {exception.Message}", ConsoleColor.Red);
+                        return false;
+                    }
+                }
+
+                if (inMemoryCertificate == null)
+                {
+                    Program.PrintColorMessage("Certificate could not be created in memory.", ConsoleColor.Red);
+                    return false;
+                }
+
+                AzureClientCertificateCache[cacheKey] = inMemoryCertificate;
+
+                Program.PrintColorMessage($"Loaded certificate in-memory: {inMemoryCertificate.Subject} | Thumbprint: {inMemoryCertificate.Thumbprint} | HasPrivateKey: {inMemoryCertificate.HasPrivateKey}", ConsoleColor.Green);
+
+                return true;
             }
-
-            if (inMemoryCertificate == null)
-            {
-                Program.PrintColorMessage("Certificate could not be created in memory.", ConsoleColor.Red);
-                return false;
-            }
-
-            AzureClientCertificateCache[cacheKey] = inMemoryCertificate;
-
-            Program.PrintColorMessage($"Loaded certificate in-memory: {inMemoryCertificate.Subject} | Thumbprint: {inMemoryCertificate.Thumbprint} | HasPrivateKey: {inMemoryCertificate.HasPrivateKey}", ConsoleColor.Green);
-
-            return true;
         }
 
         /// <summary>
@@ -241,14 +241,14 @@ namespace CustomBuildTool
         /// Uses SHA256 hash algorithm and RSA signatures.
         /// Requires a valid cached certificate from StartAzureClient().
         /// </remarks>
-        public static async Task<bool> SignFiles(
+        public static bool SignFiles(
             string TargetPath,
             string TimeStampServer,
             string AzureCertName,
             string AzureVaultName,
             string TenantGuid,
             string ClientGuid,
-            string ClientSecret,
+            ReadOnlySpan<char> ClientSecret,
             string SignatureDescription = null,
             string SignatureDescriptionUrl = null,
             CancellationToken CancellationToken = default
@@ -267,33 +267,31 @@ namespace CustomBuildTool
                 var certificateAzureVaultServer = new Uri($"https://{AzureVaultName}.vault.azure.net/");
                 var certificateTimeStampServer = new TimeStampConfiguration(TimeStampServer, TimeStampType.RFC3161);
                 using var httpClientForKeyVault = BuildHttpClient.CreateHttpClient();
-                X509Certificate2 vaultPublicCert = null;
-                Uri keyIdUri = null;
+                X509Certificate2 vaultPublicCert;
+                Uri keyIdUri;
 
-                string vaultAccessToken = await GetAccessTokenWithRetry(
+                string vaultAccessToken = GetAccessTokenWithRetry(
                     httpClientForKeyVault,
-                    TenantGuid, 
-                    ClientGuid, 
+                    TenantGuid,
+                    ClientGuid,
                     ClientSecret,
                     null,  // No certificate path in this context
-                    MaxRetries: 5, 
-                    InitialDelayMs: 500, 
                     CancellationToken: CancellationToken
                     );
 
-                if (string.IsNullOrEmpty(vaultAccessToken))
+                if (string.IsNullOrWhiteSpace(vaultAccessToken))
                 {
                     Program.PrintColorMessage("Failed to acquire access token for Key Vault.", ConsoleColor.Red);
                     return false;
                 }
 
-                var keyVaultCertificateResponse = await GetKeyVaultCertificate(
-                    httpClientForKeyVault, 
-                    AzureVaultName, 
-                    AzureCertName, 
-                    vaultAccessToken, 
+                var keyVaultCertificateResponse = GetKeyVaultCertificate(
+                    httpClientForKeyVault,
+                    AzureVaultName,
+                    AzureCertName,
+                    vaultAccessToken,
                     CancellationToken
-                    );
+                    ).GetAwaiter().GetResult();
 
                 if (keyVaultCertificateResponse?.CertificateBuffer != null && keyVaultCertificateResponse.CertificateBuffer.Length > 0)
                 {
@@ -329,18 +327,17 @@ namespace CustomBuildTool
 
                 using (var azureCertificateRsa = RSAFactory.Create(accessTokenForKeyVault, keyIdUri, vaultPublicCert))
                 using (var authenticodeKeyVaultSigner = new AuthenticodeKeyVaultSigner(
-                    azureCertificateRsa, 
-                    vaultPublicCert, 
-                    HashAlgorithmName.SHA256, 
-                    certificateTimeStampServer,
-                    null
+                    azureCertificateRsa,
+                    vaultPublicCert,
+                    HashAlgorithmName.SHA256,
+                    certificateTimeStampServer
                     ))
                 {
                     if (Directory.Exists(TargetPath))
                     {
-                        var fileList = Utils.EnumerateDirectory(TargetPath, [".exe", ".dll"], ["ksi.dll"]);
+                        var fileList = Utils.EnumerateDirectory(TargetPath, [".exe", ".dll"], ["ksi.dll"]).ToList();
 
-                        if (fileList == null || fileList.Count() == 0)
+                        if (fileList.Count == 0)
                         {
                             Program.PrintColorMessage($"No files found to sign.", ConsoleColor.Red);
                         }
@@ -354,8 +351,8 @@ namespace CustomBuildTool
                                 try
                                 {
                                     var result = authenticodeKeyVaultSigner.SignFile(
-                                        fileName, 
-                                        SignatureDescription, 
+                                        fileName,
+                                        SignatureDescription,
                                         SignatureDescriptionUrl);
 
                                     if (result == HRESULT.S_OK)
@@ -370,33 +367,33 @@ namespace CustomBuildTool
                                 }
                                 catch (Exception exception)
                                 {
-                                    Program.PrintColorMessage($"[ERROR] Signing '{fileName}': {exception.Message}", ConsoleColor.Red);
+                                    Program.PrintErrorMessage($"Signing '{fileName}': {exception.Message}");
                                 }
                             }
 
-                            Program.PrintColorMessage($"Signing complete. {successCount}/{fileList.Count()} files signed.", ConsoleColor.DarkGray);
+                            Program.PrintColorMessage($"Signing complete. {successCount}/{fileList.Count} files signed.", ConsoleColor.DarkGray);
                         }
                     }
                     else if (File.Exists(TargetPath))
                     {
                         var result = authenticodeKeyVaultSigner.SignFile(
-                            TargetPath, 
-                            SignatureDescription, 
+                            TargetPath,
+                            SignatureDescription,
                             SignatureDescriptionUrl);
 
                         if (result == HRESULT.COR_E_BADIMAGEFORMAT)
                         {
-                            Program.PrintColorMessage($"[ERROR] The AppxManifest.xml publisher CN does not match the certificate: ({result}) {TargetPath}", ConsoleColor.Red);
+                            Program.PrintErrorMessage($"The AppxManifest.xml publisher CN does not match the certificate: ({result}) {TargetPath}");
                             return false;
                         }
                         else if (result == HRESULT.TRUST_E_SUBJECT_FORM_UNKNOWN)
                         {
-                            Program.PrintColorMessage($"[ERROR] File content not supported: ({result}) {TargetPath}", ConsoleColor.Red);
+                            Program.PrintErrorMessage($"File content not supported: ({result}) {TargetPath}");
                             return false;
                         }
                         else if (result != HRESULT.S_OK)
                         {
-                            Program.PrintColorMessage($"[ERROR] ({result}) {TargetPath}", ConsoleColor.Red);
+                            Program.PrintErrorMessage($"({result}) {TargetPath}");
                             return false;
                         }
 
@@ -411,7 +408,7 @@ namespace CustomBuildTool
             }
             catch (Exception exception)
             {
-                Program.PrintColorMessage($"[ERROR] {exception}", ConsoleColor.Red);
+                Program.PrintErrorMessage(exception);
                 return false;
             }
 
@@ -426,28 +423,24 @@ namespace CustomBuildTool
         /// <param name="TenantId">The Azure tenant ID.</param>
         /// <param name="ClientId">The Azure client (application) ID.</param>
         /// <param name="ClientSecret">The client secret for secret-based authentication (optional).</param>
-        /// <param name="ClientCertificatePath">Path to certificate file for certificate-based authentication (optional).</param>
-        /// <param name="MaxRetries">Maximum number of retry attempts (default: 5).</param>
-        /// <param name="InitialDelayMs">Initial delay in milliseconds before retrying (default: 500ms).</param>
+        /// <param name="ClientCertificatePath">Path to the certificate file for certificate-based authentication (optional).</param>
         /// <param name="CancellationToken">Cancellation token to cancel the operation.</param>
         /// <returns>The access token string, or empty string if authentication fails.</returns>
         /// <remarks>
         /// Certificate-based authentication takes priority if both ClientSecret and ClientCertificatePath are provided.
         /// At least one authentication method must be specified.
         /// </remarks>
-        private static async Task<string> GetAccessTokenWithRetry(
+        private static string GetAccessTokenWithRetry(
             HttpClient HttpClient,
             string TenantId,
             string ClientId,
-            string ClientSecret,
+            ReadOnlySpan<char> ClientSecret,
             string ClientCertificatePath,
-            int MaxRetries = 5,
-            int InitialDelayMs = 500,
             CancellationToken CancellationToken = default)
         {
             // Determine authentication method
             bool useCertificate = !string.IsNullOrWhiteSpace(ClientCertificatePath);
-            bool useSecret = !string.IsNullOrWhiteSpace(ClientSecret);
+            bool useSecret = !ClientSecret.IsEmpty;
 
             if (!useCertificate && !useSecret)
             {
@@ -458,30 +451,25 @@ namespace CustomBuildTool
             if (useCertificate && useSecret)
             {
                 Program.PrintColorMessage("Both AZURE_CLIENT_SECRET and AZURE_CLIENT_CERTIFICATE_PATH are set. Using certificate authentication.", ConsoleColor.Yellow);
-                useSecret = false;
             }
 
             if (useCertificate)
             {
-                return await GetAccessTokenWithCertificate(
+                return GetAccessTokenWithCertificate(
                     HttpClient,
                     TenantId,
                     ClientId,
                     ClientCertificatePath,
-                    MaxRetries,
-                    InitialDelayMs,
                     CancellationToken
-                    );
+                    ).GetAwaiter().GetResult();
             }
             else
             {
-                return await GetAccessTokenWithSecret(
+                return GetAccessTokenWithSecret(
                     HttpClient,
                     TenantId,
                     ClientId,
                     ClientSecret,
-                    MaxRetries,
-                    InitialDelayMs,
                     CancellationToken
                     );
             }
@@ -494,8 +482,6 @@ namespace CustomBuildTool
         /// <param name="TenantId">The Azure tenant ID.</param>
         /// <param name="ClientId">The Azure client (application) ID.</param>
         /// <param name="ClientSecret">The client secret for authentication.</param>
-        /// <param name="MaxRetries">Maximum number of retry attempts (default: 5).</param>
-        /// <param name="InitialDelayMs">Initial delay in milliseconds before retrying (default: 500ms).</param>
         /// <param name="CancellationToken">Cancellation token to cancel the operation.</param>
         /// <returns>The access token string, or empty string if authentication fails.</returns>
         /// <remarks>
@@ -503,20 +489,22 @@ namespace CustomBuildTool
         /// Implements exponential backoff with jitter for retries.
         /// Securely handles the client secret by zeroing memory after use.
         /// </remarks>
-        private static async Task<string> GetAccessTokenWithSecret(
+        private static string GetAccessTokenWithSecret(
             HttpClient HttpClient,
             string TenantId,
             string ClientId,
-            string ClientSecret,
-            int MaxRetries = 5,
-            int InitialDelayMs = 500,
+            ReadOnlySpan<char> ClientSecret,
             CancellationToken CancellationToken = default)
         {
             byte[] bodyBytes = null;
             try
             {
                 // Build body directly as bytes to minimize secret exposure in string form
-                int maxLen = Encoding.UTF8.GetMaxByteCount(ClientId.Length + ClientSecret.Length + 128);
+                int maxLen = checked(
+                    Utils.GetFormUrlEncodedMaxByteCount(ClientId.Length) +
+                    Utils.GetFormUrlEncodedMaxByteCount(ClientSecret.Length) +
+                    128
+                    );
                 byte[] buffer = ArrayPool<byte>.Shared.Rent(maxLen);
                 try
                 {
@@ -526,13 +514,13 @@ namespace CustomBuildTool
                     ReadOnlySpan<byte> clientIdPrefix = "client_id="u8;
                     clientIdPrefix.CopyTo(span[written..]);
                     written += clientIdPrefix.Length;
-                    written += Encoding.UTF8.GetBytes(Uri.EscapeDataString(ClientId), span[written..]);
+                    written += Utils.WriteFormUrlEncoded(ClientId, span[written..]);
                     span[written++] = (byte)'&';
 
                     ReadOnlySpan<byte> scopePrefix = "scope=https%3A%2F%2Fvault.azure.net%2F.default&client_secret="u8;
                     scopePrefix.CopyTo(span[written..]);
                     written += scopePrefix.Length;
-                    written += Encoding.UTF8.GetBytes(Uri.EscapeDataString(ClientSecret), span[written..]);
+                    written += Utils.WriteFormUrlEncoded(ClientSecret, span[written..]);
                     span[written++] = (byte)'&';
 
                     ReadOnlySpan<byte> grantPrefix = "grant_type=client_credentials"u8;
@@ -546,87 +534,23 @@ namespace CustomBuildTool
                     ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
                 }
 
-                int currentAttempt = 0;
-                int delayMs = InitialDelayMs;
+                using var tokenBody = new ByteArrayContent(bodyBytes);
+                tokenBody.Headers.ContentType = new MediaTypeHeaderValue("application/x-www-form-urlencoded");
+                
+                using var request = new HttpRequestMessage(HttpMethod.Post, $"https://login.microsoftonline.com/{TenantId}/oauth2/v2.0/token");
+                request.Content = tokenBody;
 
-                while (true)
-                {
-                    currentAttempt++;
+                using var responseMessage = BuildHttpClient.SendWithRetry(HttpClient, request, CancellationToken).GetAwaiter().GetResult();
+                using var jsonResponseStream = responseMessage.Content.ReadAsStreamAsync(CancellationToken).GetAwaiter().GetResult();
+                var tokenResponse = JsonSerializer.DeserializeAsync(jsonResponseStream, AzureJsonContext.Default.TokenResponse, CancellationToken).GetAwaiter().GetResult();
 
-                    try
-                    {
-                        using var tokenBody = new ByteArrayContent(bodyBytes);
-                        tokenBody.Headers.ContentType = new MediaTypeHeaderValue("application/x-www-form-urlencoded");
-
-                        using HttpResponseMessage responseMessage = await HttpClient.PostAsync(
-                            $"https://login.microsoftonline.com/{TenantId}/oauth2/v2.0/token",
-                            tokenBody,
-                            CancellationToken
-                            );
-
-                        if (responseMessage.IsSuccessStatusCode)
-                        {
-                            var jsonResponseStream = await responseMessage.Content.ReadAsStreamAsync(CancellationToken);
-                            var tokenResponse = await JsonSerializer.DeserializeAsync(jsonResponseStream, AzureJsonContext.Default.TokenResponse, CancellationToken);
-
-                            if (tokenResponse.AccessToken == null)
-                            {
-                                Program.PrintColorMessage("Token response is null or missing 'access_token'.", ConsoleColor.Red);
-                                return string.Empty;
-                            }
-
-                            if (!string.IsNullOrWhiteSpace(tokenResponse.AccessToken))
-                                return tokenResponse.AccessToken;
-
-                            Program.PrintColorMessage("Token response missing 'access_token'.", ConsoleColor.Red);
-                            return string.Empty;
-                        }
-
-                        if (ShouldRetry(responseMessage.StatusCode))
-                        {
-                            if (currentAttempt > MaxRetries)
-                            {
-                                Program.PrintColorMessage($"Token fetch failed after {MaxRetries} retries. Last status: {(int)responseMessage.StatusCode} {responseMessage.ReasonPhrase}", ConsoleColor.Red);
-                                return string.Empty;
-                            }
-
-                            var retryAfterDelay = GetRetryAfterMs(responseMessage);
-                            delayMs = retryAfterDelay ?? ApplyJitter(delayMs);
-                            await Task.Delay(delayMs, CancellationToken);
-                            delayMs = Math.Min(delayMs * 2, 15000);
-                            continue;
-                        }
-                        else
-                        {
-                            var errorBodyText = await responseMessage.Content.ReadAsStringAsync(CancellationToken);
-                            Program.PrintColorMessage($"Non-retryable token error: {(int)responseMessage.StatusCode} {responseMessage.ReasonPhrase}", ConsoleColor.Red);
-                            Program.PrintColorMessage(errorBodyText, ConsoleColor.DarkGray);
-                            return string.Empty;
-                        }
-                    }
-                    catch (HttpRequestException httpRequestException) when (currentAttempt <= MaxRetries)
-                    {
-                        int waitDelay = ApplyJitter(delayMs);
-                        Program.PrintColorMessage($"Network error on token fetch (attempt {currentAttempt}/{MaxRetries}): {httpRequestException.Message}. Retrying in {waitDelay} ms...", ConsoleColor.Yellow);
-                        await Task.Delay(waitDelay, CancellationToken);
-                        delayMs = Math.Min(delayMs * 2, 15000);
-                        continue;
-                    }
-                    catch (TaskCanceledException) when (!CancellationToken.IsCancellationRequested && currentAttempt <= MaxRetries)
-                    {
-                        int waitDelay = ApplyJitter(delayMs);
-                        Program.PrintColorMessage($"Timeout on token fetch (attempt {currentAttempt}/{MaxRetries}). Retrying in {waitDelay} ms...", ConsoleColor.Yellow);
-                        await Task.Delay(waitDelay, CancellationToken);
-                        delayMs = Math.Min(delayMs * 2, 15000);
-                        continue;
-                    }
-                }
+                return tokenResponse.AccessToken ?? string.Empty;
             }
             finally
             {
                 if (bodyBytes != null)
                 {
-                    System.Security.Cryptography.CryptographicOperations.ZeroMemory(bodyBytes);
+                    CryptographicOperations.ZeroMemory(bodyBytes);
                 }
             }
         }
@@ -638,8 +562,6 @@ namespace CustomBuildTool
         /// <param name="TenantId">The Azure tenant ID.</param>
         /// <param name="ClientId">The Azure client (application) ID.</param>
         /// <param name="ClientCertificatePath">Path to the certificate file (.pem, .pfx, or .p12).</param>
-        /// <param name="MaxRetries">Maximum number of retry attempts (default: 5).</param>
-        /// <param name="InitialDelayMs">Initial delay in milliseconds before retrying (default: 500ms).</param>
         /// <param name="CancellationToken">Cancellation token to cancel the operation.</param>
         /// <returns>The access token string, or empty string if authentication fails.</returns>
         /// <remarks>
@@ -654,8 +576,6 @@ namespace CustomBuildTool
             string TenantId,
             string ClientId,
             string ClientCertificatePath,
-            int MaxRetries = 5,
-            int InitialDelayMs = 500,
             CancellationToken CancellationToken = default)
         {
             X509Certificate2 clientCertificate = null;
@@ -679,21 +599,23 @@ namespace CustomBuildTool
                         clientCertificate = CreateCertificateFromPem(pemContent);
                     }
                     else if (
-                        fileExtension.Equals(".pfx", StringComparison.OrdinalIgnoreCase) || 
+                        fileExtension.Equals(".pfx", StringComparison.OrdinalIgnoreCase) ||
                         fileExtension.Equals(".p12", StringComparison.OrdinalIgnoreCase)
                         )
                     {
                         // For PFX, you may need a password. Check environment variable.
-                        string certPassword = Environment.GetEnvironmentVariable("AZURE_CLIENT_CERTIFICATE_PASSWORD");
-                        byte[] certBytes = await File.ReadAllBytesAsync(ClientCertificatePath, CancellationToken);
-                        
-                        if (!string.IsNullOrWhiteSpace(certPassword))
+                        Win32.GetEnvironmentVariableSecure("AZURE_CLIENT_CERTIFICATE_PASSWORD", out SecureBuffer certPassword);
+
+                        using (certPassword)
                         {
-                            clientCertificate = X509CertificateLoader.LoadPkcs12(certBytes, certPassword);
-                        }
-                        else
-                        {
-                            clientCertificate = X509CertificateLoader.LoadPkcs12(certBytes, null);
+                            if (certPassword != null)
+                            {
+                                clientCertificate = X509CertificateLoader.LoadPkcs12FromFile(ClientCertificatePath, certPassword.Span);
+                            }
+                            else
+                            {
+                                clientCertificate = X509CertificateLoader.LoadPkcs12FromFile(ClientCertificatePath, (string)null);
+                            }
                         }
                     }
                     else
@@ -719,97 +641,31 @@ namespace CustomBuildTool
                 // Create JWT assertion
                 string jwtAssertion = CreateClientAssertion(TenantId, ClientId, clientCertificate);
 
-                if (string.IsNullOrEmpty(jwtAssertion))
+                if (string.IsNullOrWhiteSpace(jwtAssertion))
                 {
                     Program.PrintColorMessage("Failed to create JWT assertion.", ConsoleColor.Red);
                     return string.Empty;
                 }
 
-                // Request token using client_assertion
-                int currentAttempt = 0;
-                int delayMs = InitialDelayMs;
-
-                while (true)
+                // Request token using client_assertion.
+                var tokenRequestData = new Dictionary<string, string>
                 {
-                    currentAttempt++;
+                    { "client_id", ClientId },
+                    { "client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" },
+                    { "client_assertion", jwtAssertion },
+                    { "scope", "https://vault.azure.net/.default" },
+                    { "grant_type", "client_credentials" }
+                };
 
-                    try
-                    {
-                        var tokenRequestData = new Dictionary<string, string>
-                        {
-                            { "client_id", ClientId },
-                            { "client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" },
-                            { "client_assertion", jwtAssertion },
-                            { "scope", "https://vault.azure.net/.default" },
-                            { "grant_type", "client_credentials" }
-                        };
-
-                        using var tokenBody = new FormUrlEncodedContent(tokenRequestData);
-                        using HttpResponseMessage responseMessage = await HttpClient.PostAsync(
-                            $"https://login.microsoftonline.com/{TenantId}/oauth2/v2.0/token",
-                            tokenBody,
-                            CancellationToken
-                            );
-
-                        if (responseMessage.IsSuccessStatusCode)
-                        {
-                            var jsonResponseStream = await responseMessage.Content.ReadAsStreamAsync(CancellationToken);
-                            var tokenResponse = await JsonSerializer.DeserializeAsync(jsonResponseStream, AzureJsonContext.Default.TokenResponse, CancellationToken);
-
-                            if (tokenResponse.AccessToken == null)
-                            {
-                                Program.PrintColorMessage("Token response is null or missing 'access_token'.", ConsoleColor.Red);
-                                return string.Empty;
-                            }
-
-                            if (!string.IsNullOrWhiteSpace(tokenResponse.AccessToken))
-                            {
-                                return tokenResponse.AccessToken;
-                            }
-
-                            Program.PrintColorMessage("Token response missing 'access_token'.", ConsoleColor.Red);
-                            return string.Empty;
-                        }
-
-                        if (ShouldRetry(responseMessage.StatusCode))
-                        {
-                            if (currentAttempt > MaxRetries)
-                            {
-                                Program.PrintColorMessage($"Token fetch failed after {MaxRetries} retries. Last status: {(int)responseMessage.StatusCode} {responseMessage.ReasonPhrase}", ConsoleColor.Red);
-                                return string.Empty;
-                            }
-
-                            var retryAfterDelay = GetRetryAfterMs(responseMessage);
-                            delayMs = retryAfterDelay ?? ApplyJitter(delayMs);
-                            await Task.Delay(delayMs, CancellationToken);
-                            delayMs = Math.Min(delayMs * 2, 15000);
-                            continue;
-                        }
-                        else
-                        {
-                            var errorBodyText = await responseMessage.Content.ReadAsStringAsync(CancellationToken);
-                            Program.PrintColorMessage($"Non-retryable token error: {(int)responseMessage.StatusCode} {responseMessage.ReasonPhrase}", ConsoleColor.Red);
-                            Program.PrintColorMessage(errorBodyText, ConsoleColor.DarkGray);
-                            return string.Empty;
-                        }
-                    }
-                    catch (HttpRequestException httpRequestException) when (currentAttempt <= MaxRetries)
-                    {
-                        int waitDelay = ApplyJitter(delayMs);
-                        Program.PrintColorMessage($"Network error on token fetch (attempt {currentAttempt}/{MaxRetries}): {httpRequestException.Message}. Retrying in {waitDelay} ms...", ConsoleColor.Yellow);
-                        await Task.Delay(waitDelay, CancellationToken);
-                        delayMs = Math.Min(delayMs * 2, 15000);
-                        continue;
-                    }
-                    catch (TaskCanceledException) when (!CancellationToken.IsCancellationRequested && currentAttempt <= MaxRetries)
-                    {
-                        int waitDelay = ApplyJitter(delayMs);
-                        Program.PrintColorMessage($"Timeout on token fetch (attempt {currentAttempt}/{MaxRetries}). Retrying in {waitDelay} ms...", ConsoleColor.Yellow);
-                        await Task.Delay(waitDelay, CancellationToken);
-                        delayMs = Math.Min(delayMs * 2, 15000);
-                        continue;
-                    }
-                }
+                using var tokenBody = new FormUrlEncodedContent(tokenRequestData);
+                using var request = new HttpRequestMessage(HttpMethod.Post,
+                    $"https://login.microsoftonline.com/{TenantId}/oauth2/v2.0/token");
+                request.Content = tokenBody;
+                using var responseMessage = await BuildHttpClient.SendWithRetry(HttpClient, request, CancellationToken);
+                await using var jsonResponseStream = await responseMessage.Content.ReadAsStreamAsync(CancellationToken);
+                var tokenResponse = await JsonSerializer.DeserializeAsync(
+                    jsonResponseStream, AzureJsonContext.Default.TokenResponse, CancellationToken);
+                return tokenResponse.AccessToken ?? string.Empty;
             }
             finally
             {
@@ -822,7 +678,7 @@ namespace CustomBuildTool
         /// </summary>
         /// <param name="TenantId">The Azure tenant ID.</param>
         /// <param name="ClientId">The Azure client (application) ID.</param>
-        /// <param name="Certificate">The X.509 certificate with private key for signing.</param>
+        /// <param name="Certificate">The X.509 certificate with a private key for signing.</param>
         /// <returns>A signed JWT assertion string in the format "header.payload.signature", or null if creation fails.</returns>
         /// <remarks>
         /// Creates a self-signed JWT using RS256 algorithm with the following claims:
@@ -832,7 +688,7 @@ namespace CustomBuildTool
         /// - jti: Unique JWT ID (GUID)
         /// - nbf: Not before time (current time)
         /// - sub: Client ID (subject)
-        /// 
+        ///
         /// The JWT header includes x5t (certificate thumbprint) for key identification.
         /// </remarks>
         private static string CreateClientAssertion(string TenantId, string ClientId, X509Certificate2 Certificate)
@@ -844,7 +700,7 @@ namespace CustomBuildTool
                 {
                     Alg = "RS256",
                     Typ = "JWT",
-                    X5t = Base64UrlEncode(Certificate.GetCertHash())
+                    X5T = Base64UrlEncode(Certificate.GetCertHash())
                 };
                 var payload = new JwtPayload
                 {
@@ -857,7 +713,7 @@ namespace CustomBuildTool
                 };
 
                 var writer = new ArrayBufferWriter<byte>(1024);
-                
+
                 // Serialize Header
                 using (var jsonWriter = new Utf8JsonWriter(writer))
                 {
@@ -900,83 +756,30 @@ namespace CustomBuildTool
         /// <summary>
         /// Encodes binary data to Base64URL format as specified in RFC 4648.
         /// </summary>
-        /// <param name="input">The read-only byte span to encode.</param>
+        /// <param name="Input">The read-only byte span to encode.</param>
         /// <returns>A Base64URL-encoded string with padding removed.</returns>
         /// <remarks>
         /// Base64URL encoding replaces '+' with '-', '/' with '_', and removes trailing '=' padding.
         /// This encoding is used in JWT tokens and other web-safe applications.
         /// </remarks>
-        private static string Base64UrlEncode(ReadOnlySpan<byte> input)
+        private static string Base64UrlEncode(ReadOnlySpan<byte> Input)
         {
-            string base64 = Convert.ToBase64String(input);
+            string base64 = Convert.ToBase64String(Input);
             // Convert base64 to base64url
             return base64.Replace('+', '-').Replace('/', '_').TrimEnd('=');
         }
 
         /// <summary>
-        /// Determines if an HTTP status code indicates a retryable error.
-        /// </summary>
-        /// <param name="StatusCode">The HTTP status code to check.</param>
-        /// <returns>True if the request should be retried, false otherwise.</returns>
-        /// <remarks>
-        /// Retryable errors include:
-        /// - 429 (Too Many Requests)
-        /// - 5xx (Server errors: 500-599)
-        /// </remarks>
-        private static bool ShouldRetry(HttpStatusCode StatusCode) => StatusCode == (HttpStatusCode)429 || ((int)StatusCode >= 500 && (int)StatusCode <= 599);
-
-        /// <summary>
-        /// Applies random jitter to a delay value to prevent thundering herd issues.
-        /// </summary>
-        /// <param name="BaseMs">The base delay in milliseconds.</param>
-        /// <returns>The base delay adjusted by a random factor between 0.8 and 1.2.</returns>
-        /// <remarks>
-        /// Jitter helps distribute retry attempts when multiple clients fail simultaneously.
-        /// The random factor is between 80% and 120% of the base value.
-        /// </remarks>
-        private static int ApplyJitter(int BaseMs)
-        {
-            double factor = 0.8 + Random.Shared.NextDouble() * 0.4;
-            return (int)Math.Round(BaseMs * factor);
-        }
-
-        /// <summary>
-        /// Extracts the retry delay from an HTTP response's Retry-After header.
-        /// </summary>
-        /// <param name="ResponseMessage">The HTTP response message to examine.</param>
-        /// <returns>The retry delay in milliseconds, or null if no Retry-After header is present.</returns>
-        /// <remarks>
-        /// Supports both delta-seconds and HTTP-date formats of the Retry-After header.
-        /// If the retry time is in the past, returns 0 to retry immediately.
-        /// </remarks>
-        private static int? GetRetryAfterMs(HttpResponseMessage ResponseMessage)
-        {
-            if (ResponseMessage.Headers.RetryAfter is null)
-                return null;
-
-            if (ResponseMessage.Headers.RetryAfter.Delta.HasValue)
-                return (int)ResponseMessage.Headers.RetryAfter.Delta.Value.TotalMilliseconds;
-
-            if (ResponseMessage.Headers.RetryAfter.Date.HasValue)
-            {
-                TimeSpan timeSpan = ResponseMessage.Headers.RetryAfter.Date.Value - DateTimeOffset.UtcNow;
-                return timeSpan.TotalMilliseconds > 0 ? (int)timeSpan.TotalMilliseconds : 0;
-            }
-
-            return null;
-        }
-
-        /// <summary>
         /// Creates an X509Certificate2 from PEM-encoded certificate and private key data.
         /// </summary>
-        /// <param name="PemContent">The PEM-encoded content containing certificate and optionally a private key.</param>
+        /// <param name="PemContent">The PEM-encoded content containing a certificate and optionally a private key.</param>
         /// <returns>An X509Certificate2 with the certificate and private key (if present).</returns>
-        /// <exception cref="CryptographicException">Thrown if the PEM content is invalid or the key type is unsupported.</exception>
+        /// <exception cref="System.Security.Cryptography.CryptographicException">Thrown if the PEM content is invalid or the key type is unsupported.</exception>
         /// <remarks>
         /// Supports the following PEM blocks:
         /// - CERTIFICATE (required)
         /// - PRIVATE KEY, RSA PRIVATE KEY, EC PRIVATE KEY, ENCRYPTED PRIVATE KEY (optional)
-        /// 
+        ///
         /// If no private key is found, returns a public-only certificate.
         /// Attempts RSA first, then ECDSA for private key import.
         /// </remarks>
@@ -1033,16 +836,16 @@ namespace CustomBuildTool
         /// -----BEGIN {Label}-----
         /// [base64 data]
         /// -----END {Label}-----
-        /// 
+        ///
         /// The search is case-insensitive.
         /// </remarks>
         private static string ExtractPemBlock(string TextContent, string Label)
         {
-            if (string.IsNullOrEmpty(TextContent))
+            if (string.IsNullOrWhiteSpace(TextContent))
                 return null;
 
             ReadOnlySpan<char> text = TextContent.AsSpan();
-            
+
             // Build markers. String interpolation is fine here as labels are short.
             string beginMarker = $"-----BEGIN {Label}-----";
             string endMarker = $"-----END {Label}-----";
@@ -1070,7 +873,7 @@ namespace CustomBuildTool
         /// Gets or sets the certificate data in DER-encoded format.
         /// </summary>
         public byte[] CertificateBuffer { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the Key Vault key identifier URL for the certificate's private key.
         /// </summary>
@@ -1087,19 +890,19 @@ namespace CustomBuildTool
         /// </summary>
         [JsonPropertyName("cer")]
         public string CertificateString { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the key identifier URL.
         /// </summary>
         [JsonPropertyName("kid")]
         public string Kid { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the certificate identifier URL.
         /// </summary>
         [JsonPropertyName("id")]
         public string Id { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the key information containing the key identifier.
         /// </summary>
@@ -1131,7 +934,7 @@ namespace CustomBuildTool
         [JsonPropertyName("value")]
         [JsonConverter(typeof(KeyVaultBase64UrlCharArrayJsonConverter))]
         public char[] Value { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the signature result from sign operations.
         /// </summary>
@@ -1139,7 +942,7 @@ namespace CustomBuildTool
         [JsonPropertyName("signature")]
         [JsonConverter(typeof(KeyVaultBase64UrlCharArrayJsonConverter))]
         public char[] Signature { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the plaintext result from decrypt operations.
         /// </summary>
@@ -1147,7 +950,7 @@ namespace CustomBuildTool
         [JsonPropertyName("plaintext")]
         [JsonConverter(typeof(KeyVaultBase64UrlCharArrayJsonConverter))]
         public char[] Plaintext { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the additional authenticated data used by authenticated encryption operations.
         /// </summary>
@@ -1155,7 +958,7 @@ namespace CustomBuildTool
         [JsonPropertyName("aad")]
         [JsonConverter(typeof(KeyVaultBase64UrlCharArrayJsonConverter))]
         public char[] AdditionalAuthenticatedData { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the initialization vector used by authenticated encryption operations.
         /// </summary>
@@ -1163,7 +966,7 @@ namespace CustomBuildTool
         [JsonPropertyName("iv")]
         [JsonConverter(typeof(KeyVaultBase64UrlCharArrayJsonConverter))]
         public char[] InitializationVector { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the authentication tag returned by authenticated encryption operations.
         /// </summary>
@@ -1193,19 +996,19 @@ namespace CustomBuildTool
         /// </summary>
         [JsonPropertyName("access_token")]
         public string AccessToken { get; init; }
-        
+
         /// <summary>
         /// Gets the type of token (typically "Bearer").
         /// </summary>
         [JsonPropertyName("token_type")]
         public string TokenType { get; init; }
-        
+
         /// <summary>
         /// Gets the token lifetime in seconds.
         /// </summary>
         [JsonPropertyName("expires_in")]
         public int ExpiresIn { get; init; }
-        
+
         /// <summary>
         /// Gets the scope of the access token.
         /// </summary>
@@ -1223,13 +1026,13 @@ namespace CustomBuildTool
         /// </summary>
         [JsonPropertyName("value")]
         public string Value { get; init; }
-        
+
         /// <summary>
         /// Gets the secret identifier URL.
         /// </summary>
         [JsonPropertyName("id")]
         public string Id { get; init; }
-        
+
         /// <summary>
         /// Gets the secret name.
         /// </summary>
@@ -1247,18 +1050,18 @@ namespace CustomBuildTool
         /// </summary>
         [JsonPropertyName("alg")]
         public string Alg { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the token type (JWT).
         /// </summary>
         [JsonPropertyName("typ")]
         public string Typ { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the X.509 certificate thumbprint (Base64URL-encoded).
         /// </summary>
         [JsonPropertyName("x5t")]
-        public string X5t { get; set; }
+        public string X5T { get; set; }
     }
 
     /// <summary>
@@ -1271,31 +1074,31 @@ namespace CustomBuildTool
         /// </summary>
         [JsonPropertyName("aud")]
         public string Aud { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the expiration time (Unix timestamp).
         /// </summary>
         [JsonPropertyName("exp")]
         public long Exp { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the issuer (client ID).
         /// </summary>
         [JsonPropertyName("iss")]
         public string Iss { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the JWT ID (unique identifier).
         /// </summary>
         [JsonPropertyName("jti")]
         public string Jti { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the not-before time (Unix timestamp).
         /// </summary>
         [JsonPropertyName("nbf")]
         public long Nbf { get; set; }
-        
+
         /// <summary>
         /// Gets or sets the subject (client ID).
         /// </summary>
@@ -1334,8 +1137,5 @@ namespace CustomBuildTool
     [JsonSerializable(typeof(KeyVaultKeyLifetimeActionType))]
     [JsonSerializable(typeof(JwtHeader))]
     [JsonSerializable(typeof(JwtPayload))]
-    internal partial class AzureJsonContext : JsonSerializerContext
-    {
-
-    }
+    internal partial class AzureJsonContext : JsonSerializerContext;
 }

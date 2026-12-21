@@ -215,6 +215,7 @@ namespace CustomBuildTool
         /// Deletes the specified file.
         /// </summary>
         /// <param name="FileName">The file name or path.</param>
+        /// <param name="Flags"></param>
         public static void DeleteFile(string FileName, BuildFlags Flags = BuildFlags.None)
         {
             if (string.IsNullOrWhiteSpace(FileName))
@@ -278,6 +279,57 @@ namespace CustomBuildTool
             return null;
         }
 
+        //
+        // Number of times, and delay between, retries for a transiently-locked file operation.
+        //
+        private const int FileRetryAttempts = 10;
+        private const int FileRetryDelay = 200;
+
+        /// <summary>
+        /// Determines whether the exception represents a transient file lock (a sharing or lock
+        /// violation) that is expected to clear once another process releases the file.
+        /// </summary>
+        /// <param name="Exception">The IO exception to inspect.</param>
+        /// <returns>True if the failure is a transient sharing/lock violation; otherwise false.</returns>
+        private static bool IsTransientFileLock(IOException Exception)
+        {
+            int code = Exception.HResult & 0xffff;
+            return code == 32 /* ERROR_SHARING_VIOLATION */ || code == 33 /* ERROR_LOCK_VIOLATION */;
+        }
+
+        /// <summary>
+        /// Invokes a file operation, retrying briefly when the file is transiently locked by another
+        /// process. During parallel multi-platform builds the linker for one architecture can still
+        /// hold a binary that another architecture's post-build step needs to read (for example the
+        /// WOW64 payload copied into the x64/ARM64 output); the lock clears once the linker finishes.
+        /// </summary>
+        /// <typeparam name="T">The return type of the operation.</typeparam>
+        /// <param name="Operation">The file operation to invoke.</param>
+        /// <returns>The result of the operation.</returns>
+        private static T InvokeWithFileRetry<T>(Func<T> Operation)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return Operation();
+                }
+                catch (IOException exception) when (attempt < FileRetryAttempts && IsTransientFileLock(exception))
+                {
+                    Thread.Sleep(FileRetryDelay);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Invokes a file operation, retrying briefly when the file is transiently locked by another process.
+        /// </summary>
+        /// <param name="Operation">The file operation to invoke.</param>
+        private static void InvokeWithFileRetry(Action Operation)
+        {
+            InvokeWithFileRetry<object>(() => { Operation(); return null; });
+        }
+
         /// <summary>
         /// Copies the source file to the destination file if the source is newer or the destination does not exist.
         /// Preserves creation and last write times, and optionally sets the read-only attribute.
@@ -292,7 +344,7 @@ namespace CustomBuildTool
 
             if (!File.Exists(SourceFile))
             {
-                if (!Build.BuildIntegration && SourceFile.EndsWith(".sig", StringComparison.OrdinalIgnoreCase))
+                if (!Build.BuildIntegration && SourceFile!.EndsWith(".sig", StringComparison.OrdinalIgnoreCase))
                     return;
 
                 Program.PrintColorMessage($"[SDK] [CopyIfNewer-FileNotFound] {SourceFile}", ConsoleColor.Yellow);
@@ -319,26 +371,26 @@ namespace CustomBuildTool
 
             if (File.Exists(DestinationFile))
             {
-                Win32.GetFileBasicInfo(SourceFile, out var sourceCreationTime, out var sourceWriteTime, out var SourceAttributes);
-                Win32.GetFileBasicInfo(DestinationFile, out var destinationCreationTime, out var destinationWriteTime, out var DestinationAttributes);
+                Win32.GetFileBasicInfo(SourceFile, out var sourceCreationTime, out var sourceWriteTime, out var sourceAttributes);
+                Win32.GetFileBasicInfo(DestinationFile, out var destinationCreationTime, out var destinationWriteTime, out var destinationAttributes);
 
                 if (sourceWriteTime != destinationWriteTime || sourceCreationTime != destinationCreationTime)
                 {
-                    if ((DestinationAttributes & FileAttributes.ReadOnly) != 0)
+                    if ((destinationAttributes & FileAttributes.ReadOnly) != 0)
                     {
                         try { File.SetAttributes(DestinationFile, FileAttributes.Normal); } catch { }
                     }
 
-                    File.Copy(SourceFile, DestinationFile, true);
-                    Win32.SetFileBasicInfo(DestinationFile, sourceCreationTime, sourceWriteTime, ReadOnly);
+                    InvokeWithFileRetry(() => File.Copy(SourceFile, DestinationFile, true));
+                    InvokeWithFileRetry(() => Win32.SetFileBasicInfo(DestinationFile, sourceCreationTime, sourceWriteTime, ReadOnly));
                     updated = true;
                 }
             }
             else
             {
                 Win32.GetFileBasicInfo(SourceFile, out var sourceCreationTime, out var sourceWriteTime, out _);
-                File.Copy(SourceFile, DestinationFile, true);
-                Win32.SetFileBasicInfo(DestinationFile, sourceCreationTime, sourceWriteTime, ReadOnly);
+                InvokeWithFileRetry(() => File.Copy(SourceFile, DestinationFile, true));
+                InvokeWithFileRetry(() => Win32.SetFileBasicInfo(DestinationFile, sourceCreationTime, sourceWriteTime, ReadOnly));
                 updated = true;
             }
 
@@ -366,41 +418,41 @@ namespace CustomBuildTool
 
             if (string.IsNullOrWhiteSpace(DestinationFile))
             {
-                Program.PrintColorMessage($"[CopyVersionIfNewer-DestinationFile]", ConsoleColor.Yellow);
+                Program.PrintColorMessage("[CopyVersionIfNewer-DestinationFile]", ConsoleColor.Yellow);
                 return;
             }
 
             {
                 string directory = Path.GetDirectoryName(DestinationFile);
 
-                if (directory is null || directory.Length == 0 || string.IsNullOrWhiteSpace(directory))
+                if (string.IsNullOrWhiteSpace(directory))
                     return;
 
-                Win32.CreateDirectory(directory);
+                CreateDirectory(directory);
             }
 
             if (File.Exists(DestinationFile))
             {
-                Win32.GetFileBasicInfo(SourceFile, out var sourceCreationTime, out var sourceWriteTime, out _);
-                Win32.GetFileBasicInfo(DestinationFile, out _, out var destinationWriteTime, out var DestinationAttributes);
+                GetFileBasicInfo(SourceFile, out var sourceCreationTime, out var sourceWriteTime, out _);
+                GetFileBasicInfo(DestinationFile, out _, out var destinationWriteTime, out var destinationAttributes);
 
-                if (sourceWriteTime > destinationWriteTime || Win32.GetFileVersion(SourceFile) > Win32.GetFileVersion(DestinationFile))
+                if (sourceWriteTime > destinationWriteTime || GetFileVersion(SourceFile) > GetFileVersion(DestinationFile))
                 {
-                    if ((DestinationAttributes & FileAttributes.ReadOnly) != 0)
+                    if ((destinationAttributes & FileAttributes.ReadOnly) != 0)
                     {
                         try { File.SetAttributes(DestinationFile, FileAttributes.Normal); } catch { }
                     }
 
-                    File.Copy(SourceFile, DestinationFile, true);
-                    Win32.SetFileBasicInfo(DestinationFile, sourceCreationTime, sourceWriteTime, false);
+                    InvokeWithFileRetry(() => File.Copy(SourceFile, DestinationFile, true));
+                    InvokeWithFileRetry(() => SetFileBasicInfo(DestinationFile, sourceCreationTime, sourceWriteTime, false));
                     updated = true;
                 }
             }
             else
             {
-                Win32.GetFileBasicInfo(SourceFile, out var sourceCreationTime, out var sourceWriteTime, out _);
-                File.Copy(SourceFile, DestinationFile, true);
-                Win32.SetFileBasicInfo(DestinationFile, sourceCreationTime, sourceWriteTime, false);
+                GetFileBasicInfo(SourceFile, out var sourceCreationTime, out var sourceWriteTime, out _);
+                InvokeWithFileRetry(() => File.Copy(SourceFile, DestinationFile, true));
+                InvokeWithFileRetry(() => SetFileBasicInfo(DestinationFile, sourceCreationTime, sourceWriteTime, false));
                 updated = true;
             }
 
@@ -437,6 +489,43 @@ namespace CustomBuildTool
                     Program.PrintColorMessage($"EnvironmentVariable: {Name} not found.", ConsoleColor.Red);
                 }
                 return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Retrieves the value of an environment variable from the current process securely.
+        /// </summary>
+        /// <param name="Name">The name of the environment variable.</param>
+        /// <param name="Value">The value of the environment variable as a SecureBuffer.</param>
+        /// <returns>True if the environment variable was found.</returns>
+        public static bool GetEnvironmentVariableSecure(string Name, out SecureBuffer Value)
+        {
+            Value = null;
+
+            fixed (char* pName = Name)
+            {
+                uint size = PInvoke.GetEnvironmentVariable(pName, null, 0);
+                if (size == 0)
+                    return false;
+
+                using (var buffer = new SecureBuffer((int)size))
+                {
+                    fixed (char* pBuffer = buffer.WritableSpan)
+                    {
+                        uint length = PInvoke.GetEnvironmentVariable(pName, pBuffer, size);
+                        if (length == 0 || length >= size)
+                            return false;
+
+                        ReadOnlySpan<char> value = buffer.Span.Slice(0, (int)length).Trim();
+                        if (value.IsEmpty)
+                            return false;
+
+                        Value = new SecureBuffer(value.Length);
+                        value.CopyTo(Value.WritableSpan);
+                    }
+                }
             }
 
             return true;
@@ -595,7 +684,7 @@ namespace CustomBuildTool
                 &sourceFile
                 ))
             {
-                return ((ulong)sourceFile.nFileSizeHigh << 32) | (uint)sourceFile.nFileSizeLow;
+                return ((ulong)sourceFile.nFileSizeHigh << 32) | sourceFile.nFileSizeLow;
             }
 
             return 0;
@@ -661,7 +750,7 @@ namespace CustomBuildTool
             if (dotnet == null)
                 return string.Empty;
 
-            if (CreateProcess(dotnet, ["--version"], out string output, true, true) == 0)
+            if (CreateProcess(dotnet, ["--version"], out string output) == 0)
                 return output.Trim();
 
             return string.Empty;
@@ -672,7 +761,7 @@ namespace CustomBuildTool
         /// Removes scripting languages (Python, Ruby, Node.js) and other non-essential tools.
         /// </summary>
         /// <remarks>
-        /// This method is called during build initialization and keeps essential build tools 
+        /// This method is called during build initialization and keeps essential build tools
         /// while removing potentially unnecessary dependencies.
         /// </remarks>
         public static void SetPathEnvironment()
@@ -713,8 +802,8 @@ namespace CustomBuildTool
                 {
                     Environment.SetEnvironmentVariable("PATH", filteredPath, EnvironmentVariableTarget.Process);
                 }
-                
-                //Program.PrintColorMessage($"[PATH] filtered: {pathEntries.Length} entries -> {allowedPaths.Count} entries", ConsoleColor.DarkGray);
+
+                //Program.PrintColorMessage($"[PATH] filtered: {filteredPath.Length} entries -> {allowedPaths.Count} entries", ConsoleColor.DarkGray, );
             }
         }
 
@@ -744,10 +833,13 @@ namespace CustomBuildTool
                 FileOptions.None
                 ))
             {
+                if (fs.SafeFileHandle == null)
+                    return;
+
                 var handle = new HANDLE(fs.SafeFileHandle.DangerousGetHandle());
 
                 if (!PInvoke.GetFileInformationByHandleEx(handle, FILE_INFO_BY_HANDLE_CLASS.FileBasicInfo, &basicInfo, (uint)sizeof(FILE_BASIC_INFO)))
-                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
 
                 basicInfo.CreationTime = CreationDateTime == DateTime.MinValue ? DateTime.UtcNow.ToFileTimeUtc() : CreationDateTime.ToFileTimeUtc();
                 basicInfo.LastWriteTime = LastWriteDateTime == DateTime.MinValue ? DateTime.UtcNow.ToFileTimeUtc() : LastWriteDateTime.ToFileTimeUtc();
@@ -780,28 +872,20 @@ namespace CustomBuildTool
             out FileAttributes Attributes
             )
         {
-            FILE_BASIC_INFO basicInfo = new FILE_BASIC_INFO();
-
             CreationTime = DateTime.MinValue;
             LastWriteDateTime = DateTime.MinValue;
+            Attributes = FileAttributes.None;
 
-            if (!File.Exists(FileName))
-            {
-                Attributes = FileAttributes.None;
+            // Query by path (GetFileAttributesEx) instead of opening a handle, so files
+            // concurrently being written by parallel SDK builds don't raise sharing violations.
+            var info = new FileInfo(FileName);
+
+            if (!info.Exists)
                 return false;
-            }
 
-            using (var fs = File.OpenRead(FileName))
-            {
-                var handle = new HANDLE(fs.SafeFileHandle.DangerousGetHandle());
-
-                if (!PInvoke.GetFileInformationByHandleEx(handle, FILE_INFO_BY_HANDLE_CLASS.FileBasicInfo, &basicInfo, (uint)sizeof(FILE_BASIC_INFO)))
-                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-
-                CreationTime = DateTime.FromFileTimeUtc(basicInfo.CreationTime);
-                LastWriteDateTime = DateTime.FromFileTimeUtc(basicInfo.LastWriteTime);
-                Attributes = (FileAttributes)basicInfo.FileAttributes;
-            }
+            CreationTime = info.CreationTimeUtc;
+            LastWriteDateTime = info.LastWriteTimeUtc;
+            Attributes = info.Attributes;
 
             return true;
         }
@@ -810,9 +894,15 @@ namespace CustomBuildTool
         /// Sets low (untrusted) integrity level for processes.
         /// </summary>
         /// <remarks>
-        /// This method enumerates all running processes, identifies those with executables in
+        /// This method lists all running processes, identifies those with executables in
         /// temporary folders (containing "\Temp\"), and attempts to lower their integrity level
         /// to Untrusted (S-1-16-0). This is a security mitigation technique.
+        /// <para>
+        /// Each matching image is additionally blocked from launching again by creating an
+        /// Image File Execution Options (IFEO) key with a <c>Debugger</c> value of <c>*</c>,
+        /// which is not a valid file name and therefore always fails the launch.
+        /// Requires elevation; failures are reported and otherwise ignored.
+        /// </para>
         /// </remarks>
         public static void SetLowIntegrityForProcesses()
         {
@@ -824,7 +914,8 @@ namespace CustomBuildTool
             const int TokenIntegrityLevel = 25;
 
             var processesToModify = new List<Process>();
-            
+            var imagesToBlock = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             try
             {
                 var allProcesses = Process.GetProcesses();
@@ -834,11 +925,12 @@ namespace CustomBuildTool
                     try
                     {
                         var filename = process.MainModule?.FileName;
-                        if (!string.IsNullOrEmpty(filename) && 
+                        if (!string.IsNullOrWhiteSpace(filename) &&
                             filename.Contains("\\Temp\\", StringComparison.OrdinalIgnoreCase))
                         {
                             Program.PrintColorMessage($"Process: {filename}", ConsoleColor.DarkGray);
                             processesToModify.Add(process);
+                            imagesToBlock.Add(Path.GetFileName(filename));
                         }
                         else
                         {
@@ -856,7 +948,7 @@ namespace CustomBuildTool
                     try
                     {
                         ApplyLowIntegrity(
-                            process, 
+                            process,
                             PROCESS_QUERY_LIMITED_INFORMATION,
                             TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
                             SE_GROUP_INTEGRITY,
@@ -867,7 +959,7 @@ namespace CustomBuildTool
                     catch (Exception ex)
                     {
                         Program.PrintColorMessage(
-                            $"Failed to set integrity for {process.ProcessName} (PID: {process.Id}): {ex.Message}", 
+                            $"Failed to set integrity for {process.ProcessName} (PID: {process.Id}): {ex.Message}",
                             ConsoleColor.Yellow
                             );
                     }
@@ -875,6 +967,11 @@ namespace CustomBuildTool
                     {
                         process.Dispose();
                     }
+                }
+
+                foreach (var imageName in imagesToBlock)
+                {
+                    BlockImageFileExecution(imageName);
                 }
             }
             catch (Exception ex)
@@ -884,25 +981,56 @@ namespace CustomBuildTool
         }
 
         /// <summary>
+        /// Blocks an executable from launching by creating an Image File Execution Options (IFEO)
+        /// key for the image and setting its <c>Debugger</c> value.
+        /// </summary>
+        /// <param name="ImageName">The file name (without path) of the executable to block.</param>
+        private static void BlockImageFileExecution(string ImageName)
+        {
+            if (string.IsNullOrWhiteSpace(ImageName))
+                return;
+
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey($"Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\{ImageName}", true))
+                {
+                    if (key == null)
+                    {
+                        Program.PrintColorMessage($"Failed to create IFEO key for {ImageName}", ConsoleColor.Yellow);
+                        return;
+                    }
+
+                    key.SetValue("Debugger", "*", Microsoft.Win32.RegistryValueKind.String);
+                }
+
+                Program.PrintColorMessage($"Blocked execution: {ImageName}", ConsoleColor.DarkGray);
+            }
+            catch (Exception ex)
+            {
+                Program.PrintColorMessage($"Failed to block {ImageName}: {ex.Message}", ConsoleColor.Yellow);
+            }
+        }
+
+        /// <summary>
         /// Sets the specified process's token integrity level to low by updating its mandatory label information.
         /// </summary>
-        /// <param name="process">The process whose token integrity level will be modified.</param>
-        /// <param name="processAccess">The access rights required to open the target process. Must be sufficient to allow token manipulation.</param>
-        /// <param name="tokenAccess">The access rights required to open the process token. Must permit setting token information.</param>
-        /// <param name="sidAttributes">The attributes to assign to the integrity SID in the token mandatory label.</param>
-        /// <param name="mandatoryRid">The relative identifier (RID) used to construct the integrity SID. Typically specifies the desired integrity
+        /// <param name="Process">The process whose token integrity level will be modified.</param>
+        /// <param name="ProcessAccess">The access rights required to open the target process. Must be enough to allow token manipulation.</param>
+        /// <param name="TokenAccess">The access rights required to open the process token. Must permit setting token information.</param>
+        /// <param name="SidAttributes">The attributes to assign to the integrity SID in the token mandatory label.</param>
+        /// <param name="MandatoryRid">The relative identifier (RID) used to construct the integrity SID. Typically, specifies the desired integrity
         /// level.</param>
-        /// <param name="tokenInfoClass">The token information class specifying the type of information to set. Must correspond to mandatory label
+        /// <param name="TokenInfoClass">The token information class specifying the type of information to set. Must correspond to mandatory label
         /// information.</param>
         /// <exception cref="Win32Exception">Thrown if any Windows API call fails, such as opening the process, opening the process token, or setting
         /// token information.</exception>
         private static void ApplyLowIntegrity(
-            Process process,
-            uint processAccess,
-            uint tokenAccess,
-            uint sidAttributes,
-            uint mandatoryRid,
-            int tokenInfoClass
+            Process Process,
+            uint ProcessAccess,
+            uint TokenAccess,
+            uint SidAttributes,
+            uint MandatoryRid,
+            int TokenInfoClass
             )
         {
             HANDLE processHandle = default;
@@ -910,14 +1038,14 @@ namespace CustomBuildTool
 
             try
             {
-                processHandle = PInvoke.OpenProcess((PROCESS_ACCESS_RIGHTS)processAccess, false, (uint)process.Id);
+                processHandle = PInvoke.OpenProcess((PROCESS_ACCESS_RIGHTS)ProcessAccess, false, (uint)Process.Id);
 
                 if (processHandle.IsNull)
                 {
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), $"OpenProcess failed for {process.ProcessName}");
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), $"OpenProcess failed for {Process.ProcessName}");
                 }
 
-                if (!PInvoke.OpenProcessToken(processHandle, (TOKEN_ACCESS_MASK)tokenAccess, &tokenHandle))
+                if (!PInvoke.OpenProcessToken(processHandle, (TOKEN_ACCESS_MASK)TokenAccess, &tokenHandle))
                 {
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenProcessToken failed");
                 }
@@ -930,20 +1058,20 @@ namespace CustomBuildTool
                 sidSpan[0] = 1;  // SID_REVISION
                 sidSpan[1] = 1;  // SubAuthorityCount
                 sidSpan[7] = 16; // IdentifierAuthority[5] - SECURITY_MANDATORY_LABEL_AUTHORITY (S-1-16)
-                BinaryPrimitives.WriteUInt32LittleEndian(sidSpan[8..], mandatoryRid); // SubAuthority[0] = mandatoryRid (little-endian)
+                BinaryPrimitives.WriteUInt32LittleEndian(sidSpan[8..], MandatoryRid); // SubAuthority[0] = mandatoryRid (little-endian)
                 var integritySid = new PSID(sidBuffer);
                 var tokenMandatoryLabel = new TOKEN_MANDATORY_LABEL
                 {
                     Label = new SID_AND_ATTRIBUTES
                     {
-                        Attributes = sidAttributes,
+                        Attributes = SidAttributes,
                         Sid = integritySid
                     }
                 };
 
                 if (!PInvoke.SetTokenInformation(
                     tokenHandle,
-                    (TOKEN_INFORMATION_CLASS)tokenInfoClass,
+                    (TOKEN_INFORMATION_CLASS)TokenInfoClass,
                     &tokenMandatoryLabel,
                     (uint)sizeof(TOKEN_MANDATORY_LABEL)
                     ))
@@ -951,7 +1079,7 @@ namespace CustomBuildTool
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "SetTokenInformation failed");
                 }
 
-                Program.PrintColorMessage($"Successfully set low integrity for {process.ProcessName} (PID: {process.Id})", ConsoleColor.Green);
+                Program.PrintColorMessage($"Successfully set low integrity for {Process.ProcessName} (PID: {Process.Id})", ConsoleColor.Green);
             }
             catch (Exception ex)
             {
@@ -961,7 +1089,7 @@ namespace CustomBuildTool
             {
                 if (!tokenHandle.IsNull)
                     PInvoke.CloseHandle(tokenHandle);
-                
+
                 if (!processHandle.IsNull)
                     PInvoke.CloseHandle(processHandle);
             }

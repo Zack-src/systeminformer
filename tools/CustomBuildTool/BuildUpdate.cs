@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) 2022 Winsider Seminars & Solutions, Inc.  All rights reserved.
  *
  * This file is part of System Informer.
@@ -25,7 +25,7 @@ namespace CustomBuildTool
         /// </summary>
         /// <param name="PackageId">Package ID.</param>
         /// <param name="CancellationToken">Cancellation token.</param>
-        /// <returns>Latest stable version if available; otherwise latest prerelease; null if not found.</returns>
+        /// <returns>The latest stable version if available; otherwise the latest prerelease; null if not found.</returns>
         public static async Task<string> GetLatestVersion(string PackageId, CancellationToken CancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(PackageId))
@@ -39,7 +39,7 @@ namespace CustomBuildTool
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, ServiceIndexUri);
-                using var httpResponse = await httpClient.SendAsync(request, CancellationToken);
+                using var httpResponse = await BuildHttpClient.SendWithRetry(httpClient, request, CancellationToken);
 
                 if (httpResponse.IsSuccessStatusCode)
                 {
@@ -115,7 +115,7 @@ namespace CustomBuildTool
         /// <summary>
         /// Convenience wrapper for Microsoft.Windows.SDK.CPP.x64 package.
         /// </summary>
-        public static Task<string> GetLatestWindowsSdkx64Version(CancellationToken CancellationToken = default)
+        public static Task<string> GetLatestWindowsSdk64Version(CancellationToken CancellationToken = default)
         {
             return GetLatestVersion("Microsoft.Windows.SDK.CPP.x64", CancellationToken);
         }
@@ -126,7 +126,6 @@ namespace CustomBuildTool
         /// <param name="HttpClient">HTTP client for making requests.</param>
         /// <param name="RegistrationsBase">Base URL for registrations API.</param>
         /// <param name="PackageId">Package ID to query.</param>
-        /// <param name="Versions">Set to populate with found versions.</param>
         /// <param name="CancellationToken">Cancellation token.</param>
         private static async IAsyncEnumerable<string> GetVersionsFromRegistrations(
             HttpClient HttpClient,
@@ -140,7 +139,7 @@ namespace CustomBuildTool
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, registrationIndexUri);
-                using var httpResponse = await HttpClient.SendAsync(request, CancellationToken);
+                using var httpResponse = await BuildHttpClient.SendWithRetry(HttpClient, request, CancellationToken);
 
                 if (httpResponse.IsSuccessStatusCode)
                 {
@@ -175,7 +174,7 @@ namespace CustomBuildTool
                 try
                 {
                     using var request = new HttpRequestMessage(HttpMethod.Get, page.Id);
-                    using var httpResponse = await HttpClient.SendAsync(request, CancellationToken);
+                    using var httpResponse = await BuildHttpClient.SendWithRetry(HttpClient, request, CancellationToken);
 
                     if (httpResponse.IsSuccessStatusCode)
                     {
@@ -211,7 +210,7 @@ namespace CustomBuildTool
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, searchUri);
-                using var httpResponse = await HttpClient.SendAsync(request, CancellationToken);
+                using var httpResponse = await BuildHttpClient.SendWithRetry(HttpClient, request, CancellationToken);
 
                 if (httpResponse.IsSuccessStatusCode)
                 {
@@ -255,7 +254,7 @@ namespace CustomBuildTool
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, versionsUri);
-                using var httpResponse = await HttpClient.SendAsync(request, CancellationToken);
+                using var httpResponse = await BuildHttpClient.SendWithRetry(HttpClient, request, CancellationToken);
 
                 if (httpResponse.IsSuccessStatusCode)
                 {
@@ -279,7 +278,7 @@ namespace CustomBuildTool
         }
 
         /// <summary>
-        /// Adds non-empty version strings from source collection to target set.
+        /// Adds non-empty version strings from a source collection to a target set.
         /// </summary>
         /// <param name="Target">Target set to add versions to.</param>
         /// <param name="Source">Source collection of version strings.</param>
@@ -329,23 +328,23 @@ namespace CustomBuildTool
         }
 
         /// <summary>
-        /// Selects the best version from a collection, preferring the latest stable version or latest prerelease if no stable version exists.
+        /// Selects the best version from a collection, preferring the latest stable version or the latest prerelease if no stable version exists.
         /// </summary>
         /// <param name="Versions">Collection of version strings.</param>
-        /// <returns>Best version string; null if collection is empty.</returns>
+        /// <returns>Best version string; null if the collection is empty.</returns>
         private static string SelectBestVersion(IEnumerable<string> Versions)
         {
             var ordered = Versions
-                .Where(v => !string.IsNullOrWhiteSpace(v))
-                .Select(v => NugetSemVer.TryParse(v, out var semVer) ? semVer : null)
-                .Where(v => v != null)
-                .OrderBy(v => v)
+                .Where(V => !string.IsNullOrWhiteSpace(V))
+                .Select(V => NugetSemVer.TryParse(V, out var semVer) ? semVer : null)
+                .Where(V => V != null)
+                .OrderBy(V => V)
                 .ToList();
 
             if (ordered.Count == 0)
                 return null;
 
-            var stable = ordered.LastOrDefault(v => !v.IsPrerelease);
+            var stable = ordered.LastOrDefault(V => !V.IsPrerelease);
             return (stable ?? ordered[^1]).Original;
         }
 
@@ -363,13 +362,13 @@ namespace CustomBuildTool
             public int Patch { get; init; }
             public int[] ExtraNumbers { get; init; }
             public string Prerelease { get; init; }
-            public bool IsPrerelease => !string.IsNullOrEmpty(Prerelease);
+            public bool IsPrerelease => !string.IsNullOrWhiteSpace(Prerelease);
 
             /// <summary>
             /// Attempts to parse a semantic version string into a NugetSemVer object.
             /// </summary>
             /// <param name="Value">Version string to parse.</param>
-            /// <param name="Result">Parsed result if successful; null otherwise.</param>
+            /// <param name="Result">Parsed a result if successful; null otherwise.</param>
             /// <returns>True if parsing succeeded; false otherwise.</returns>
             public static bool TryParse(string Value, out NugetSemVer Result)
             {
@@ -472,6 +471,26 @@ namespace CustomBuildTool
                 return string.Compare(Prerelease, Other.Prerelease, StringComparison.OrdinalIgnoreCase);
             }
 
+            /// <summary>
+            /// Determines whether this version is equal to another object using semantic versioning rules.
+            /// </summary>
+            /// <param name="Obj">Object to compare to.</param>
+            /// <returns>True if the versions compare equal; false otherwise.</returns>
+            public override bool Equals(object Obj)
+            {
+                return Obj is NugetSemVer other && CompareTo(other) == 0;
+            }
+
+            /// <summary>
+            /// Returns a hash code consistent with <see cref="CompareTo(NugetSemVer)"/>.
+            /// Extra numbers and prerelease are excluded since trailing zeros and casing compare equal.
+            /// </summary>
+            /// <returns>The hash code.</returns>
+            public override int GetHashCode()
+            {
+                return HashCode.Combine(Major, Minor, Patch);
+            }
+
             public override string ToString()
             {
                 return this.Original;
@@ -487,10 +506,7 @@ namespace CustomBuildTool
     [JsonSerializable(typeof(NugetRegistrationIndexResponse))]
     [JsonSerializable(typeof(NugetRegistrationPageResponse))]
     [JsonSerializable(typeof(NugetSearchResponse))]
-    internal partial class NugetJsonContext : JsonSerializerContext
-    {
-
-    }
+    internal partial class NugetJsonContext : JsonSerializerContext;
 
     internal class OpenAiResponse
     {

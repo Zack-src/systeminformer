@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2010-2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -162,6 +162,20 @@ PhQueryInterruptTime(
 PHLIBAPI
 VOID
 NTAPI
+PhQueryUnbiasedInterruptTime(
+    _Out_ PLARGE_INTEGER UnbiasedInterruptTime
+    );
+
+PHLIBAPI
+ULONG64
+NTAPI
+PhQueryWaitTime(
+    VOID
+    );
+
+PHLIBAPI
+VOID
+NTAPI
 PhQuerySystemTime(
     _Out_ PLARGE_INTEGER SystemTime
     );
@@ -273,6 +287,15 @@ PhFree(
     _In_opt_ _Frees_ptr_opt_ _Post_invalid_ PVOID Memory
     );
 
+_Must_inspect_result_
+PHLIBAPI
+NTSTATUS
+NTAPI
+PhAllocateHeap(
+    _In_ SIZE_T Size,
+    _Outptr_result_bytebuffer_(Size) PVOID* Buffer
+    );
+
 _May_raise_
 _Ret_maybenull_
 _When_(Size == 0, _Post_null_)
@@ -302,6 +325,22 @@ NTAPI
 PhReAllocateSafe(
     _In_opt_ _Frees_ptr_opt_ PVOID Memory,
     _In_ SIZE_T Size
+    );
+
+_Must_inspect_result_
+_Ret_maybenull_
+_When_(return != NULL, _Post_writable_byte_size_(Size))
+_Success_(return != NULL)
+PHLIBAPI
+DECLSPEC_ALLOCATOR
+DECLSPEC_NOALIAS
+DECLSPEC_RESTRICT
+PVOID
+NTAPI
+PhReAllocateExSafe(
+    _In_opt_ _Frees_ptr_opt_ PVOID Memory,
+    _In_ SIZE_T Size,
+    _In_ ULONG Flags
     );
 
 PHLIBAPI
@@ -417,6 +456,17 @@ PhReadVirtualMemory(
 PHLIBAPI
 NTSTATUS
 NTAPI
+PhReadVirtualMemoryPrefix(
+    _In_ HANDLE ProcessHandle,
+    _In_opt_ PVOID BaseAddress,
+    _Out_writes_bytes_(BufferSize) PVOID Buffer,
+    _In_ SIZE_T BufferSize,
+    _Out_opt_ PSIZE_T NumberOfBytesRead
+    );
+
+PHLIBAPI
+NTSTATUS
+NTAPI
 PhWriteVirtualMemory(
     _In_ HANDLE ProcessHandle,
     _In_opt_ PVOID BaseAddress,
@@ -446,12 +496,7 @@ PhAllocateZero(
     _In_ SIZE_T Size
     )
 {
-    PVOID buffer;
-
-    buffer = PhAllocate(Size);
-    memset(buffer, 0, Size);
-
-    return buffer;
+    return PhAllocateExSafe(Size, HEAP_GENERATE_EXCEPTIONS | HEAP_ZERO_MEMORY);
 }
 
 FORCEINLINE
@@ -460,15 +505,7 @@ PhAllocateZeroSafe(
     _In_ SIZE_T Size
     )
 {
-    PVOID buffer;
-
-    if (buffer = PhAllocateSafe(Size))
-    {
-        memset(buffer, 0, Size);
-        return buffer;
-    }
-
-    return NULL;
+    return PhAllocateExSafe(Size, HEAP_ZERO_MEMORY);
 }
 
 FORCEINLINE
@@ -478,19 +515,10 @@ PhReAllocateZeroSafe(
     _In_ SIZE_T Size
     )
 {
-    PVOID buffer;
-
-    if (buffer = PhReAllocateSafe(Memory, Size))
-    {
-        memset(buffer, 0, Size);
-        return buffer;
-    }
-
-    return NULL;
+    return PhReAllocateExSafe(Memory, Size, HEAP_ZERO_MEMORY);
 }
 
 #define PhAllocateStack(Size) _malloca(Size)
-
 #define PhFreeStack(Memory) _freea(Memory)
 
 //
@@ -599,6 +627,29 @@ PhfSetEvent(
     _Inout_ PPH_EVENT Event
     );
 
+/**
+ * Waits until an address no longer contains a specified value.
+ *
+ * \param Address Address of an aligned 1, 2, 4, or 8 byte value.
+ * \param CompareAddress Address of the undesired value, which is copied before waiting.
+ * \param AddressSize Size of the value in bytes.
+ * \param Timeout An optional NT relative or absolute timeout.
+ * \return STATUS_SUCCESS when the value differs, STATUS_TIMEOUT when the deadline
+ * expires while the value still matches, or an error from RtlWaitOnAddress.
+ * \remarks Spurious wakes are retried, and relative timeouts cover the entire
+ * wait rather than restarting after each wake. The caller must signal a change
+ * with RtlWakeAddressSingle or RtlWakeAddressAll.
+ */
+PHLIBAPI
+NTSTATUS
+NTAPI
+PhWaitOnAddress(
+    _In_reads_bytes_(AddressSize) volatile VOID *Address,
+    _In_reads_bytes_(AddressSize) PVOID CompareAddress,
+    _In_ SIZE_T AddressSize,
+    _In_opt_ PLARGE_INTEGER Timeout
+    );
+
 PHLIBAPI
 BOOLEAN
 FASTCALL
@@ -614,7 +665,7 @@ PhWaitForEvent(
     _In_opt_ PLARGE_INTEGER Timeout
     )
 {
-    if (Event->Set)
+    if (ReadULongPtrAcquire(&Event->Value) & PH_EVENT_SET)
         return TRUE;
 
     return PhfWaitForEvent(Event, Timeout);
@@ -635,7 +686,11 @@ PhInitializeEvent(
     )
 {
     WriteULongPtrRelease(&Event->Value, PH_EVENT_REFCOUNT_INC);
-    WritePointerRelease(&Event->EventHandle, UlongToPtr(0));
+
+#pragma warning(push)
+#pragma warning(disable : 6387)
+    WritePointerRelease(&Event->EventHandle, NULL);
+#pragma warning(pop)
 }
 
 /**
@@ -651,7 +706,7 @@ PhTestEvent(
     _In_ PPH_EVENT Event
     )
 {
-    return (BOOLEAN)Event->Set;
+    return !!(ReadULongPtrAcquire(&Event->Value) & PH_EVENT_SET);
 }
 
 //
@@ -899,7 +954,7 @@ PhBeginInitOnce(
     _Inout_ PPH_INITONCE InitOnce
     )
 {
-    if (InitOnce->Event.Set)
+    if (PhTestEvent(&InitOnce->Event))
         return FALSE;
     else
         return PhfBeginInitOnce(InitOnce);
@@ -911,7 +966,7 @@ PhTestInitOnce(
     _In_ PPH_INITONCE InitOnce
     )
 {
-    return (BOOLEAN)InitOnce->Event.Set;
+    return PhTestEvent(&InitOnce->Event);
 }
 
 //
@@ -1215,9 +1270,11 @@ typedef struct _PH_RELATIVE_BYTESREF
     /** A user-defined offset. */
     ULONG Offset;
 } PH_RELATIVE_BYTESREF, *PPH_RELATIVE_BYTESREF, PH_RELATIVE_STRINGREF, *PPH_RELATIVE_STRINGREF;
+typedef const PH_RELATIVE_BYTESREF* PCPH_RELATIVE_BYTESREF, *PCPH_RELATIVE_STRINGREF;
 
 #define PH_STRINGREF_INIT(String) { sizeof(String) - sizeof(UNICODE_NULL), RTL_CONST_CAST(PWCH)(String) }
 #define PH_BYTESREF_INIT(String) { sizeof(String) - sizeof(ANSI_NULL), RTL_CONST_CAST(PCH)(String) }
+#define PH_RELATIVE_STRINGREF_INIT(String) { (ULONG)(sizeof(String) - sizeof(UNICODE_NULL)), (ULONG)((ULONG_PTR)(String) - (ULONG_PTR)NtCurrentImageBase()) }
 
 /**
  * Initializes a string reference from a null-terminated Unicode string.
@@ -1343,6 +1400,23 @@ PhInitializeBufferBytesRef(
 }
 
 /**
+ * Initializes a string reference from an image-relative string reference.
+ *
+ * \param String A pointer to the string reference to initialize.
+ * \param RelativeString An image-relative string reference initialized with PH_RELATIVE_STRINGREF_INIT.
+ */
+FORCEINLINE
+VOID
+PhInitializeStringRefFromRelative(
+    _Out_ PPH_STRINGREF String,
+    _In_ PCPH_RELATIVE_STRINGREF RelativeString
+    )
+{
+    String->Length = RelativeString->Length;
+    String->Buffer = (PWCH)PTR_ADD_OFFSET(NtCurrentImageBase(), RelativeString->Offset);
+}
+
+/**
  * Converts a string reference to a UNICODE_STRING view.
  *
  * \param String A pointer to the source string reference.
@@ -1430,6 +1504,16 @@ PhFindCharInStringRef(
     _In_ PCPH_STRINGREF String,
     _In_ WCHAR Character,
     _In_ BOOLEAN IgnoreCase
+    );
+
+PHLIBAPI
+SIZE_T
+NTAPI
+PhFindFirstOfCharsW(
+    _In_reads_(Length) PCWCH Buffer,
+    _In_ SIZE_T Length,
+    _In_reads_(Count) PCWCH Chars,
+    _In_ ULONG Count
     );
 
 PHLIBAPI
@@ -2866,14 +2950,14 @@ NTAPI
 PhConvertUtf16ToAsciiEx(
     _In_ PCWCH Buffer,
     _In_ SIZE_T Length,
-    _In_opt_ CHAR Replacement
+    _In_ CHAR Replacement
     );
 
 FORCEINLINE
 PPH_BYTES
 PhConvertUtf16ToAscii(
     _In_ PCWSTR Buffer,
-    _In_opt_ CHAR Replacement
+    _In_ CHAR Replacement
     )
 {
     return PhConvertUtf16ToAsciiEx(Buffer, PhCountStringZ(Buffer) * sizeof(WCHAR), Replacement);
@@ -3497,7 +3581,7 @@ PhClearList(
     _Inout_ PPH_LIST List
     );
 
-_Success_(return != -1)
+_Success_(return != ULONG_MAX)
 PHLIBAPI
 ULONG
 NTAPI
@@ -3541,6 +3625,30 @@ PhRemoveItemsList(
     _In_ ULONG StartIndex,
     _In_ ULONG Count
     );
+
+/**
+ * Finds the index of a string in a list.
+ *
+ * \param Items The list to search.
+ * \param String The string to find.
+ * \return The index of the string, or ULONG_MAX if not found.
+ */
+_Success_(return != ULONG_MAX)
+FORCEINLINE
+ULONG
+PhIndexOfStringInList(
+    _In_ PPH_LIST Items,
+    _In_ PCWSTR String
+    )
+{
+    for (ULONG i = 0; i < Items->Count; i++)
+    {
+        if (PhEqualStringZ((PCWSTR)Items->Items[i], String, FALSE))
+            return i;
+    }
+
+    return ULONG_MAX;
+}
 
 /**
  * A comparison function.
@@ -3620,6 +3728,14 @@ NTAPI
 PhFindItemPointerList(
     _In_ PPH_POINTER_LIST PointerList,
     _In_ PVOID Pointer
+    );
+
+PHLIBAPI
+PVOID
+NTAPI
+PhGetItemPointerList(
+    _In_ PPH_POINTER_LIST PointerList,
+    _In_ HANDLE PointerHandle
     );
 
 PHLIBAPI
@@ -4622,10 +4738,29 @@ DECLSPEC_NOALIAS
 PHLIBAPI
 VOID
 NTAPI
+PhAddMemorySingles(
+    _Inout_updates_(Count) PFLOAT A,
+    _In_reads_(Count) PFLOAT B,
+    _In_ SIZE_T Count
+    );
+
+DECLSPEC_NOALIAS
+PHLIBAPI
+VOID
+NTAPI
 PhConvertCopyMemoryUlong(
     _Inout_updates_(Count) PULONG From,
     _Inout_updates_(Count) PFLOAT To,
     _In_ SIZE_T Count
+    );
+
+PHLIBAPI
+VOID
+NTAPI
+PhAddMemoryUlong(
+    _Inout_ PULONG A,
+    _In_ PULONG B,
+    _In_ ULONG Count
     );
 
 DECLSPEC_NOALIAS
@@ -4642,6 +4777,25 @@ DECLSPEC_NOALIAS
 PHLIBAPI
 VOID
 NTAPI
+PhConvertCopyMemorySizeT(
+    _Inout_updates_(Count) PSIZE_T From,
+    _Inout_updates_(Count) PFLOAT To,
+    _In_ SIZE_T Count
+    );
+
+PHLIBAPI
+VOID
+NTAPI
+PhAddMemoryUlong(
+    _Inout_ PULONG A,
+    _In_ PULONG B,
+    _In_ ULONG Count
+    );
+
+DECLSPEC_NOALIAS
+PHLIBAPI
+VOID
+NTAPI
 PhConvertCopyMemorySingles(
     _Inout_updates_(Count) PFLOAT From,
     _Inout_updates_(Count) PULONG To,
@@ -4650,6 +4804,7 @@ PhConvertCopyMemorySingles(
 
 typedef struct _PH_CIRCULAR_BUFFER_ULONG* PPH_CIRCULAR_BUFFER_ULONG;
 typedef struct _PH_CIRCULAR_BUFFER_ULONG64* PPH_CIRCULAR_BUFFER_ULONG64;
+typedef struct _PH_CIRCULAR_BUFFER_SIZE_T* PPH_CIRCULAR_BUFFER_SIZE_T;
 
 DECLSPEC_NOALIAS
 PHLIBAPI
@@ -4671,6 +4826,16 @@ PhCopyConvertCircularBufferULONG64(
     _In_ ULONG Count
     );
 
+DECLSPEC_NOALIAS
+PHLIBAPI
+VOID
+NTAPI
+PhCopyConvertCircularBufferSizeT(
+    _Inout_ PPH_CIRCULAR_BUFFER_SIZE_T Buffer,
+    _Out_writes_(Count) FLOAT* Destination,
+    _In_ ULONG Count
+    );
+
 PHLIBAPI
 ULONG
 NTAPI
@@ -4683,6 +4848,57 @@ ULONG
 NTAPI
 PhCountBitsUlongPtr(
     _In_ ULONG_PTR Value
+    );
+
+PHLIBAPI
+ULONG
+NTAPI
+PhCountBitsUlong64(
+    _In_ ULONG64 Value
+    );
+
+PHLIBAPI
+BOOLEAN
+NTAPI
+PhAreBitsSet(
+    _In_ PRTL_BITMAP BitMapHeader,
+    _In_ ULONG StartingIndex,
+    _In_ ULONG Length
+    );
+
+PHLIBAPI
+VOID
+NTAPI
+PhClearBits(
+    _Inout_ PRTL_BITMAP BitMapHeader,
+    _In_ ULONG StartingIndex,
+    _In_ ULONG NumberToClear
+    );
+
+PHLIBAPI
+VOID
+NTAPI
+PhSetBits(
+    _Inout_ PRTL_BITMAP BitMapHeader,
+    _In_ ULONG StartingIndex,
+    _In_ ULONG NumberToSet
+    );
+
+PHLIBAPI
+ULONG
+NTAPI
+PhNumberOfSetBits(
+    _In_ PRTL_BITMAP BitMapHeader
+    );
+
+_Success_(return != ULONG_MAX)
+PHLIBAPI
+ULONG
+NTAPI
+PhFindClearBitsAndSet(
+    _Inout_ PRTL_BITMAP BitMapHeader,
+    _In_ ULONG NumberToFind,
+    _In_ ULONG HintIndex
     );
 
 //

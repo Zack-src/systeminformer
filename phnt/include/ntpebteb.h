@@ -20,7 +20,6 @@
 #endif // __has_include
 #endif // __has_include
 
-typedef struct _ALPC_WORK_ON_BEHALF_TICKET ALPC_WORK_ON_BEHALF_TICKET, *PALPC_WORK_ON_BEHALF_TICKET;
 typedef struct _APPCOMPAT_EXE_DATA APPCOMPAT_EXE_DATA, *PAPPCOMPAT_EXE_DATA;
 typedef struct _RTL_USER_PROCESS_PARAMETERS *PRTL_USER_PROCESS_PARAMETERS;
 typedef struct _RTL_CRITICAL_SECTION *PRTL_CRITICAL_SECTION;
@@ -28,12 +27,28 @@ typedef struct _RTL_SRWLOCK RTL_SRWLOCK, *PRTL_SRWLOCK;
 typedef struct _SILO_USER_SHARED_DATA *PSILO_USER_SHARED_DATA;
 typedef struct _LDR_RESLOADER_RET LDR_RESLOADER_RET, *PLDR_RESLOADER_RET;
 typedef struct _LEAP_SECOND_DATA *PLEAP_SECOND_DATA;
-typedef struct _PEB_LDR_DATA PEB_LDR_DATA, *PPEB_LDR_DATA;
 typedef struct tagSOleTlsData SOleTlsData, *PSOleTlsData;
 typedef struct _KERNEL_CALLBACK_TABLE KERNEL_CALLBACK_TABLE, *PKERNEL_CALLBACK_TABLE;
 typedef struct _GDI_HANDLE_ENTRY GDI_HANDLE_ENTRY, *PGDI_HANDLE_ENTRY;
 typedef struct _SHIM_PROCESS_CONTEXT SHIM_PROCESS_CONTEXT, *PSHIM_PROCESS_CONTEXT;
 typedef struct _HEAP HEAP, *PHEAP;
+
+/**
+ * The PEB_LDR_DATA structure contains information about the loaded modules for the process.
+ * \sa https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-peb_ldr_data
+ */
+typedef struct _PEB_LDR_DATA
+{
+    ULONG Length;
+    BOOLEAN Initialized;
+    HANDLE SsHandle;
+    LIST_ENTRY InLoadOrderModuleList;
+    LIST_ENTRY InMemoryOrderModuleList;
+    LIST_ENTRY InInitializationOrderModuleList;
+    PVOID EntryInProgress;
+    BOOLEAN ShutdownInProgress;
+    HANDLE ShutdownThreadId;
+} PEB_LDR_DATA, *PPEB_LDR_DATA;
 
 #ifndef DOS_MAX_COMPONENT_LENGTH
 #define DOS_MAX_COMPONENT_LENGTH 255
@@ -373,6 +388,36 @@ typedef PS_PROCESS_START_ROUTINE* PPS_PROCESS_START_ROUTINE;
 #ifndef TLS_EXPANSION_SLOTS
 #define TLS_EXPANSION_SLOTS 1024
 #endif
+
+/**
+ * Process-wide USER client state referenced by PEB.Win32ClientProcInfo.
+ * \remarks The tag name is from USER32's gpClientProcInfo symbol. The layout and
+ * Flags member name are reverse-engineered: USER32 allocates an 8-byte zero-initialized 
+ * block on both x64 and x86 when Feature_UserModeMenus is enabled. Win32kbase accesses 
+ * the block as a 64-bit flags word. This is OS-managed process state, not TEB.Win32ClientInfo 
+ * or a callback table. Inspect it only when the PEB field is non-NULL; do not free or modify it.
+ */
+#define CLIENTPROCINFO_PER_MONITOR_MENU_SCALING 0x0000000000000001ULL
+
+typedef struct tagCLIENTPROCINFO
+{
+    union
+    {
+        ULONGLONG Flags;
+        struct
+        {
+            // Client mirror of PROCESSINFO flags mask 0x100000. The kernel flag
+            // enables menu DPI-message handling and invalidation of cached menu
+            // sizes when the DPI changes. xxxInitProcessInfo sets this client
+            // bit for immersive-broker type 2 when Feature_UserModeMenus is enabled.
+            // Descriptive name (rev), not a recovered private-symbol member name.
+            ULONGLONG PerMonitorMenuScalingEnabled : 1;
+            ULONGLONG UnknownFlags : 63; // No additional bit meanings established.
+        };
+    };
+} CLIENTPROCINFO, *PCLIENTPROCINFO;
+
+static_assert(sizeof(CLIENTPROCINFO) == 8, "Size of CLIENTPROCINFO is incorrect");
 
 /**
  * Process Environment Block (PEB) structure.
@@ -921,26 +966,66 @@ typedef struct _PEB
         {
             ULONG SixtySecondEnabled : 1; // Leap seconds enabled.
             ULONG Reserved : 31;
-        };
+        } LeapSecondFlag;
     };
 
     //
     // Global flags for the process.
     //
-    ULONG NtGlobalFlag2;
+    union
+    {
+        ULONG NtGlobalFlags2;
+        struct
+        {
+            ULONG EnableLeapSecond : 1; // GlobalFlag2 bit 0.
+            ULONG Reserved : 31;
+        } NtGlobalFlag2;
+    };
 
     //
     // Extended feature disable mask (AVX). // since WIN11
     //
-    ULONGLONG ExtendedFeatureDisableMask;
+    union
+    {
+        ULONGLONG ExtendedFeatureDisableMask;
+        struct
+        {
+            ULONGLONG LegacyFloatingPointDisabled : 1;
+            ULONGLONG LegacySseDisabled : 1;
+            ULONGLONG AvxDisabled : 1;
+            ULONGLONG MpxBndregsDisabled : 1;
+            ULONGLONG MpxBndcsrDisabled : 1;
+            ULONGLONG Avx512OpmaskDisabled : 1;
+            ULONGLONG Avx512ZmmHi256Disabled : 1;
+            ULONGLONG Avx512Zmm16HiDisabled : 1;
+            ULONGLONG IptDisabled : 1;
+            ULONGLONG PkruDisabled : 1;
+            ULONGLONG Reserved0 : 1;
+            ULONGLONG CetUserDisabled : 1;
+            ULONGLONG CetSupervisorDisabled : 1;
+            ULONGLONG Reserved1 : 4;
+            ULONGLONG AmxTileDisabled : 1;
+            ULONGLONG AmxBf16Disabled : 1;
+            ULONGLONG AmxInt8Disabled : 1;
+            ULONGLONG Reserved2 : 44;
+        };
+    };
+    //
+    // Optional USER client process flags (Feature_UserModeMenus); allocated by USER32.
+    // NULL when not initialized or the feature is disabled. OS-owned; do not free.
+    // PEB offset 0x7D0 on x64, 0x488 on x86 for the layout declared here.
+    //
+    PCLIENTPROCINFO Win32ClientProcInfo;
 } PEB, *PPEB;
 
 #ifdef _WIN64
 static_assert(FIELD_OFFSET(PEB, SessionId) == 0x2C0, "FIELD_OFFSET(PEB, SessionId) is incorrect");
-static_assert(sizeof(PEB) == 0x7d0, "Size of PEB is incorrect"); // WIN11
+static_assert(FIELD_OFFSET(PEB, Win32ClientProcInfo) == 0x7D0, "PEB.Win32ClientProcInfo offset is incorrect");
+static_assert(sizeof(PEB) == 0x7D8, "Size of PEB is incorrect");
 #else
 static_assert(FIELD_OFFSET(PEB, SessionId) == 0x1D4, "FIELD_OFFSET(PEB, SessionId) is incorrect");
-static_assert(sizeof(PEB) == 0x488, "Size of PEB is incorrect"); // WIN11
+static_assert(FIELD_OFFSET(PEB, Win32ClientProcInfo) == 0x488, "PEB.Win32ClientProcInfo offset is incorrect");
+static_assert(sizeof(PEB) == 0x490, "Size of PEB is incorrect"); // Matches the PEB32 declaration.
 #endif
 
 #define GDI_BATCH_BUFFER_SIZE 310
@@ -1275,7 +1360,7 @@ typedef struct _TEB
     //
     // Scheduler ticket attributing this thread's CPU usage to another thread. Set/cleared via NtSetInformationThread(ThreadWorkOnBehalfTicket).
     //
-    PALPC_WORK_ON_BEHALF_TICKET WorkingOnBehalfTicket;
+    UCHAR WorkingOnBehalfTicket[8]; // ALPC_WORK_ON_BEHALF_TICKET
 
     //
     // The last exception status for the current thread.
@@ -1672,7 +1757,31 @@ typedef struct _TEB
     //
     // Extended feature disable mask (AVX).
     //
-    ULONGLONG ExtendedFeatureDisableMask;
+    union
+    {
+        ULONGLONG ExtendedFeatureDisableMask;
+        struct
+        {
+            ULONGLONG LegacyFloatingPointDisabled : 1;
+            ULONGLONG LegacySseDisabled : 1;
+            ULONGLONG AvxDisabled : 1;
+            ULONGLONG MpxBndregsDisabled : 1;
+            ULONGLONG MpxBndcsrDisabled : 1;
+            ULONGLONG Avx512OpmaskDisabled : 1;
+            ULONGLONG Avx512ZmmHi256Disabled : 1;
+            ULONGLONG Avx512Zmm16HiDisabled : 1;
+            ULONGLONG IptDisabled : 1;
+            ULONGLONG PkruDisabled : 1;
+            ULONGLONG Reserved0 : 1;
+            ULONGLONG CetUserDisabled : 1;
+            ULONGLONG CetSupervisorDisabled : 1;
+            ULONGLONG Reserved1 : 4;
+            ULONGLONG AmxTileDisabled : 1;
+            ULONGLONG AmxBf16Disabled : 1;
+            ULONGLONG AmxInt8Disabled : 1;
+            ULONGLONG Reserved2 : 44;
+        };
+    };
 
     //
     // Reserved.

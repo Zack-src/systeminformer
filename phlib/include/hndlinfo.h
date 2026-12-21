@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2009-2016
- *     dmex    2017-2023
+ *     dmex    2017-2026
  *
  */
 
@@ -19,9 +19,11 @@ EXTERN_C_START
 
 extern BOOLEAN PhEnableProcessHandlePnPDeviceNameSupport;
 
-typedef PPH_STRING (NTAPI *PPH_GET_CLIENT_ID_NAME)(
+typedef _Function_class_(PH_GET_CLIENT_ID_NAME)
+PPH_STRING NTAPI PH_GET_CLIENT_ID_NAME(
     _In_ PCLIENT_ID ClientId
     );
+typedef PH_GET_CLIENT_ID_NAME* PPH_GET_CLIENT_ID_NAME;
 
 PHLIBAPI
 PPH_GET_CLIENT_ID_NAME
@@ -298,7 +300,8 @@ PhCallNtQueryFileInformationWithTimeout(
     _In_ HANDLE Handle,
     _In_ FILE_INFORMATION_CLASS FileInformationClass,
     _Out_writes_bytes_opt_(FileInformationLength) PVOID FileInformation,
-    _In_ ULONG FileInformationLength
+    _In_ ULONG FileInformationLength,
+    _Out_opt_ PULONG ReturnLength
     );
 
 PHLIBAPI
@@ -309,7 +312,8 @@ PhCallKphQueryFileInformationWithTimeout(
     _In_ HANDLE Handle,
     _In_ FILE_INFORMATION_CLASS FileInformationClass,
     _Out_writes_bytes_opt_(FileInformationLength) PVOID FileInformation,
-    _In_ ULONG FileInformationLength
+    _In_ ULONG FileInformationLength,
+    _Out_opt_ PULONG ReturnLength
     );
 
 PHLIBAPI

@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2011-2016
- *     dmex    2016-2024
+ *     dmex    2016-2026
  *
  */
 
@@ -369,15 +369,22 @@ PPH_STRING ShowFileDialog(
 
         if (NT_SUCCESS(status))
         {
-            if (mappedImage.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+            __try
             {
-                if (!FlagOn(mappedImage.NtHeaders32->FileHeader.Characteristics, IMAGE_FILE_EXECUTABLE_IMAGE) || FlagOn(mappedImage.NtHeaders32->FileHeader.Characteristics, IMAGE_FILE_DLL))
-                    status = STATUS_INVALID_IMAGE_NOT_MZ;
+                if (mappedImage.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+                {
+                    if (!FlagOn(mappedImage.NtHeaders32->FileHeader.Characteristics, IMAGE_FILE_EXECUTABLE_IMAGE) || FlagOn(mappedImage.NtHeaders32->FileHeader.Characteristics, IMAGE_FILE_DLL))
+                        status = STATUS_INVALID_IMAGE_NOT_MZ;
+                }
+                else if (mappedImage.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+                {
+                    if (!FlagOn(mappedImage.NtHeaders->FileHeader.Characteristics, IMAGE_FILE_EXECUTABLE_IMAGE) || FlagOn(mappedImage.NtHeaders->FileHeader.Characteristics, IMAGE_FILE_DLL))
+                        status = STATUS_INVALID_IMAGE_NOT_MZ;
+                }
             }
-            else if (mappedImage.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+            __except (EXCEPTION_EXECUTE_HANDLER)
             {
-                if (!FlagOn(mappedImage.NtHeaders->FileHeader.Characteristics, IMAGE_FILE_EXECUTABLE_IMAGE) || FlagOn(mappedImage.NtHeaders->FileHeader.Characteristics, IMAGE_FILE_DLL))
-                    status = STATUS_INVALID_IMAGE_NOT_MZ;
+                status = GetExceptionCode();
             }
 
             PhUnloadMappedImage(&mappedImage);
@@ -814,64 +821,12 @@ VOID ShowProcessPagePriorityDialog(
     PhFree(context);
 }
 
-NTSTATUS PhD3DKMTGetProcessSchedulingPriorityClass(
-    _In_ HANDLE ProcessHandle,
-    _Out_ D3DKMT_SCHEDULINGPRIORITYCLASS* SchedulingPriorityClass
-    )
-{
-    static __typeof__(&D3DKMTGetProcessSchedulingPriorityClass) D3DKMTGetProcessSchedulingPriorityClass_I = NULL;
-    static PH_INITONCE initOnce = PH_INITONCE_INIT;
-
-    if (PhBeginInitOnce(&initOnce))
-    {
-        PVOID baseAddress;
-
-        if (baseAddress = PhLoadLibrary(L"gdi32.dll")) // win32u.dll
-        {
-            D3DKMTGetProcessSchedulingPriorityClass_I = PhGetProcedureAddress(baseAddress, "D3DKMTGetProcessSchedulingPriorityClass", 0);
-        }
-
-        PhEndInitOnce(&initOnce);
-    }
-
-    if (!D3DKMTGetProcessSchedulingPriorityClass_I)
-        return STATUS_NOT_SUPPORTED;
-
-    return D3DKMTGetProcessSchedulingPriorityClass_I(ProcessHandle, SchedulingPriorityClass);
-}
-
-NTSTATUS PhD3DKMTSetProcessSchedulingPriorityClass(
-    _In_ HANDLE ProcessHandle,
-    _In_ D3DKMT_SCHEDULINGPRIORITYCLASS SchedulingPriorityClass
-    )
-{
-    static __typeof__(&D3DKMTSetProcessSchedulingPriorityClass) D3DKMTSetProcessSchedulingPriorityClass_I = NULL;
-    static PH_INITONCE initOnce = PH_INITONCE_INIT;
-
-    if (PhBeginInitOnce(&initOnce))
-    {
-        PVOID baseAddress;
-
-        if (baseAddress = PhLoadLibrary(L"gdi32.dll")) // win32u.dll
-        {
-            D3DKMTSetProcessSchedulingPriorityClass_I = PhGetProcedureAddress(baseAddress, "D3DKMTSetProcessSchedulingPriorityClass", 0);
-        }
-
-        PhEndInitOnce(&initOnce);
-    }
-
-    if (!D3DKMTSetProcessSchedulingPriorityClass_I)
-        return STATUS_NOINTERFACE;
-
-    return D3DKMTSetProcessSchedulingPriorityClass_I(ProcessHandle, SchedulingPriorityClass);
-}
-
 VOID ShowProcessD3DKMTPriorityDialog(
     _In_ PPH_PLUGIN_MENU_ITEM MenuItem,
     _In_ PPH_PROCESS_ITEM ProcessItem
     )
 {
-    D3DKMT_SCHEDULINGPRIORITYCLASS priorityClass;
+    D3DKMT_SCHEDULINGPRIORITYCLASS priorityClass = D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL;
     NTSTATUS status;
     HANDLE processHandle;
 
@@ -2406,6 +2361,7 @@ VOID ProcessMenuInitializingCallback(
     _In_ PVOID Context
     )
 {
+    BOOLEAN realProcess;
     BOOLEAN highlightPresent = FALSE;
     PPH_PLUGIN_MENU_INFORMATION menuInfo = Parameter;
     PPH_PROCESS_ITEM processItem;
@@ -2419,8 +2375,10 @@ VOID ProcessMenuInitializingCallback(
         return;
 
     processItem = menuInfo->u.Process.Processes[0];
+    realProcess = !PH_IS_FAKE_PROCESS_ID(processItem->ProcessId) &&
+        processItem->ProcessId != SYSTEM_IDLE_PROCESS_ID &&
+        processItem->ProcessId != SYSTEM_PROCESS_ID;
 
-    if (!PH_IS_FAKE_PROCESS_ID(processItem->ProcessId) && processItem->ProcessId != SYSTEM_IDLE_PROCESS_ID && processItem->ProcessId != SYSTEM_PROCESS_ID)
         AddSavePriorityMenuItemsAndHook(menuInfo, processItem, TRUE);
 
     if (!(miscMenuItem = PhFindEMenuItem(menuInfo->Menu, 0, NULL, PHAPP_ID_PROCESS_MISCELLANEOUS)))
@@ -2738,9 +2696,9 @@ VOID ProcessesUpdatedCallback(
 
                 if (processItem->QueryHandle && NT_SUCCESS(PhGetProcessPriorityBoost(processItem->QueryHandle, &priorityBoostDisabled)))
                 {
-                    if (priorityBoostDisabled != object->Boost)
+                    if (priorityBoostDisabled)
                     {
-                        if (!NT_SUCCESS(PhSetProcessItemPriorityBoost(processItem, object->Boost)))
+                        if (!NT_SUCCESS(PhSetProcessItemPriorityBoost(processItem, FALSE)))
                         {
                             extension->SkipBoostPriority = TRUE;
                         }
@@ -2903,6 +2861,110 @@ VOID ServiceItemDeleteCallback(
     PhReleaseQueuedLockExclusive(&ServiceListLock);
 }
 
+
+// USERNOTES_INTERFACE
+
+BOOLEAN NTAPI UserNotesGetProcessNotes(
+    _In_ PPH_PROCESS_ITEM ProcessItem,
+    _Out_ PUSERNOTES_PROCESS_NOTES Notes
+    )
+{
+    PDB_OBJECT object;
+    BOOLEAN found = FALSE;
+
+    LockDb();
+
+    // No intent: any saved entry answers, not only one carrying a particular setting. The command
+    // line entry is looked up first, which is the order the plugin itself applies them in.
+    if (object = FindDbObjectForProcess(ProcessItem, 0))
+    {
+        memset(Notes, 0, sizeof(USERNOTES_PROCESS_NOTES));
+
+        Notes->MatchedCommandLine = object->Tag == COMMAND_LINE_TAG;
+        Notes->Collapse = object->Collapse;
+        Notes->Boost = object->Boost;
+        Notes->Efficiency = object->Efficiency;
+        Notes->PriorityClass = object->PriorityClass;
+        Notes->IoPriorityPlusOne = object->IoPriorityPlusOne;
+        Notes->PagePriorityPlusOne = object->PagePriorityPlusOne;
+        Notes->BackColor = object->BackColor;
+        Notes->AffinityMask = object->AffinityMask;
+
+        if (object->Comment && object->Comment->Length != 0)
+            PhSetReference(&Notes->Comment, object->Comment);
+
+        found = TRUE;
+    }
+
+    UnlockDb();
+
+    return found;
+}
+
+BOOLEAN NTAPI UserNotesSetProcessComment(
+    _In_ PPH_PROCESS_ITEM ProcessItem,
+    _In_opt_ PCPH_STRINGREF Comment,
+    _In_ BOOLEAN MatchCommandLine
+    )
+{
+    PDB_OBJECT object;
+    PCPH_STRINGREF key;
+
+    if (MatchCommandLine)
+    {
+        if (!ProcessItem->CommandLine)
+            return FALSE;
+
+        key = &ProcessItem->CommandLine->sr;
+    }
+    else
+    {
+        if (!ProcessItem->ProcessName)
+            return FALSE;
+
+        key = &ProcessItem->ProcessName->sr;
+    }
+
+    LockDb();
+
+    if (Comment && Comment->Length != 0)
+    {
+        PPH_STRING comment = PhCreateString2(Comment);
+
+        CreateDbObject(MatchCommandLine ? COMMAND_LINE_TAG : FILE_TAG, key, comment);
+        PhDereferenceObject(comment);
+    }
+    else if (object = FindDbObject(MatchCommandLine ? COMMAND_LINE_TAG : FILE_TAG, key))
+    {
+        // Emptying the comment does not throw away the priority or colour saved beside it; the
+        // entry only goes when nothing is left in it.
+        PhMoveReference(&object->Comment, PhReferenceEmptyString());
+        DeleteDbObjectForProcessIfUnused(object);
+    }
+    else
+    {
+        UnlockDb();
+        return FALSE;
+    }
+
+    UnlockDb();
+
+    // The comment is only set as far as the caller is concerned once it has reached the file.
+    if (!NT_SUCCESS(SaveDb()))
+        return FALSE;
+
+    InvalidateProcessComments();
+
+    return TRUE;
+}
+
+USERNOTES_INTERFACE PluginInterface =
+{
+    USERNOTES_INTERFACE_VERSION,
+    UserNotesGetProcessNotes,
+    UserNotesSetProcessComment
+};
+
 LOGICAL DllMain(
     _In_ HINSTANCE Instance,
     _In_ ULONG Reason,
@@ -2925,6 +2987,7 @@ LOGICAL DllMain(
         if (!PluginInstance)
             return FALSE;
 
+        info->Interface = &PluginInterface;
         info->DisplayName = L"User Notes";
         info->Description = L"Allows the user to add comments for processes and services,"
             L" save process priority and affinity, highlight individual processes and show processes collapsed by default.";

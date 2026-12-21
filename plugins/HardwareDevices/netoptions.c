@@ -6,7 +6,7 @@
  * Authors:
  *
  *     wj32    2016
- *     dmex    2015-2024
+ *     dmex    2015-2026
  *
  */
 
@@ -209,7 +209,7 @@ VOID AddNetworkAdapterToListView(
     )
 {
     DV_NETADAPTER_ID adapterId;
-    INT lvItemIndex;
+    LONG lvItemIndex;
     BOOLEAN found = FALSE;
     PDV_NETADAPTER_ID newId = NULL;
 
@@ -262,7 +262,7 @@ VOID FreeListViewAdapterEntries(
     _In_ PDV_NETADAPTER_CONTEXT Context
     )
 {
-    INT index = INT_ERROR;
+    LONG index = INT_ERROR;
 
     while ((index = PhFindListViewItemByFlags(Context->ListViewHandle, index, LVNI_ALL)) != INT_ERROR)
     {
@@ -279,7 +279,7 @@ VOID FreeListViewAdapterEntries(
 _Success_(return)
 BOOLEAN QueryNetworkDeviceInterfaceDescription(
     _In_ PWSTR DeviceInterface,
-    _Out_ DEVINST *DeviceInstanceHandle,
+    _Out_ PPH_STRING *DeviceInstanceId,
     _Out_ PPH_STRING *DeviceDescription
     )
 {
@@ -289,7 +289,8 @@ BOOLEAN QueryNetworkDeviceInterfaceDescription(
     const DEVPROPERTY* devicePropertiesList = NULL;
     const DEVPROPERTY* instanceIdProperty;
     PPH_STRING normalizedDeviceInterface;
-    DEVINST deviceInstanceHandle;
+    PPH_STRING deviceInstanceIdString;
+    SIZE_T instanceIdLength;
     DEVPROPCOMPKEY requestedProperties[] =
     {
         { DEVPKEY_Device_InstanceId, DEVPROP_STORE_SYSTEM, NULL },
@@ -334,15 +335,10 @@ BOOLEAN QueryNetworkDeviceInterfaceDescription(
         return FALSE;
     }
 
-    if (CM_Locate_DevNode(
-        &deviceInstanceHandle,
-        instanceIdProperty->Buffer,
-        CM_LOCATE_DEVNODE_PHANTOM
-        ) != CR_SUCCESS)
-    {
-        PhDevFreeObjectProperties(deviceInterfacePropertyCount, deviceInterfaceProperties);
-        return FALSE;
-    }
+    instanceIdLength = instanceIdProperty->BufferSize;
+    if (((PWSTR)instanceIdProperty->Buffer)[(instanceIdProperty->BufferSize / sizeof(WCHAR)) - 1] == UNICODE_NULL)
+        instanceIdLength -= sizeof(UNICODE_NULL);
+    deviceInstanceIdString = PhCreateStringEx((PWCHAR)instanceIdProperty->Buffer, instanceIdLength);
 
     if (HR_FAILED(PhDevGetObjectProperties(
         DevObjectTypeDevice,
@@ -354,6 +350,7 @@ BOOLEAN QueryNetworkDeviceInterfaceDescription(
         &devicePropertiesList
         )) || devicePropertyCount == 0)
     {
+        PhDereferenceObject(deviceInstanceIdString);
         PhDevFreeObjectProperties(deviceInterfacePropertyCount, deviceInterfaceProperties);
         return FALSE;
     }
@@ -386,9 +383,14 @@ BOOLEAN QueryNetworkDeviceInterfaceDescription(
     PhDevFreeObjectProperties(devicePropertyCount, devicePropertiesList);
     PhDevFreeObjectProperties(deviceInterfacePropertyCount, deviceInterfaceProperties);
 
-    *DeviceInstanceHandle = deviceInstanceHandle;
+    if (!*DeviceDescription)
+    {
+        PhDereferenceObject(deviceInstanceIdString);
+        return FALSE;
+    }
 
-    return *DeviceDescription != NULL;
+    *DeviceInstanceId = deviceInstanceIdString;
+    return TRUE;
 }
 
 VOID FindNetworkAdapters(
@@ -481,24 +483,22 @@ VOID FindNetworkAdapters(
 
         for (ULONG i = 0; i < deviceCount; i++)
         {
-            HKEY keyHandle;
-            DEVINST deviceInstanceHandle;
+            HANDLE keyHandle;
+            PPH_STRING deviceInstanceId = NULL;
             PWSTR deviceInterface;
             PPH_STRING deviceDescription = NULL;
 
             deviceInterface = (PWSTR)deviceObjects[i].pszObjectId;
 
-            if (!QueryNetworkDeviceInterfaceDescription(deviceInterface, &deviceInstanceHandle, &deviceDescription))
+            if (!QueryNetworkDeviceInterfaceDescription(deviceInterface, &deviceInstanceId, &deviceDescription))
                 continue;
 
-            if (CM_Open_DevInst_Key(
-                deviceInstanceHandle,
+            if (NT_SUCCESS(PhDevOpenObjectKey(
+                deviceInstanceId,
                 KEY_QUERY_VALUE,
-                0,
-                RegDisposition_OpenExisting,
-                &keyHandle,
-                CM_REGISTRY_SOFTWARE
-                ) == CR_SUCCESS)
+                PH_DEVKEY_SOFTWARE,
+                &keyHandle
+                )))
             {
                 PNET_ENUM_ENTRY adapterEntry;
                 HANDLE deviceHandle;
@@ -552,7 +552,7 @@ VOID FindNetworkAdapters(
                     id.InterfaceLuid = adapterEntry->DeviceLuid;
                     id.InterfaceIndex = 0;
 
-                    if (NetworkAdapterQueryInterfaceRow(&id, MibIfEntryNormalWithoutStatistics, &interfaceRow))
+                    if (NT_SUCCESS(NetworkAdapterQueryInterfaceRow(&id, MibIfEntryNormalWithoutStatistics, &interfaceRow)))
                     {
                         //adapterEntry->InterfaceIndex = interfaceRow.InterfaceIndex;
                         adapterEntry->SoftwareDevice = !interfaceRow.InterfaceAndOperStatusFlags.ConnectorPresent;
@@ -588,6 +588,7 @@ VOID FindNetworkAdapters(
                 NtClose(keyHandle);
             }
 
+            PhClearReference(&deviceInstanceId);
             PhClearReference(&deviceDescription);
         }
 
@@ -642,7 +643,7 @@ VOID FindNetworkAdapters(
 
     for (ULONG i = 0; i < NetworkDevicesList->Count; i++)
     {
-        INT index = INT_ERROR;
+        LONG index = INT_ERROR;
         BOOLEAN found = FALSE;
         PDV_NETADAPTER_ENTRY entry = PhReferenceObjectUnsafe(NetworkDevicesList->Items[i]);
 
@@ -677,7 +678,7 @@ VOID FindNetworkAdapters(
             id.InterfaceIndex = entry->AdapterId.InterfaceIndex;
 
             // Try query the description from the interface entry (if it exists). (dmex)
-            if (NetworkAdapterQueryInterfaceRow(&id, MibIfEntryNormalWithoutStatistics, &interfaceRow))
+            if (NT_SUCCESS(NetworkAdapterQueryInterfaceRow(&id, MibIfEntryNormalWithoutStatistics, &interfaceRow)))
                 description = PhCreateString(interfaceRow.Description);
             else
                 description = PhCreateString(L"Unknown network adapter");
@@ -735,31 +736,25 @@ PPH_STRING FindNetworkDeviceInstance(
 
     for (ULONG i = 0; i < deviceCount; i++)
     {
-        HKEY keyHandle;
-        DEVINST deviceInstanceHandle;
+        HANDLE keyHandle;
         PWSTR deviceInterface;
         PWSTR deviceInstanceId;
+        PPH_STRING deviceInstanceIdString;
 
         deviceInterface = (PWSTR)deviceObjects[i].pszObjectId;
         deviceInstanceId = deviceObjects[i].pProperties[0].Buffer;
 
-        if (CM_Locate_DevNode(
-            &deviceInstanceHandle,
-            deviceInstanceId,
-            CM_LOCATE_DEVNODE_PHANTOM
-            ) != CR_SUCCESS)
-        {
+        if (!deviceInstanceId)
             continue;
-        }
 
-        if (CM_Open_DevInst_Key(
-            deviceInstanceHandle,
+        deviceInstanceIdString = PhCreateString(deviceInstanceId);
+
+        if (NT_SUCCESS(PhDevOpenObjectKey(
+            deviceInstanceIdString,
             KEY_QUERY_VALUE,
-            0,
-            RegDisposition_OpenExisting,
-            &keyHandle,
-            CM_REGISTRY_SOFTWARE
-            ) == CR_SUCCESS)
+            PH_DEVKEY_SOFTWARE,
+            &keyHandle
+            )))
         {
             PPH_STRING deviceGuid;
 
@@ -767,10 +762,11 @@ PPH_STRING FindNetworkDeviceInstance(
             {
                 if (PhEqualString(deviceGuid, DeviceGuid, TRUE))
                 {
-                    deviceInstanceString = PhCreateString(deviceInstanceId);
+                    deviceInstanceString = PhReferenceObject(deviceInstanceIdString);
 
                     PhDereferenceObject(deviceGuid);
                     NtClose(keyHandle);
+                    PhDereferenceObject(deviceInstanceIdString);
                     break;
                 }
 
@@ -779,6 +775,8 @@ PPH_STRING FindNetworkDeviceInstance(
 
             NtClose(keyHandle);
         }
+
+        PhDereferenceObject(deviceInstanceIdString);
     }
 
     PhDevFreeObjects(deviceCount, deviceObjects);
@@ -861,7 +859,7 @@ VOID LoadNetworkAdapterImages(
                 if (PhExtractIconEx(
                     &dllIconPath->sr,
                     FALSE,
-                    (INT)index,
+                    (LONG)index,
                     PhGetSystemMetrics(SM_CXICON, dpiValue),
                     PhGetSystemMetrics(SM_CYICON, dpiValue),
                     0,
@@ -882,8 +880,9 @@ VOID LoadNetworkAdapterImages(
                     {
                         PhImageListAddIcon(imageList, largeIcon);
                         ListView_SetImageList(Context->ListViewHandle, imageList, LVSIL_SMALL);
-                        DestroyIcon(largeIcon);
                     }
+
+                    DestroyIcon(largeIcon);
                 }
 
                 PhDereferenceObject(dllIconPath);
@@ -925,6 +924,8 @@ INT_PTR CALLBACK NetworkAdapterOptionsDlgProc(
             PhSetListViewStyle(context->ListViewHandle, FALSE, TRUE);
             ListView_SetExtendedListViewStyleEx(context->ListViewHandle, LVS_EX_CHECKBOXES, LVS_EX_CHECKBOXES);
             PhSetControlTheme(context->ListViewHandle, L"explorer");
+            context->WindowFont = PhCreateTreeWindowFont(PhGetWindowDpi(WindowHandle));
+            SetWindowFont(context->ListViewHandle, context->WindowFont, FALSE);
             PhAddListViewColumn(context->ListViewHandle, 0, 0, 0, LVCFMT_LEFT, 350, L"Network Adapters");
             PhSetExtendedListView(context->ListViewHandle);
             LoadNetworkAdapterImages(context);
@@ -946,7 +947,10 @@ INT_PTR CALLBACK NetworkAdapterOptionsDlgProc(
             ExtendedListView_SetRedraw(context->ListViewHandle, TRUE);
 
             if (ListView_GetItemCount(context->ListViewHandle) == 0)
+            {
                 PhSetWindowStyle(context->ListViewHandle, WS_BORDER, WS_BORDER);
+                PhSetWindowFrameChanged(context->ListViewHandle);
+            }
 
             context->OptionsChanged = FALSE;
         }
@@ -959,6 +963,17 @@ INT_PTR CALLBACK NetworkAdapterOptionsDlgProc(
                 NetAdaptersSaveList();
 
             FreeListViewAdapterEntries(context);
+
+            if (context->WindowFont)
+                DeleteFont(context->WindowFont);
+        }
+        break;
+    case WM_DPICHANGED:
+        {
+            HFONT windowFont;
+
+            if (windowFont = PhCreateTreeWindowFont(LOWORD(wParam)))
+                PhSwapReferenceFont(&context->WindowFont, context->ListViewHandle, windowFont, TRUE);
         }
         break;
     case WM_NCDESTROY:
@@ -1003,6 +1018,8 @@ INT_PTR CALLBACK NetworkAdapterOptionsDlgProc(
                     else
                         PhSetWindowStyle(context->ListViewHandle, WS_BORDER, 0);
 
+                    PhSetWindowFrameChanged(context->ListViewHandle);
+
                     ExtendedListView_SetColumnWidth(context->ListViewHandle, 0, ELVSCW_AUTOSIZE_REMAININGSPACE);
                 }
                 break;
@@ -1020,6 +1037,8 @@ INT_PTR CALLBACK NetworkAdapterOptionsDlgProc(
                         PhSetWindowStyle(context->ListViewHandle, WS_BORDER, WS_BORDER);
                     else
                         PhSetWindowStyle(context->ListViewHandle, WS_BORDER, 0);
+
+                    PhSetWindowFrameChanged(context->ListViewHandle);
 
                     //ExtendedListView_SetColumnWidth(context->ListViewHandle, 0, ELVSCW_AUTOSIZE_REMAININGSPACE);
                 }
